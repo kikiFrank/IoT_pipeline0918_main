@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,79 @@ namespace {
 // client can never back-pressure the shared encode tee.
 constexpr guint kBranchQueueDefault = 30;
 constexpr guint kAppsinkMaxBuffers  = 8;
+
+// Requests are per encoder; recovery state is per RTSP session.
+struct KeyframeSource {
+  KeyframeSource(GstPad* pad, std::string camera, bool hevc)
+      : upstream(GST_PAD(gst_object_ref(pad))), cam(std::move(camera)), h265(hevc) {}
+  ~KeyframeSource() { gst_object_unref(upstream); }
+
+  void Request(gint64 now) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (last_request && now - last_request < G_USEC_PER_SEC) return;
+      last_request = now;
+    }
+    const gboolean accepted = gst_pad_send_event(upstream,
+        gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
+    fprintf(stderr, "[annotated-rtsp] %s keyframe request accepted=%d at_us=%" G_GINT64_FORMAT "\n",
+            cam.c_str(), accepted, now);
+  }
+
+  GstPad* upstream;
+  std::string cam;
+  bool h265;
+  std::mutex mu;
+  gint64 last_request = 0;
+};
+
+struct ClientRecovery {
+  std::shared_ptr<KeyframeSource> source;
+  gint64 waiting_since = g_get_monotonic_time();
+  guint skipped = 0;
+};
+
+// The mount negotiates Annex B, access-unit aligned. Headers alone cannot
+// restart a decoder. Accept H.264 IDR or H.265 BLA/IDR/CRA pictures.
+bool IsRandomAccess(GstBuffer* buffer, bool h265) {
+  if (GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT)) return false;
+  GstMapInfo m{};
+  if (!gst_buffer_map(buffer, &m, GST_MAP_READ)) return false;
+  bool found = false;
+  for (gsize i = 0; i + 3 < m.size; ++i) {
+    if (m.data[i] || m.data[i + 1] || m.data[i + 2] != 1) continue;
+    const guint type = h265 ? (m.data[i + 3] >> 1) & 63 : m.data[i + 3] & 31;
+    if (h265 ? (type >= 16 && type <= 21) : type == 5) {
+      found = true;
+      break;
+    }
+  }
+  gst_buffer_unmap(buffer, &m);
+  return found;
+}
+
+GstPadProbeReturn RecoverClient(GstPad*, GstPadProbeInfo* info, gpointer user) {
+  auto& client = *static_cast<ClientRecovery*>(user);
+  GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+  if (!client.waiting_since && !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT))
+    return GST_PAD_PROBE_OK;
+  const gint64 now = g_get_monotonic_time();
+  if (!client.waiting_since) client.waiting_since = now;
+  if (!IsRandomAccess(buffer, client.source->h265)) {
+    ++client.skipped;
+    client.source->Request(now);
+    return GST_PAD_PROBE_DROP;
+  }
+  buffer = gst_buffer_make_writable(buffer);
+  GST_PAD_PROBE_INFO_DATA(info) = buffer;
+  GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+  fprintf(stderr, "[annotated-rtsp] %s random access sent wait_ms=%" G_GINT64_FORMAT
+          " skipped=%u at_us=%" G_GINT64_FORMAT "\n", client.source->cam.c_str(),
+          (now - client.waiting_since) / 1000, client.skipped, now);
+  client.waiting_since = 0;
+  client.skipped = 0;
+  return GST_PAD_PROBE_OK;
+}
 
 // Per-camera feed: one branch (tee_webrtc src pad -> queue -> appsink) plus
 // the fan-out state shared with the RTSP media (client) pipelines.
@@ -47,7 +121,7 @@ struct CameraFeed {
   };
   std::mutex mu;
   std::vector<LiveClient> live_appsrcs;
-  GstBuffer* last_buffer = nullptr;       // owned ref (instant first frame)
+  std::shared_ptr<KeyframeSource> keyframes;
 
   guint64 pushed  = 0;
   guint64 dropped = 0;
@@ -92,8 +166,7 @@ void OnMediaUnprepared(GstRTSPMedia* /*media*/, gpointer user) {
   ReleaseAppsrc(static_cast<UnprepareCtx*>(user));
 }
 
-// New client media: register its appsrc in the fan-out list, hand it the
-// most recent frame immediately, and ask the encoder for a fresh IDR.
+// Install the recovery gate before exposing the new appsrc to the producer.
 void OnMediaConfigure(GstRTSPMediaFactory* /*factory*/, GstRTSPMedia* media,
                       gpointer user) {
   auto* feed = static_cast<CameraFeed*>(user);
@@ -108,25 +181,17 @@ void OnMediaConfigure(GstRTSPMediaFactory* /*factory*/, GstRTSPMedia* media,
     return;
   }
 
-  GstBuffer* first = nullptr;
+  GstPad* out = gst_element_get_static_pad(src, "src");
+  gst_pad_add_probe(out, GST_PAD_PROBE_TYPE_BUFFER, RecoverClient,
+                    new ClientRecovery{feed->keyframes},
+                    [](gpointer p) { delete static_cast<ClientRecovery*>(p); });
+  gst_object_unref(out);
   {
     std::lock_guard<std::mutex> lk(feed->mu);
     CameraFeed::LiveClient lc;
-    lc.src = src;  // the ref from gst_bin_get_by_name: owned by the list entry
-    if (feed->last_buffer && GST_BUFFER_PTS_IS_VALID(feed->last_buffer)) {
-      // Hand the client an immediate first frame, rebased to PTS 0 so the
-      // live appsrc emits it without waiting for the stream offset.
-      lc.base_pts = GST_BUFFER_PTS(feed->last_buffer);
-      first = gst_buffer_make_writable(gst_buffer_ref(feed->last_buffer));
-      GST_BUFFER_PTS(first) = 0;
-      if (GST_BUFFER_DTS_IS_VALID(first)) GST_BUFFER_DTS(first) = 0;
-    } else if (feed->last_buffer) {
-      first = gst_buffer_ref(feed->last_buffer);
-    }
+    lc.src = src;
     feed->live_appsrcs.push_back(lc);
   }
-  if (first)  // push outside the lock (CP.22: no blocking calls under mu)
-    gst_app_src_push_buffer(GST_APP_SRC(src), first);  // takes ownership
 
   // ctx holds its own reference: exactly one owner per reference.
   auto* ctx = new UnprepareCtx{feed, GST_ELEMENT(gst_object_ref(src)), false};
@@ -134,12 +199,6 @@ void OnMediaConfigure(GstRTSPMediaFactory* /*factory*/, GstRTSPMedia* media,
                         G_CALLBACK(OnMediaUnprepared), ctx,
                         (GClosureNotify)OnUnprepareCtxDestroy, (GConnectFlags)0);
 
-  if (feed->tee_pad) {
-    gst_pad_send_event(
-        feed->tee_pad,
-        gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE,
-                                                    TRUE /* all headers */, 0));
-  }
   fprintf(stderr, "[annotated-rtsp] %s: client media configured\n",
           feed->cam.c_str());
 }
@@ -154,8 +213,6 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
     std::vector<std::pair<GstElement*, GstBuffer*>> pushes;  // (owned ref, owned buf)
     {
       std::lock_guard<std::mutex> lk(feed->mu);
-      if (feed->last_buffer) gst_buffer_unref(feed->last_buffer);
-      feed->last_buffer = gst_buffer_ref(buf);
       const GstClockTime pts =
           GST_BUFFER_PTS_IS_VALID(buf) ? GST_BUFFER_PTS(buf)
                                        : GST_CLOCK_TIME_NONE;
@@ -286,7 +343,7 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
                  "max-size-time", (guint64)0, "leaky", 2 /*downstream*/, nullptr);
     g_object_set(as, "emit-signals", TRUE, "sync", FALSE, "async", FALSE,
                  "max-buffers", static_cast<guint>(kAppsinkMaxBuffers),
-                 "drop", TRUE, nullptr);
+                 "drop", FALSE, nullptr);
 
     gst_bin_add_many(GST_BIN(self.pipeline), q, as, nullptr);
     feed->queue   = q;
@@ -320,6 +377,9 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
     gst_object_unref(q_sink);
     feed->tee_pad = tee_pad;  // owned
 
+    feed->keyframes = std::make_shared<KeyframeSource>(tee_pad, cam,
+        registry->annotated_codec_by_camera.at(cam) == pipeline::CodecType::kH265);
+
     gst_element_sync_state_with_parent(q);
     gst_element_sync_state_with_parent(as);
 
@@ -329,7 +389,7 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
     GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
     const std::string launch = std::string("( appsrc name=src is-live=true format=time caps=") +
         profile->caps_name + ",stream-format=byte-stream,alignment=au " +
-        "max-buffers=8 leaky-type=downstream ! " + profile->parse +
+        "max-buffers=8 max-bytes=4194304 max-time=0 leaky-type=downstream ! " + profile->parse +
         " config-interval=-1 ! " + profile->rtp_pay + " name=pay0 pt=96 )";
     gst_rtsp_media_factory_set_launch(factory, launch.c_str());
     gst_rtsp_media_factory_set_shared(factory, FALSE);
@@ -408,10 +468,6 @@ void AnnotatedRtspServer::Stop() {
       // at process exit otherwise (never a double-unref).
       for (auto& lc : f.live_appsrcs) gst_object_unref(lc.src);
       f.live_appsrcs.clear();
-      if (f.last_buffer) {
-        gst_buffer_unref(f.last_buffer);
-        f.last_buffer = nullptr;
-      }
     }
     if (f.appsink) {
       g_signal_handlers_disconnect_by_func(f.appsink, (gpointer)OnNewSample, &f);
