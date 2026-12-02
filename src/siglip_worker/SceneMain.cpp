@@ -11,6 +11,7 @@
 
 #include <gst/video/video.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -21,7 +22,9 @@
 #include <iostream>
 #include <iterator>
 #include <locale>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -34,6 +37,8 @@ using namespace std::chrono_literals;
 using siglip::Embedding;
 using siglip::WorkerConfig;
 constexpr std::uint64_t kSampleIntervalMs = 1000;
+constexpr std::uint64_t kFrameTimeoutMs = 8000;
+constexpr std::uint64_t kSourceRetryMs = 1000;
 constexpr int kInferTimeoutMs = 5000;
 constexpr char kScoreSubject[] = "scene.siglip2.score";
 volatile std::sig_atomic_t stopping = 0;
@@ -94,12 +99,14 @@ PromptPair LoadPair(JsonObject* object, const std::string& revision) {
                                               ? "negative" : "clean"))};
 }
 
-SceneConfig LoadScene(const std::filesystem::path& path) {
+std::string ReadConfig(const std::filesystem::path& path) {
   std::ifstream input(path);
-  if (!input) throw std::runtime_error("cannot read scene configuration");
-  const std::string contents{std::istreambuf_iterator<char>(input), {}};
-  auto json = siglip::ParseJson(contents);
-  auto* root = siglip::RootObject(json.get());
+  if (!input) throw std::runtime_error("cannot read scene configuration: " + path.string());
+  return {std::istreambuf_iterator<char>(input), {}};
+}
+
+SceneConfig LoadScene(const std::filesystem::path& path, const std::string& contents,
+                      JsonObject* root) {
   SceneConfig config;
   config.camera_id = siglip::String(root, "camera_id");
   if (json_object_has_member(root, "frame_socket")) {
@@ -168,6 +175,39 @@ SceneConfig LoadScene(const std::filesystem::path& path) {
       throw std::runtime_error("missing encoder: " + encoder.model_path);
   }
   return config;
+}
+
+std::vector<SceneConfig> LoadScenes(const std::filesystem::path& path) {
+  const auto contents = ReadConfig(path);
+  const auto json = siglip::ParseJson(contents);
+  auto* root = siglip::RootObject(json.get());
+  if (!json_object_has_member(root, "camera_configs"))
+    return {LoadScene(path, contents, root)};
+
+  std::vector<SceneConfig> configs;
+  std::set<std::string> camera_ids;
+  auto* entries = siglip::Array(root, "camera_configs");
+  for (guint i = 0; i < json_array_get_length(entries); ++i) {
+    auto* entry = json_array_get_element(entries, i);
+    if (!JSON_NODE_HOLDS_VALUE(entry) || json_node_get_value_type(entry) != G_TYPE_STRING)
+      throw std::runtime_error("invalid scene camera configuration path");
+    const auto camera_path = path.parent_path() / json_node_get_string(entry);
+    const auto camera_contents = ReadConfig(camera_path);
+    const auto camera_json = siglip::ParseJson(camera_contents);
+    auto camera = LoadScene(camera_path, camera_contents, siglip::RootObject(camera_json.get()));
+    if (!camera_ids.insert(camera.camera_id).second)
+      throw std::runtime_error("duplicate scene camera: " + camera.camera_id);
+    if (!configs.empty()) {
+      const auto& first = configs.front();
+      if (camera.image.model_path != first.image.model_path ||
+          camera.text.model_path != first.text.model_path ||
+          camera.nats_url != first.nats_url || camera.media_dir != first.media_dir)
+        throw std::runtime_error("scene cameras must share encoders, NATS and media directory");
+    }
+    configs.push_back(std::move(camera));
+  }
+  if (configs.empty()) throw std::runtime_error("camera_configs must contain a camera");
+  return configs;
 }
 
 struct SampleDeleter {
@@ -241,9 +281,8 @@ class SceneImagePreprocessor {
   std::unique_ptr<GstVideoConverter, ConverterDeleter> converter_;
 };
 
-std::vector<TextEmbeddings> EncodePrompts(const SceneConfig& config) {
-  siglip::SiglipPipelineBuilder text(config.text);
-  text.WaitReady();
+std::vector<TextEmbeddings> EncodePrompts(siglip::SiglipPipelineBuilder& text,
+                                         const SceneConfig& config) {
   const auto heartbeat = [] {
     if (stopping) throw std::runtime_error("scene stopping");
   };
@@ -253,8 +292,6 @@ std::vector<TextEmbeddings> EncodePrompts(const SceneConfig& config) {
     embeddings.push_back({text.Infer(pair.positive.token_bytes, kInferTimeoutMs, heartbeat),
                           text.Infer(pair.negative.token_bytes, kInferTimeoutMs, heartbeat)});
   }
-  // Surface HTP teardown failures before starting the live stream.
-  text.Stop();
   return embeddings;
 }
 
@@ -271,64 +308,93 @@ std::uint64_t MonotonicMs() {
       std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void RunStream(const SceneConfig& config, const std::vector<TextEmbeddings>& text_embeddings,
-               adapter::NatsAdapter& nats,
-               media::FrameSnapshotCache& cache) {
-  siglip::SiglipPipelineBuilder image(config.image, config.live);
-  image.WaitReady();
-  SceneImagePreprocessor preprocess(config.roi_xyxy);
-  const auto epoch = detection::UuidV4();
-  std::uint64_t sequence = 0;
-  auto next_tick = MonotonicMs();
-  auto last_frame = next_tick;
-  while (!stopping) {
-    std::unique_ptr<GstSample, SampleDeleter> sample(image.PullLiveFrame(250 * GST_MSECOND));
+struct SceneFrame {
+  media::CachedFrame snapshot;
+  std::vector<std::uint8_t> png;
+  std::uint64_t tick = 0;
+};
+
+class CameraStream {
+ public:
+  CameraStream(const SceneConfig& config, std::vector<TextEmbeddings> text_embeddings,
+               std::uint64_t phase_ms)
+      : config_(config), text_embeddings_(std::move(text_embeddings)),
+        preprocess_(config.roi_xyxy), phase_ms_(phase_ms) {}
+
+  std::optional<SceneFrame> TryPrepare() {
     const auto now = MonotonicMs();
-    if (!sample) {
-      if (now - last_frame > 8000) throw std::runtime_error("scene frame timeout");
-      continue;
+    try {
+      if (!input_) {
+        if (now < retry_at_) return std::nullopt;
+        input_ = std::make_unique<siglip::SiglipFrameSource>(config_.live);
+        epoch_ = detection::UuidV4();
+        sequence_ = 0;
+        last_frame_ = now;
+        next_tick_ = now + phase_ms_;
+      }
+      if (now < next_tick_) return std::nullopt;
+      std::unique_ptr<GstSample, SampleDeleter> sample(input_->TryPull());
+      if (!sample) {
+        if (now - last_frame_ >= kFrameTimeoutMs) throw std::runtime_error("scene frame timeout");
+        return std::nullopt;
+      }
+      last_frame_ = now;
+      const auto elapsed_ticks = (now - next_tick_) / kSampleIntervalMs;
+      const auto tick = next_tick_ + elapsed_ticks * kSampleIntervalMs;
+      sequence_ += elapsed_ticks + 1;
+      next_tick_ = tick + kSampleIntervalMs;
+
+      SceneFrame prepared;
+      prepared.tick = tick;
+      auto& frame = prepared.snapshot;
+      frame.camera_id = config_.camera_id;
+      frame.frame_id = "siglip2-" + epoch_ + "-" + std::to_string(sequence_);
+      frame.timestamp_ms = siglip::NowMs();
+      if (!media::AnomalySnapshotService::CopySampleToPackedNv12(
+              sample.get(), frame.packed_nv12, frame.width, frame.height))
+        throw std::runtime_error("cannot copy scene snapshot frame");
+      prepared.png = preprocess_.Prepare(sample.get());
+      if (offline_) {
+        std::cout << "[SIGLIP_SCENE_SOURCE_RECOVERED] camera=" << config_.camera_id << std::endl;
+        offline_ = false;
+      }
+      return prepared;
+    } catch (const std::exception& error) {
+      if (!offline_) {
+        std::cerr << "[SIGLIP_SCENE_RECONNECT] camera=" << config_.camera_id
+                  << " error=" << error.what() << std::endl;
+        offline_ = true;
+      }
+      input_.reset();
+      retry_at_ = MonotonicMs() + kSourceRetryMs;
+      return std::nullopt;
     }
-    last_frame = now;
-    if (now < next_tick) continue;
-    const auto elapsed_ticks = (now - next_tick) / kSampleIntervalMs;
-    const auto tick = next_tick + elapsed_ticks * kSampleIntervalMs;
-    sequence += elapsed_ticks + 1;
-    next_tick = tick + kSampleIntervalMs;
+  }
 
-    media::CachedFrame frame;
-    frame.camera_id = config.camera_id;
-    frame.frame_id = "siglip2-" + epoch + "-" + std::to_string(sequence);
-    frame.timestamp_ms = siglip::NowMs();
-    if (!media::AnomalySnapshotService::CopySampleToPackedNv12(
-            sample.get(), frame.packed_nv12, frame.width, frame.height))
-      throw std::runtime_error("cannot copy scene snapshot frame");
-    auto png = preprocess.Prepare(sample.get());
-    sample.reset();
-    const auto embedding = image.Infer(png, kInferTimeoutMs, [] {
-      if (stopping) throw std::runtime_error("scene stopping");
-    });
-    const auto frame_id = frame.frame_id;
-    const auto timestamp = frame.timestamp_ms;
-    if (!cache.Put(std::move(frame))) throw std::runtime_error("cannot cache scene frame");
+  void Publish(SceneFrame prepared, const Embedding& embedding,
+               adapter::NatsAdapter& nats, media::FrameSnapshotCache& cache) const {
+    const auto frame_id = prepared.snapshot.frame_id;
+    const auto timestamp = prepared.snapshot.timestamp_ms;
+    if (!cache.Put(std::move(prepared.snapshot))) throw std::runtime_error("cannot cache scene frame");
 
-    for (std::size_t index = 0; index < config.prompts.size(); ++index) {
-      const auto& pair = config.prompts[index];
-      const auto& vectors = text_embeddings[index];
+    for (std::size_t index = 0; index < config_.prompts.size(); ++index) {
+      const auto& pair = config_.prompts[index];
+      const auto& vectors = text_embeddings_[index];
       using media::MediaReadyEvent;
       std::ostringstream message;
       message.imbue(std::locale::classic());
       message.precision(15);
       message << "{\"schema_version\":1,\"camera_id\":\""
-              << MediaReadyEvent::EscapeJson(config.camera_id)
+              << MediaReadyEvent::EscapeJson(config_.camera_id)
               << "\",\"scene\":\"" << MediaReadyEvent::EscapeJson(pair.scene)
-              << "\",\"frame_id\":\"" << frame_id << "\",\"stream_epoch\":\"" << epoch
-              << "\",\"sample_sequence\":" << sequence << ",\"capture_time_ms\":" << timestamp
-              << ",\"monotonic_ms\":" << tick << ",\"prompt_version\":\""
+              << "\",\"frame_id\":\"" << frame_id << "\",\"stream_epoch\":\"" << epoch_
+              << "\",\"sample_sequence\":" << sequence_ << ",\"capture_time_ms\":" << timestamp
+              << ",\"monotonic_ms\":" << prepared.tick << ",\"prompt_version\":\""
               << MediaReadyEvent::EscapeJson(pair.version)
               << "\",\"clutter_score\":" << Score(embedding, vectors.positive)
               << ",\"clean_score\":" << Score(embedding, vectors.negative)
-              << ",\"roi_xyxy\":[" << config.roi_xyxy[0] << ',' << config.roi_xyxy[1]
-              << ',' << config.roi_xyxy[2] << ',' << config.roi_xyxy[3] << "]}";
+              << ",\"roi_xyxy\":[" << config_.roi_xyxy[0] << ',' << config_.roi_xyxy[1]
+              << ',' << config_.roi_xyxy[2] << ',' << config_.roi_xyxy[3] << "]}";
       const auto payload = message.str();
       if (nats.Publish(kScoreSubject, payload)) {
         std::cout << "[SIGLIP_SCENE_SCORE] " << payload << std::endl;
@@ -337,6 +403,40 @@ void RunStream(const SceneConfig& config, const std::vector<TextEmbeddings>& tex
                   << " scene=" << pair.scene << '\n';
       }
     }
+  }
+
+ private:
+  const SceneConfig& config_;
+  const std::vector<TextEmbeddings> text_embeddings_;
+  SceneImagePreprocessor preprocess_;
+  const std::uint64_t phase_ms_;
+  std::unique_ptr<siglip::SiglipFrameSource> input_;
+  std::string epoch_;
+  std::uint64_t sequence_ = 0;
+  std::uint64_t next_tick_ = 0;
+  std::uint64_t last_frame_ = 0;
+  std::uint64_t retry_at_ = 0;
+  bool offline_ = false;
+};
+
+void RunStreams(const WorkerConfig& config, std::vector<CameraStream>& cameras,
+                adapter::NatsAdapter& nats, media::FrameSnapshotCache& cache) {
+  siglip::SiglipPipelineBuilder image(config);
+  image.WaitReady();
+  while (!stopping) {
+    bool inferred = false;
+    for (auto& camera : cameras) {
+      if (stopping) return;
+      auto prepared = camera.TryPrepare();
+      if (!prepared) continue;
+      // Infer waits for the matching PTS before the next camera can submit a frame.
+      const auto embedding = image.Infer(prepared->png, kInferTimeoutMs, [] {
+        if (stopping) throw std::runtime_error("scene stopping");
+      });
+      camera.Publish(std::move(*prepared), embedding, nats, cache);
+      inferred = true;
+    }
+    if (!inferred) std::this_thread::sleep_for(10ms);
   }
 }
 }  // namespace
@@ -350,7 +450,8 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, Stop);
   gst_init(nullptr, nullptr);
   try {
-    const auto config = LoadScene(argv[1]);
+    const auto configs = LoadScenes(argv[1]);
+    const auto& config = configs.front();
     adapter::NatsAdapter nats;
     adapter::NatsAdapter::Config nats_config;
     nats_config.nats_url = config.nats_url;
@@ -365,6 +466,10 @@ int main(int argc, char** argv) {
     media::FrameCacheConfig cache_config;
     cache_config.ttl_ms = 30'000;
     cache_config.max_frames_per_camera = 32;
+    // Preserve the per-camera cache window for the unified 1080p frame sockets.
+    constexpr std::size_t kFrameBytes1080p = 1920u * 1080u * 3u / 2u;
+    cache_config.max_total_bytes = std::max(cache_config.max_total_bytes,
+        kFrameBytes1080p * cache_config.max_frames_per_camera * configs.size());
     media::FrameSnapshotCache cache(cache_config);
     media::SnapshotZoneOverlay snapshot_zones(nats);
     if (!snapshot_zones.Start()) {
@@ -377,24 +482,35 @@ int main(int argc, char** argv) {
           snapshot_zones.Draw(camera_id, packed_nv12, width, height);
         });
     snapshot.SetFrameCache(&cache);
+    std::vector<std::string> camera_ids;
+    for (const auto& camera : configs) camera_ids.push_back(camera.camera_id);
     media::SnapshotRequestSubscriber subscriber(
-        nats, snapshot, media::SnapshotRequestSubscriber::kSiglip2Subject, config.camera_id);
+        nats, snapshot, media::SnapshotRequestSubscriber::kSiglip2Subject, std::move(camera_ids));
     snapshot.Start();
     try {
       if (!subscriber.Start()) throw std::runtime_error("scene snapshot subscription failed");
-      const auto text_embeddings = EncodePrompts(config);
-      std::cout << "[SIGLIP_SCENE_TEXT_READY] pipeline=NULL version="
-                << config.prompts.front().version << " pairs=" << config.prompts.size()
-                << std::endl;
-      bool running = false;
+      std::vector<CameraStream> cameras;
+      cameras.reserve(configs.size());
+      {
+        siglip::SiglipPipelineBuilder text(config.text);
+        text.WaitReady();
+        for (std::size_t i = 0; i < configs.size(); ++i) {
+          auto embeddings = EncodePrompts(text, configs[i]);
+          cameras.emplace_back(configs[i], std::move(embeddings),
+                               kSampleIntervalMs * i / configs.size());
+        }
+        // Release the text context on the HTP before creating the image encoder.
+        text.Stop();
+      }
+      std::cout << "[SIGLIP_SCENE_TEXT_READY] pipeline=NULL cameras="
+                << cameras.size() << std::endl;
       while (!stopping) {
         try {
-          RunStream(config, text_embeddings, nats, cache);
+          RunStreams(config.image, cameras, nats, cache);
         } catch (const std::exception& error) {
           if (stopping) break;
-          if (!running && cache.Frames() == 0) throw;
-          std::cerr << "[SIGLIP_SCENE_RECONNECT] " << error.what() << std::endl;
-          running = true;
+          if (cache.Frames() == 0) throw;
+          std::cerr << "[SIGLIP_SCENE_RECONNECT] encoder error=" << error.what() << std::endl;
           std::this_thread::sleep_for(1s);
         }
       }

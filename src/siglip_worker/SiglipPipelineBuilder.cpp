@@ -33,9 +33,96 @@ GstElement* Make(GstElement* pipeline, const char* type, const char* name) {
   }
   return element;
 }
+void CheckPipelineBus(GstBus* bus) {
+  while (GstMessage* message = gst_bus_timed_pop_filtered(bus, 0,
+                                    static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {
+    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+      GError* error = nullptr;
+      gchar* debug = nullptr;
+      gst_message_parse_error(message, &error, &debug);
+      const std::string detail = error ? error->message : "unknown GStreamer error";
+      if (error) g_error_free(error);
+      g_free(debug);
+      gst_message_unref(message);
+      throw std::runtime_error("SigLIP pipeline: " + detail);
+    }
+    gst_message_unref(message);
+    throw std::runtime_error("unexpected SigLIP EOS");
+  }
+}
 }  // namespace
-SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config,
-                                             const SiglipLiveSource& live)
+
+SiglipFrameSource::SiglipFrameSource(const SiglipLiveSource& live) {
+  pipeline_ = gst_pipeline_new("siglip-frame-source");
+  if (!pipeline_) throw std::runtime_error("cannot create SigLIP capture pipeline");
+  try {
+    if (!live.frame_socket.empty()) {
+      auto* shm = Make(pipeline_, "shmsrc", "scene_shm");
+      auto* caps = Make(pipeline_, "capsfilter", "scene_shm_caps");
+      auto* sink = Make(pipeline_, "appsink", "scene_frames");
+      SetCaps(caps, live.frame_caps.c_str());
+      g_object_set(shm, "socket-path", live.frame_socket.c_str(),
+                   "is-live", TRUE, "do-timestamp", TRUE, nullptr);
+      g_object_set(sink, "sync", FALSE, "async", FALSE, "max-buffers", 1u,
+                   "drop", TRUE, "enable-last-sample", FALSE, "wait-on-eos", FALSE, nullptr);
+      if (!gst_element_link_many(shm, caps, sink, nullptr))
+        throw std::runtime_error("shared scene frame source link failed");
+      sink_ = GST_ELEMENT(gst_object_ref(sink));
+      std::cout << "[SIGLIP_FRAME_SOURCE] shm=" << live.frame_socket << std::endl;
+    } else if (!live.rtsp_url.empty()) {
+      GError* parse_error = nullptr;
+      GstElement* capture = gst_parse_bin_from_description(
+          "rtspsrc name=scene_rtsp protocols=tcp latency=160 tcp-timeout=5000000 "
+          "! application/x-rtp,media=video,encoding-name=H264 "
+          "! rtph264depay ! h264parse ! v4l2h264dec "
+          "! video/x-raw,format=NV12 ! appsink name=scene_frames "
+          "sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false",
+          FALSE, &parse_error);
+      if (parse_error || !capture) {
+        const std::string detail = parse_error ? parse_error->message : "missing capture bin";
+        g_clear_error(&parse_error);
+        if (capture) gst_object_unref(capture);
+        throw std::runtime_error("RTSP capture: " + detail);
+      }
+      if (!gst_bin_add(GST_BIN(pipeline_), capture)) {
+        gst_object_unref(capture);
+        throw std::runtime_error("cannot add RTSP capture");
+      }
+      GstElement* rtsp = gst_bin_get_by_name(GST_BIN(capture), "scene_rtsp");
+      sink_ = gst_bin_get_by_name(GST_BIN(capture), "scene_frames");
+      if (!rtsp || !sink_) {
+        if (rtsp) gst_object_unref(rtsp);
+        throw std::runtime_error("RTSP capture elements missing");
+      }
+      g_object_set(rtsp, "location", live.rtsp_url.c_str(), nullptr);
+      gst_object_unref(rtsp);
+    } else {
+      throw std::runtime_error("missing SigLIP live source");
+    }
+    bus_ = gst_element_get_bus(pipeline_);
+    if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
+      throw std::runtime_error("SigLIP capture PLAYING failed");
+  } catch (...) {
+    Close();
+    throw;
+  }
+}
+
+SiglipFrameSource::~SiglipFrameSource() { Close(); }
+
+void SiglipFrameSource::Close() noexcept {
+  if (pipeline_) gst_element_set_state(pipeline_, GST_STATE_NULL);
+  if (sink_) gst_object_unref(sink_);
+  if (bus_) gst_object_unref(bus_);
+  if (pipeline_) gst_object_unref(pipeline_);
+}
+
+GstSample* SiglipFrameSource::TryPull() {
+  CheckPipelineBus(bus_);
+  return gst_app_sink_try_pull_sample(GST_APP_SINK(sink_), 0);
+}
+
+SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config)
     : config_(config) {
   gst_init(nullptr, nullptr);
   const bool text_encoder = config_.postprocess_module == "siglip2-text";
@@ -81,10 +168,8 @@ SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config,
     g_object_get(qnn, "backend-device-id", &applied, nullptr);
     if (config_.require_device_id && applied != static_cast<guint>(config_.htp_device_id))
       throw std::runtime_error("HTP device ID readback differs");
-    if (text_encoder || !live.rtsp_url.empty() || !live.frame_socket.empty()) {
-      std::cout << "[SIGLIP_HTP] model=" << config_.postprocess_module
-                << " backend-device-id=" << applied << std::endl;
-    }
+    std::cout << "[SIGLIP_HTP] model=" << config_.postprocess_module
+              << " backend-device-id=" << applied << std::endl;
     for (const auto& property : {std::pair<const char*, std::string>{"model", config_.model_path},
                                   {"backend", config_.backend_library},
                                   {"system", config_.system_library}}) {
@@ -121,47 +206,6 @@ SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config,
     }
     if (!input_linked || !gst_element_link_many(qnn, post, text, sink_, nullptr))
       throw std::runtime_error("SigLIP pipeline link failed");
-    if (!live.frame_socket.empty()) {
-      auto* shm = Make(pipeline_, "shmsrc", "scene_shm");
-      auto* caps = Make(pipeline_, "capsfilter", "scene_shm_caps");
-      auto* sink = Make(pipeline_, "appsink", "scene_frames");
-      SetCaps(caps, live.frame_caps.c_str());
-      g_object_set(shm, "socket-path", live.frame_socket.c_str(),
-                   "is-live", TRUE, "do-timestamp", TRUE, nullptr);
-      g_object_set(sink, "sync", FALSE, "async", FALSE, "max-buffers", 1u,
-                   "drop", TRUE, "enable-last-sample", FALSE, nullptr);
-      if (!gst_element_link_many(shm, caps, sink, nullptr))
-        throw std::runtime_error("shared scene frame source link failed");
-      live_sink_ = GST_ELEMENT(gst_object_ref(sink));
-      std::cout << "[SIGLIP_FRAME_SOURCE] shm=" << live.frame_socket << std::endl;
-    } else if (!live.rtsp_url.empty()) {
-      GError* parse_error = nullptr;
-      GstElement* capture = gst_parse_bin_from_description(
-          "rtspsrc name=scene_rtsp protocols=tcp latency=160 tcp-timeout=5000000 "
-          "! application/x-rtp,media=video,encoding-name=H264 "
-          "! rtph264depay ! h264parse ! v4l2h264dec "
-          "! video/x-raw,format=NV12 ! appsink name=scene_frames "
-          "sync=false async=false max-buffers=1 drop=true enable-last-sample=false",
-          FALSE, &parse_error);
-      if (parse_error || !capture) {
-        const std::string detail = parse_error ? parse_error->message : "missing capture bin";
-        g_clear_error(&parse_error);
-        if (capture) gst_object_unref(capture);
-        throw std::runtime_error("RTSP capture: " + detail);
-      }
-      if (!gst_bin_add(GST_BIN(pipeline_), capture)) {
-        gst_object_unref(capture);
-        throw std::runtime_error("cannot add RTSP capture");
-      }
-      GstElement* rtsp = gst_bin_get_by_name(GST_BIN(capture), "scene_rtsp");
-      live_sink_ = gst_bin_get_by_name(GST_BIN(capture), "scene_frames");
-      if (!rtsp || !live_sink_) {
-        if (rtsp) gst_object_unref(rtsp);
-        throw std::runtime_error("RTSP capture elements missing");
-      }
-      g_object_set(rtsp, "location", live.rtsp_url.c_str(), nullptr);
-      gst_object_unref(rtsp);
-    }
     bus_ = gst_element_get_bus(pipeline_);
     const auto state = gst_element_set_state(pipeline_, GST_STATE_PLAYING);
     if (state == GST_STATE_CHANGE_FAILURE) throw std::runtime_error("SigLIP PLAYING failed");
@@ -173,28 +217,7 @@ SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config,
 SiglipPipelineBuilder::~SiglipPipelineBuilder() {
   try { Stop(); } catch (...) {}
 }
-void SiglipPipelineBuilder::CheckBus() {
-  while (GstMessage* message = gst_bus_timed_pop_filtered(bus_, 0,
-                                    static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {
-    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
-      GError* error = nullptr;
-      gchar* debug = nullptr;
-      gst_message_parse_error(message, &error, &debug);
-      const std::string detail = error ? error->message : "unknown GStreamer error";
-      if (error) g_error_free(error);
-      g_free(debug);
-      gst_message_unref(message);
-      throw std::runtime_error("SigLIP pipeline: " + detail);
-    }
-    gst_message_unref(message);
-    throw std::runtime_error("unexpected SigLIP EOS");
-  }
-}
-GstSample* SiglipPipelineBuilder::PullLiveFrame(GstClockTime timeout) {
-  if (!live_sink_) throw std::runtime_error("SigLIP live capture unavailable");
-  CheckBus();
-  return gst_app_sink_try_pull_sample(GST_APP_SINK(live_sink_), timeout);
-}
+void SiglipPipelineBuilder::CheckBus() { CheckPipelineBus(bus_); }
 
 Embedding SiglipPipelineBuilder::Infer(const std::vector<std::uint8_t>& input, int timeout_ms,
                                       const std::function<void()>& heartbeat) {
@@ -274,7 +297,6 @@ void SiglipPipelineBuilder::Stop() {
     if (gst_element_get_state(pipeline_, &current, &pending, 10 * GST_SECOND) ==
         GST_STATE_CHANGE_FAILURE || current != GST_STATE_NULL) clean = false;
   }
-  if (live_sink_) { gst_object_unref(live_sink_); live_sink_ = nullptr; }
   if (bus_) { gst_object_unref(bus_); bus_ = nullptr; }
   if (pipeline_) { gst_object_unref(pipeline_); pipeline_ = nullptr; }
   if (!clean) throw std::runtime_error("SigLIP pipeline did not reach NULL");

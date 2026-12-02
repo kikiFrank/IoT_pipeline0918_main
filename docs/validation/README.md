@@ -2,6 +2,29 @@
 
 本目录记录明确版本与环境的测试矩阵和验收摘要。[工程知识库](../engineering-notes/README.md) 保留不同版本的历史结果。
 
+## 2026-11-30 SigLIP2 单 worker 验收
+
+在 165 板端 `/mnt/workspace/1126/ai-box_stream_pipeline` 构建并使用现有 `scripts/start_all/start_rtsp.sh`、`scripts/start_all/stop_rtsp.sh` 验收。默认快照中 `max_group_size=4`，验收计划为三个四路 CNN TimeMux 组，`cam-004`、`cam-007`、`cam-008`、`cam-011` 共用一个 SigLIP2 Scene 进程和一个图像编码器。[统一启停](../architecture/runtime_lifecycle.md#2-统一-rtsp-启停)
+
+| 验收范围 | 实测结果 |
+|---|---|
+| 12 路混跑 | `run-d9zwh863` 通过 60 秒验证，12 路 CNN 和 5 个 SigLIP2 场景均持续出结果。运行状态记录一个 CNN 和一个 Scene 进程，Scene 日志记录一次图像编码器初始化 |
+| 图像与文本配对 | 将四路各自的固定帧分别输入旧版单相机 worker 和新版共享 worker，5 个场景输出的正、负分数完全一致 |
+| 告警与截图 | `run-up_27qy1` 共核对四路 16 条真实告警。规则、`camera_id`、推理 `frame_id` 与数据库关联的截图和缩略图匹配，图片文件存在 |
+| 单路断流 | `run-52pmbnp1` 用临时 RTSP 代理切断 `cam-004` 约 19 秒。分数停止后其余三路各有 17 次更新，最大间隔约 1.01 秒，supervisor 标记 `degraded`。重新放开代理后的 12 秒内 `cam-004` 未恢复出分 |
+| 内存复测与停止 | `run-1e3fjmak` 通过 75 秒验证。验收后执行停止入口，确认本次进程已退出、8555 释放 |
+
+内存对比使用就绪后第 30、45、60 秒的合计 PSS 中位数。每个采样点只统计 CNN 主进程和本次统一入口启动的 SigLIP2 Scene worker。
+
+| 板端与批次 | SigLIP2 worker 数 | Pipeline 合计 PSS |
+|---|---:|---:|
+| 57 旧版 `run-h60yozkq` | 4 | 3.98 GiB |
+| 165 新版 `run-1e3fjmak` | 1 | 2.25 GiB |
+
+跨板实测相差 1.73 GiB，约为旧版样本的 43.5%。差值包含两台设备的运行环境差异。本轮业务验收覆盖本地告警和图片关联，云端上传和长时间内存走势待分别验证。
+
+165 的运行日志位于项目 `output/unified_rtsp/run-*/`。固定帧对照在 165 的 `/mnt/workspace/1126/siglip_shared_Pt2fHa/fixed_njP4GU/compare.log`。工作站的 `11-30/find_reason/_/` 目录下保存了 57 的 `memory_samples.jsonl` 和 165 的 `165-siglip-memory-ab/165-pipeline-memory.jsonl`。
+
 ## 2026-11-26 · 165 板端统一 RTSP 启停
 
 验收目录为 `/mnt/workspace/1126/ai-box_stream_pipeline`，使用 `bash scripts/start_all/start_rtsp.sh` 正常启动，就绪后连续观测，再显式执行 `bash scripts/start_all/stop_rtsp.sh`。[启停入口与就绪判据](../architecture/runtime_lifecycle.md#2-统一-rtsp-启停)

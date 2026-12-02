@@ -27,7 +27,7 @@
 ## 如何加回统一 Pipeline
 
 1. **恢复 Face 专用文件**。若已清理，从备份分支 `dev_20261125_simplify_before` 的 `5e40fe1` 取回 Face 插件、overlay、元数据头文件、SCRFD BIN、旧模型条目和插件配置。共享的 Builder、主程序、CMake 和构建脚本按文件差异合并 Face 相关段落，保留当前 PPE、Light 和告警截图 Zone 改动。模型、插件 JSON 和 kernel 目录可以迁到干净的位置，再重新设置路径。
-2. **补统一 supervisor 的可选配置**。建议新增 `cnn.face`，包含 `enabled`、`model_id`、`element`、`model_path`、`config_path`。默认关闭。启用时静态校验字段、CNN 摄像头和执行模式，启动 preflight 检查 Face 文件及插件。渲染时输出 `[face]` 和独立的 SCRFD 模型 TXT，并把该 TXT 纳入 CNN 的 `[models]` include。沿用 PPE／Light 的 stage 配置，SigLIP2 继续使用各自的场景入口。
+2. **补统一 supervisor 的可选配置**。建议新增 `cnn.face`，包含 `enabled`、`model_id`、`element`、`model_path`、`config_path`。默认关闭。启用时静态校验字段、CNN 摄像头和执行模式，启动 preflight 检查 Face 文件及插件。渲染时输出 `[face]` 和独立的 SCRFD 模型 TXT，并把该 TXT 纳入 CNN 的 `[models]` include。沿用 PPE／Light 的 stage 配置和 SigLIP2 共享进程的各相机场景配置。
 3. **对齐三处路径基准**。运行 TXT 的 `include` 相对生成的 `pipeline.txt`。模型条目的 `model_path` 和 `config_path` 相对 CNN 可执行文件目录，或者渲染成绝对路径。插件 JSON 内的 `scrfd_model`、`opencl_kernel_path` 相对 JSON 文件目录。移动 JSON 时同步更新这两个值，并保留现有的简单多行 JSON 格式。
 4. **在原 CNN 构图启用 Face**。沿用下面的插入位置，每个 TimeMux 组一套插件。当前 `FacePlan` 是全局开关，启用后覆盖该 CNN 进程的各组。只给部分摄像头启用时，需要另行设计分组或按摄像头的启用策略。当前多 HTP 时 Face 按组使用 `(组序号 + 1) % 2`，还要实测与 PPE、Light、SigLIP2 混跑时的资源分配。
 

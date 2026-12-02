@@ -1,18 +1,51 @@
 #!/usr/bin/env python3
-"""Sync Data Manager camera URLs into the split unified RTSP snapshot."""
+"""Sync Data Manager camera URLs into the split unified RTSP snapshot.
+
+The snapshot is keyed by *source*: each of its 12 profiles has a fixed
+rtsp_url and the algorithm/scene assignment that belongs to that physical
+view. This tool re-points the 12 camera TXT files at the cameras registered
+in the Data Manager, matching by URL so the algorithm follows the source
+instead of the slot order.
+
+MediaMTX bridge URLs are resolved to their upstream through
+``/etc/mediamtx/bridge/cameras.conf`` before the match; the bridge URL itself is
+written into the TXT so the pipeline consumes the same stream as the UI preview.
+The bridge mapping can also be given with ``--bridge-conf``.
+
+URL matching uses the same 12 sources as the snapshot (or their bridge
+upstreams). Sites with different cameras supply a camera table with --map.
+
+Usage (Pipeline root):
+
+    python3 tools/sync_cameras_to_unified_rtsp.py                     # preview
+    python3 tools/sync_cameras_to_unified_rtsp.py --apply             # write
+    python3 tools/sync_cameras_to_unified_rtsp.py --write-map-template site-cameras.toml
+    python3 tools/sync_cameras_to_unified_rtsp.py --map site-cameras.toml --apply
+
+The packaged snapshot covers the lab sources. A site with new sources writes a
+camera table (camera_id = profile slot) so every camera keeps the algorithm and
+scenes intended for it. Slot definitions come from profile_slots.toml beside
+the snapshot, with the packaged definitions as the default for custom snapshots.
+"""
 
 import argparse
 import json
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
+import tomllib
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from rtsp_supervisor import CONFIG, ROOT, load_split_config, validate
+
+BRIDGE_CONF = Path("/etc/mediamtx/bridge/cameras.conf")
+PROFILE_SLOTS = (ROOT / CONFIG).with_name("profile_slots.toml")
+CAMERA_IDS = {f"cam-{i:03}" for i in range(1, 13)}
 
 
 def request(nats_url, subject, body):
@@ -32,29 +65,135 @@ def request(nats_url, subject, body):
     raise RuntimeError(f"No response on {subject}")
 
 
-def plan_updates(snapshot, config, cameras):
-    current = config["cameras"]
-    by_url = {row["source"]: row for row in current.values()}
-    urls = {row["camera_id"]: row["rtsp_url"] for row in cameras}
-    if (len(cameras) != 12 or set(urls) != {f"cam-{i:03}" for i in range(1, 13)}
-            or len(set(urls.values())) != 12 or set(urls.values()) != set(by_url)
-            or any(not row["enabled"] for row in cameras)):
-        raise ValueError("Expected cam-001 through cam-012, enabled, with the same 12 unique RTSP URLs")
+def read_bridge_map(path):
+    """Return {camera-bridge-name: upstream-url}; the file is root-only 0600.
+
+    The whole directory is 0700 root, so even stat() fails as ubuntu: fall back
+    to `sudo -n cat` (the branch's start script already relies on NOPASSWD sudo).
+    """
+    if not path:
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except PermissionError:
+        result = subprocess.run(["sudo", "-n", "cat", str(path)],
+                                capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            if "No such file" in result.stderr:
+                return {}
+            raise OSError(f"cannot read {path}: {result.stderr.strip() or 'permission denied'}")
+        text = result.stdout
+    mapping = {}
+    for line in text.splitlines():
+        name, separator, upstream = line.partition("\t")
+        if separator and name and upstream:
+            mapping[name.strip()] = upstream.strip()
+    return mapping
+
+
+def split_camera_url(url):
+    try:
+        return urlsplit(url)
+    except ValueError:
+        raise ValueError("Invalid RTSP source URL") from None
+
+
+def source_label(url):
+    source = split_camera_url(url)
+    host = source.netloc.rsplit("@", 1)[-1]
+    return f"{host}{source.path}"
+
+
+def upstream_of(url, bridge_map):
+    """Resolve a bridge URL to its upstream (None when it is not a bridge)."""
+    name = split_camera_url(url).path.rsplit("/", 1)[-1]
+    return bridge_map.get(name)
+
+
+def canonical(url, bridge_map):
+    """Source identity: a bridge URL is identified by its upstream.
+
+    The snapshot itself may already hold bridge URLs from an earlier sync, so
+    both sides go through this before matching; otherwise the second sync fails
+    once the bridge address changes although the upstream is the same.
+    """
+    return upstream_of(url, bridge_map) or url
+
+
+def read_profile_slots(snapshot):
+    path = snapshot.with_name(PROFILE_SLOTS.name)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        content = PROFILE_SLOTS.read_text(encoding="utf-8")
+    slots = tomllib.loads(content)["profiles"]
+    if set(slots) != CAMERA_IDS:
+        raise ValueError("Profile slots must contain cam-001..cam-012")
+    return slots
+
+
+def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
+    """Build the TXT changes.
+
+    mapping=None: match each camera to the snapshot profile with the same source
+    (URL identity). `mapping` (camera_id -> profile slot) is the explicit table
+    for sites whose sources are new: the algorithm/scene of the named profile
+    slot is applied to that camera.
+    """
+    rows = sorted(cameras, key=lambda row: row["camera_id"])
+    if (len(rows) != 12 or {row["camera_id"] for row in rows} != CAMERA_IDS
+            or any(not row["enabled"] for row in rows)):
+        raise ValueError("Expected cam-001 through cam-012, all enabled")
+
+    if mapping is not None:
+        if set(mapping) != CAMERA_IDS or set(mapping.values()) != CAMERA_IDS:
+            raise ValueError("The camera table must map cam-001..cam-012 onto "
+                             "cam-001..cam-012 one-to-one")
+        # Camera files already contain the last applied mapping. Resolve the
+        # right-hand side against the packaged profiles every time.
+        slots = read_profile_slots(snapshot)
+        profiles = {cid: slots[slot] for cid, slot in mapping.items()}
+    else:
+        by_source = {canonical(row["source"], bridge_map): row for row in config["cameras"].values()}
+        if len(by_source) != 12:
+            raise ValueError("Snapshot profiles do not resolve to 12 distinct sources")
+        profiles = {}
+        for row in rows:
+            url = row["rtsp_url"]
+            source = canonical(url, bridge_map)
+            if source not in by_source:
+                hint = (" (no bridge mapping for this path)" if "-bridge" in url
+                        else f" (snapshot knows {len(by_source)} other sources)")
+                raise ValueError(
+                    f"{row['camera_id']}: source not in the packaged unified_rtsp snapshot: "
+                    f"{source_label(url)}{hint}\n"
+                    "The packaged snapshot covers the lab sources only. For a site with new sources\n"
+                    "write a camera table (camera_id -> profile slot) and pass it with --map, e.g.:\n"
+                    "  python3 tools/sync_cameras_to_unified_rtsp.py --map site-cameras.toml --apply\n"
+                    "  python3 tools/sync_cameras_to_unified_rtsp.py --write-map-template site-cameras.toml\n"
+                    "The table keeps each camera on the algorithm/scene intended for it.")
+            profiles[row["camera_id"]] = by_source[source]
+
+    if len({row["rtsp_url"] for row in rows}) != 12:
+        raise ValueError("Expected 12 unique camera URLs (duplicate DB URLs?)")
 
     groups = {"ppe": [], "light": [], "scene": []}
     changes = {}
-    for cid, url in sorted(urls.items()):
-        profile = by_url[url]
+    for row in rows:
+        cid = row["camera_id"]
+        profile = profiles[cid]
         scenes = profile.get("scenes", [])
         kind = "scene" if scenes else profile["cnn"]
         groups[kind].append(cid)
         code = config["cnn"]["profiles"][profile["cnn"]]["algorithm"]["algorithm"]["code"]
         file = Path("streams") / f"{cid}.txt"
         text = (snapshot.parent / file).read_text(encoding="utf-8")
-        text, url_count = re.subn(r"(?m)^rtsp_url=.*$", lambda _: f"rtsp_url={url}", text)
-        text, algorithm_count = re.subn(r"(?m)^algorithm=.*$", f"algorithm={code}", text)
-        if url_count != 1 or algorithm_count != 1:
-            raise ValueError(f"{file}: expected one rtsp_url and one algorithm")
+        for key, value in (("rtsp_url", row["rtsp_url"]), ("algorithm", code), ("name", row["name"])):
+            text, count = re.subn(rf"(?m)^{key}=.*$", lambda _: f"{key}={value}", text)
+            if count != 1:
+                raise ValueError(f"{file}: expected one {key} entry")
         text = re.sub(r"(?m)^scenes=.*\n?", "", text)
         if scenes:
             text = text.rstrip("\n") + "\nscenes=" + ",".join(scenes) + "\n"
@@ -68,7 +207,7 @@ def plan_updates(snapshot, config, cameras):
     if count != 1:
         raise ValueError("Expected one list of 12 stream includes in the unified snapshot")
     changes[Path(snapshot.name)] = content
-    return urls, groups, changes
+    return {row["camera_id"]: row["rtsp_url"] for row in rows}, groups, changes
 
 
 def install_changes(snapshot, changes):
@@ -85,19 +224,48 @@ def install_changes(snapshot, changes):
             temporary.replace(dest)
 
 
+def read_camera_map(path):
+    table = tomllib.loads(path.read_text(encoding="utf-8")).get("cameras", {})
+    return {str(key): str(value) for key, value in table.items()}
+
+
+def write_map_template(path, cameras):
+    lines = ["# Site camera table: camera_id = profile slot (cam-001..cam-012).",
+             "# The right-hand side decides the algorithm/scenes; keep one-to-one.",
+             "[cameras]"]
+    for row in sorted(cameras, key=lambda item: item["camera_id"]):
+        name = " ".join(row.get("name", "").splitlines())
+        source = source_label(row.get("rtsp_url", ""))
+        lines.append(f'"{row["camera_id"]}" = "{row["camera_id"]}"  '
+                     f"# {name}  {source}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"camera table template written: {path}")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--snapshot", type=Path, default=ROOT / CONFIG)
+    parser.add_argument("--bridge-conf", type=Path, default=BRIDGE_CONF,
+                        help=f"MediaMTX bridge mapping (default: {BRIDGE_CONF})")
+    parser.add_argument("--map", type=Path,
+                        help="camera table (camera_id = profile slot) for sites with new sources")
+    parser.add_argument("--write-map-template", type=Path,
+                        help="write a camera table template from the device DB and exit")
     parser.add_argument("--apply", action="store_true", help="Write the previewed TXT changes")
     args = parser.parse_args()
     config = load_split_config(args.snapshot)
     validate(config)
+    bridge_map = read_bridge_map(args.bridge_conf)
     cameras = request(config["runtime"]["nats_url"], "rpc.datamgr.camera.list", {})["cameras"]
-    urls, groups, changes = plan_updates(args.snapshot, config, cameras)
+    if args.write_map_template:
+        write_map_template(args.write_map_template, cameras)
+        return
+    mapping = read_camera_map(args.map) if args.map else None
+    urls, groups, changes = plan_updates(args.snapshot, config, cameras, bridge_map, mapping)
     for kind, members in groups.items():
         for cid in members:
-            source = urlsplit(urls[cid])
-            print(f"{kind:5} {cid}.txt  {source.hostname}:{source.port}{source.path}")
+            print(f"{kind:5} {cid}.txt  {source_label(urls[cid])}")
     if args.apply:
         install_changes(args.snapshot, changes)
     print("12 stream files and include order written." if args.apply else "Preview only. Use --apply to write.")

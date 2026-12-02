@@ -43,7 +43,7 @@ Worker [ImagePreprocess](../../src/siglip_worker/ImagePreprocess.cpp) 用 libjpe
 |---|---|---|
 | CNN 发布 | detection.frame | FrameEvent Protobuf v2；Core NATS，有界 pending 与 latest-per-camera 重发，不是持久 exactly-once |
 | SigLIP2 Scene 发布 | `scene.siglip2.score` | Core JSON，包含相机、场景、帧、采集时间、stream_epoch、sample_sequence、monotonic_ms、prompt_version 和正负分数 |
-| SigLIP2 Scene 订阅 | `event.pipeline.snapshot.request.siglip2` | 相机过滤，按 frame_id 取缓存。该 subject 关闭时间回退 |
+| SigLIP2 Scene 订阅 | `event.pipeline.snapshot.request.siglip2` | 一个订阅处理本 worker 负责的相机，按 `camera_id` 和 `frame_id` 精确匹配缓存。该 subject 关闭时间回退 |
 | CNN 订阅 | event.pipeline.snapshot.request | JSON，必填 alarm_id/camera_id；可选 frame_id/source_event_id/occurred_at_ms；回调解析并入队 |
 | CNN 发布 | event.pipeline.snapshot.failed | JSON alarm_id/reason；无法解析并提取身份的非法请求只计数/日志，不保证发失败事件 |
 | CNN 发布 | event.stream.media_ready | JSON，见 MediaReadyEvent；不得与 datamgr alarm_ready 混同 |
@@ -65,7 +65,9 @@ Zone 快照包含非负整数 `config_version` 和 `zones` 列表。启用的条
 
 ## 5. SigLIP2 实时场景的正负分数
 
-JSON 配置写入每个场景的正负文本、各 64 个预分词 token 和 prompt_version。Supervisor 将同相机多组场景写入一个进程配置，要求使用同一 ROI。Scene 进程在同一个 HTP 先完成 Text Encoder 推理并释放它，然后开启实时 Image Encoder。优先选择设备节点 `/dev/fastrpc-cdsp1` 对应的 HTP 1，存在 `/dev/fastrpc-cdsp` 时可回退到 HTP 0。候选向量留在进程内，流重连继续复用。
+每相机 JSON 写入各场景的正负文本、各 64 个预分词 token 和 `prompt_version`。同相机的场景使用同一 ROI。统一入口生成一份 `siglip2.json`，通过 `camera_configs` 加载各相机 JSON。Scene 进程在同一个 HTP 用一个 Text Encoder 一次性计算全部候选向量，释放后启动四路共用的 Image Encoder。优先使用 `/dev/fastrpc-cdsp1` 对应的 HTP 1，存在 `/dev/fastrpc-cdsp` 时可回退到 HTP 0。候选向量按相机和场景保存在进程内，取帧源重连后继续复用。
+
+Scene 按该相机的 ROI 预处理输入，通过 PTS 校验将图像向量与已提交的帧对应，随后只与该相机配置的各场景向量计算分数。分数发布前，原始截图帧以同一 `camera_id` 和 `frame_id` 写入缓存。Rule Engine、截图请求和媒体消息沿用既有字段。
 
 SceneMain 使用两种 L2 归一化向量的点积为 cosine，以 `100 / (1 + exp(-(112.66890226978423 * cosine - 16.771724700927734)))` 分别计算正负分数。Wire 字段沿用 `clutter_score`（正）和 `clean_score`（负）。Rust 按两分之差和对应场景的阈值、连续样本、恢复与冷却判定。阈值见 [各场景配置](../../config_snapshots/unified_rtsp/scenes/)，行为见 [C++ 场景主程序](../../src/siglip_worker/SceneMain.cpp) 与 [Rust 场景监测](../../../IoT_edge/aibox/crates/aibox-rule_engine/src/rule/workstation_organization_monitor.rs)。
 

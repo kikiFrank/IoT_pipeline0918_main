@@ -10,6 +10,7 @@
 | [04 · 事件、媒体与 Andon](04_events_nats_media_andon.md) | 事件契约、逐事件图片可追溯、Events 截图 Zone 热更新、灯色和手势业务时序 |
 | `05_validation_failures_and_checklists.md` | 已验收实验边界、已知失败/未闭环状态、回归矩阵和检查清单 |
 | [06 · Face 复接手册](06_face_unified_pipeline_reintegration.md) | Face 的代码、插件、模型和配置依赖，以及接回统一 Pipeline 的步骤 |
+| [07 · 旧版分段时延测量](07_legacy_pipeline_latency_measurement.md) | 解码、PRE、双阶段 YOLO、Mosaic 与编码的测点、逐样本统计及现版覆盖差异 |
 
 ## 原始 docs 的处理
 

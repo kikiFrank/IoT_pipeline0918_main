@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "aibox/adapter/NatsAdapter.hpp"
 #include "aibox/media/AnomalySnapshotService.hpp"
@@ -25,7 +26,7 @@ class SnapshotRequestSubscriber {
   SnapshotRequestSubscriber(aibox::adapter::NatsAdapter& nats,
                             AnomalySnapshotService& service,
                             std::string subject = kSubject,
-                            std::string camera_id = {});
+                            std::vector<std::string> camera_ids = {});
   ~SnapshotRequestSubscriber();
 
   SnapshotRequestSubscriber(const SnapshotRequestSubscriber&) = delete;
@@ -51,7 +52,7 @@ class SnapshotRequestSubscriber {
   aibox::adapter::NatsAdapter& nats_;
   AnomalySnapshotService& service_;
   const std::string subject_;
-  const std::string camera_id_;
+  const std::vector<std::string> camera_ids_;
   std::atomic<bool> started_{false};
   std::atomic<uint64_t> received_{0};
   std::atomic<uint64_t> rejected_{0};

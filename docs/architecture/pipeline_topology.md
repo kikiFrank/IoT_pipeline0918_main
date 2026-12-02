@@ -1,6 +1,6 @@
 # Pipeline 拓扑与运行模式
 
-> 源码核对日期 2026-11-25。基准为主工作区当前源码及配置。既有板端证据见 [验收索引](../validation/README.md)。
+> 第 6 节源码与板端拓扑核对日期为 2026-11-30。各运行批次见 [验收索引](../validation/README.md)。
 
 ## 1. 构图入口与模式（verified）
 
@@ -55,9 +55,9 @@ Builder 可按 `AIBOX_WEBRTC_SPLITTER=camsplit` 使用 appsink/appsrc 拷贝式 
 
 PPE 算法文件里的 `then=light1121` 生成两级全帧串联，每级经 `tee`、有界 `queue` 和同步 `qtimetamux` 合并该帧的检测结果。串联组在 `tee` 前最多排队两帧，队列满时丢最旧帧。分叉后的推理、旁路和 metadata 队列保留帧配对。串联组的 `qtivoverlay` 最多绘制 50 个 ROI，超出的检测会在绘制后恢复到帧元数据，供检测事件和规则继续使用。[PPE 算法配置](../../config_snapshots/unified_rtsp/algorithms/ppe.txt) · [GStreamer 构图器](../../src/pipeline/GstPipelineBuilder.cpp)
 
-同时配置 `cnn` 与 `scenes` 的相机，由 CNN 进程在最后一级 `qtimetamux` 后、绘制前复制 NV12，经每相机共享内存 socket 交给 Scene 进程。发布队列保留最新帧，场景侧沿用约 1 Hz 采样。`cam-007` 的两组词共用一份图像向量。12 路均由 CNN 进程解码，分配见系统总览。[Supervisor](../../tools/rtsp_supervisor.py) · [场景主程序](../../src/siglip_worker/SceneMain.cpp) · [相机分配](system_overview.md)
+同时配置 `algorithm` 与 `scenes` 的 TXT 相机，由 CNN 进程在最后一级 `qtimetamux` 后、绘制前复制 NV12，经各自的共享内存 socket 交给同一个 Scene 进程。每路接收队列保留最新帧，Scene 轮询各路，按目标频率每秒取一帧，每次向同一个 Image Encoder 提交一帧并等待对应 PTS 的结果。各相机独立维护 ROI、文本向量和取帧状态。`cam-004` 的两个场景复用同一帧的图像向量。[Supervisor](../../tools/rtsp_supervisor.py) · [场景主程序](../../src/siglip_worker/SceneMain.cpp) · [相机分配](system_overview.md)
 
-TimeMux 选用 `canonical_raw`，主配置给出 1920×1080 NV12、progressive 的 group caps。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
+TimeMux 使用 `max_group_size=4` 切分 CNN 输入，SigLIP2 进程由 supervisor 根据启用了场景的相机生成。TimeMux 的 `canonical_raw` 组 caps 为 1920×1080 NV12、progressive。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
 
 ## 7. 历史快照与运行证据
 

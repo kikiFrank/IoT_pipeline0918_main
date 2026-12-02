@@ -122,6 +122,8 @@ def render(config, run):
         if len(os.fsencode(path)) >= 108:
             raise ValueError(f"Scene socket path exceeds the Unix socket limit: {path}")
 
+    scene_configs = []
+    expected_scores = []
     for camera_id, row in config["cameras"].items():
         if "scenes" not in row:
             continue
@@ -141,7 +143,12 @@ def render(config, run):
                 for name, pair in zip(row["scenes"], pairs)
             ],
         })
-        workers.append({"name": camera_id, "expected": [f"{camera_id}/{name}" for name in row["scenes"]],
+        scene_configs.append(destination.name)
+        expected_scores.extend(f"{camera_id}/{name}" for name in row["scenes"])
+    if scene_configs:
+        destination = native / "siglip2.json"
+        write_json(destination, {"camera_configs": scene_configs})
+        workers.append({"name": "siglip2", "expected": expected_scores,
                         "argv": [str(ROOT / runtime["siglip_binary"]), str(destination)]})
 
     if cnn_cameras:

@@ -1,6 +1,6 @@
 # 运行生命周期、进程与资源管理
 
-> 源码核对日期 2026-11-26。基准为主工作区当前源码及配置。既有板端证据见 [验收索引](../validation/README.md)。
+> 统一启停与 SigLIP2 源码核对日期为 2026-11-30。板端证据见 [验收索引](../validation/README.md)。
 
 ## 1. 主进程（verified）
 
@@ -22,7 +22,8 @@ bash scripts/start_all/stop_rtsp.sh
 - `--check` 默认解析 `config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt` 和相对路径 `include`，并检查静态配置。`--print-rules` 从各场景的 `[rule]` 打印 SigLIP2 规则 TOML 片段。`--config` 可显式选择另一套 TXT 快照或兼容的 JSON。启停时使用同一配置，确保 `state_dir` 相同。
 - 统一启动和独立 PPE／Light 启动共用 `_start_adreno_weston_forceon.sh`。该脚本仅在专用 `aibox-weston.service` 未运行时启动它。Weston 使用 headless/Pixman 和独立的 `/run/aibox-wayland/wayland-aibox` socket，GDM 继续负责实体桌面。环境脚本设置 Adreno EGL，图形检查校验服务、运行目录归属、五次 socket 连接、KGSL 权限和 Adreno ICD。
 - Supervisor 预检模型及二进制路径、NATS TCP、标注 RTSP bind，以及运行中 Rule Engine 实际读取的 SigLIP2 TOML。PPE 配置由 Rule Engine 单独读取。Supervisor 为每次运行生成 config、`workers.json`、`policy.json`、`state.json`、独立 registry 和日志，记录在 `output/unified_rtsp/run-*`。
-- 有共享帧的配置先启动 CNN，再启动消费这些帧的 SigLIP2 Scene。独立 RTSP 场景沿用原启动顺序。CNN 检查 PLAYING 和每相机 AGG 帧进展，SigLIP2 检查文本编码就绪及每个相机、场景的分数进展。启动错误或工作进程退出触发本次 worker 清理。普通运行在 ready 后继续监测停滞并标记 degraded。`bash scripts/start_all/start_rtsp.sh --verify-seconds 60` 在全体 ready 后进入稳定性窗口，并在验收结束时停止本次运行。
+- 有共享帧的配置先启动 CNN，再启动一个 `aibox_siglip_scene`。本次运行的 `config/siglip2.json` 通过 `camera_configs` 引用各相机 JSON，场景进程日志为 `siglip2.log`。CNN 检查 PLAYING 和每相机 AGG 帧进展，Scene 检查文本编码就绪及各 `camera_id/scene` 的分数进展。独立 SigLIP2 场景脚本可继续使用单相机 JSON。
+- 启动错误或工作进程退出触发本次 worker 清理。正常运行中，缺帧的 Scene 输入按路重试，supervisor 将停滞项写入 `state.json` 并把运行状态标记为 `degraded`。`bash scripts/start_all/start_rtsp.sh --verify-seconds 60` 在全体就绪后执行严格验收，发现停滞或重连即报失败，在验收结束时停止本次运行。上游 RTSP 自动恢复的实测范围见 [单 worker 验收](../validation/README.md#2026-11-30-siglip2-单-worker-验收)。
 - 停止按 `current.json` 找本次 supervisor 和 worker，校验 PID、启动时刻、可执行路径与 boot ID，通过 pidfd 向匹配进程发送信号。先 TERM 后限时检查，工作进程需要强制退出时记录 `forced_pids` 并标记失败。状态文件保留停止证据。
 
 源码：[启动入口](../../scripts/start_all/start_rtsp.sh) · [停止入口](../../scripts/start_all/stop_rtsp.sh) · [Supervisor](../../tools/rtsp_supervisor.py) · [Weston unit](../../scripts/systemd/aibox-weston.service) · [图形检查](../../scripts/aibox_graphics_gate.sh)
@@ -58,5 +59,7 @@ Worker 的 durable/本地提交/ACK 顺序见 [数据契约](data_contracts.md)�
 Rule Engine 和 Rule Projector 使用 `/etc/aibox/rule_engine.runtime.toml`。当次部署含 5 个 SigLIP2 场景和 4 路 PPE 规则。微服务重启后可用服务健康检查、摄像头和 Zone 查询、JetStream Projector consumer 以及统一 Pipeline 预检验证依赖。[板端验收](../validation/README.md#2026-11-26--165-板端微服务重启)
 
 ## 6. 已有板端证据
+
+2026-11-30 使用同一部署目录验收新版。正常 12 路运行有一个 CNN 进程和一个 SigLIP2 Scene 进程，后者共用一个图像编码器。各相机持续出分、告警截图关联、断流隔离和内存记录见 [单 worker 验收](../validation/README.md#2026-11-30-siglip2-单-worker-验收)。
 
 2026-11-26 在 `/mnt/workspace/1126/ai-box_stream_pipeline` 板端构建并执行统一启停。重试轮 Ready 后连续观察 60.9 秒，8 路 CNN 标注流可拉取，4 路 SigLIP2 的 5 个场景持续产出分数。停止后确认本次 supervisor 与 5 个工作进程退出、8555 释放。首轮断连、重试和微服务重启分别记录。[验收索引](../validation/README.md)

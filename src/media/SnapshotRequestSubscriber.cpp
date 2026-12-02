@@ -1,5 +1,7 @@
 #include "aibox/media/SnapshotRequestSubscriber.hpp"
 
+#include <algorithm>
+
 #include <cstdlib>
 #include <iostream>
 #include <utility>
@@ -65,9 +67,9 @@ bool ExtractInt64(const std::string& json, const std::string& key,
 
 SnapshotRequestSubscriber::SnapshotRequestSubscriber(
     aibox::adapter::NatsAdapter& nats, AnomalySnapshotService& service,
-    std::string subject, std::string camera_id)
+    std::string subject, std::vector<std::string> camera_ids)
     : nats_(nats), service_(service), subject_(std::move(subject)),
-      camera_id_(std::move(camera_id)) {}
+      camera_ids_(std::move(camera_ids)) {}
 
 SnapshotRequestSubscriber::~SnapshotRequestSubscriber() { Stop(); }
 
@@ -134,7 +136,9 @@ void SnapshotRequestSubscriber::OnMessage(const std::string& /*subject*/,
               << std::endl;
     return;
   }
-  if (!camera_id_.empty() && request.camera_id != camera_id_) return;
+  if (!camera_ids_.empty() &&
+      std::find(camera_ids_.begin(), camera_ids_.end(), request.camera_id) == camera_ids_.end())
+    return;
   received_.fetch_add(1);
   request.exact_frame = subject_ == kSiglip2Subject;
 
