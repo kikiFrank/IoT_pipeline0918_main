@@ -10,6 +10,7 @@
 #include "aibox/common/Types.hpp"
 #include "aibox/orchestrator/Plan.hpp"
 #include "aibox/pipeline/BatchLockstep.hpp"
+#include "aibox/pipeline/RtspReconnect.hpp"
 
 namespace aibox::pipeline {
 
@@ -69,6 +70,7 @@ struct RuntimeRegistry {
     GstElement* depay = nullptr;
   };
   std::vector<RtspPadLinkCtx> rtsp_pad_contexts;
+  std::vector<std::unique_ptr<RtspReconnect>> rtsp_inputs;
 
   // appsink entries for postprocess text_src side-channel
   struct AppSinkEntry {

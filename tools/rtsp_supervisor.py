@@ -223,7 +223,8 @@ def render(config, run):
             for section, files in (("streams", streams), ("algorithms", algorithms), ("models", models)):
                 out.write(f"\n[{section}]\n" + "".join(f"include={file}\n" for file in files))
         args = [str(ROOT / runtime["cnn_binary"]), "--snapshot", str(destination),
-                "--run-forever", "--media-dir", str(ROOT / runtime["media_dir"])]
+                "--run-forever", "--rtsp-reconnect",
+                "--media-dir", str(ROOT / runtime["media_dir"])]
         for camera_id, path in frame_sockets.items():
             args.extend(["--scene-frame-socket", camera_id, str(path)])
         cnn_worker = {"name": "cnn", "expected": list(cnn_cameras), "argv": args}
@@ -322,7 +323,7 @@ class Worker:
                     break
                 self.offset += len(raw_line)
                 line = raw_line.decode(errors="replace")
-                if "[SIGLIP_SCENE_RECONNECT]" in line:
+                if "[SIGLIP_SCENE_RECONNECT]" in line or "[RTSP_INPUT_CLOSE]" in line:
                     self.reconnects += 1
                 if "[PIPELINE_READY] state=PLAYING" in line or "[SIGLIP_SCENE_TEXT_READY]" in line:
                     self.ready = True
@@ -386,7 +387,8 @@ def serve(run):
 
     def ready(worker):
         poll_all()
-        return worker.ready and not worker.missing(policy["startup_timeout_seconds"])
+        return worker.ready and (not policy["verify_seconds"] or
+                                 not worker.missing(policy["startup_timeout_seconds"]))
 
     try:
         for spec in specs:
@@ -402,11 +404,12 @@ def serve(run):
                 raise RuntimeError(f"{error}; missing={worker.missing(policy['startup_timeout_seconds'])}") from error
 
         poll_all()
-        if stalled := stale():
+        stalled = stale()
+        if stalled and policy["verify_seconds"]:
             raise RuntimeError(f"Streams stalled during startup: {', '.join(stalled)}")
         initial = {key: value for worker in workers for key, value in worker.total.items()}
         started = time.monotonic()
-        state["status"] = "ready"
+        state.update(status="degraded" if stalled else "ready", stalled=stalled)
         write_json(run / "state.json", state)
         while True:
             time.sleep(0.2)
@@ -523,7 +526,7 @@ def start(config, verification):
 
     def result():
         state = snapshot(run)
-        if state.get("status") in TERMINAL or (not verification and state.get("status") == "ready"):
+        if state.get("status") in TERMINAL or (not verification and state.get("status") in {"ready", "degraded"}):
             return state
         if supervisor.poll() is not None:
             raise RuntimeError(f"Supervisor exited; see {run / 'supervisor.log'}")
@@ -532,7 +535,7 @@ def start(config, verification):
     state = wait_until(result, len(specs) * runtime["startup_timeout_seconds"] + verification + STOP_SECONDS + 10,
                        "Supervisor wait expired")
     print(json.dumps(state, indent=2))
-    return 0 if state["status"] in {"ready", "passed"} else 1
+    return 0 if state["status"] in {"ready", "degraded", "passed"} else 1
 
 
 def stop(config):

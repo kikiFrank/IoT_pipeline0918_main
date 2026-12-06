@@ -42,6 +42,7 @@ set(MAIN_SOURCES
     src/pipeline/GstElementHelper.cpp
     src/pipeline/GstLinkHelper.cpp
     src/pipeline/GstPipelineBuilder.cpp
+    src/pipeline/RtspReconnect.cpp
     src/pipeline/GstDotDumper.cpp
     src/pipeline/AppSinkCallbacks.cpp
     src/aggregator/ResultAggregator.cpp

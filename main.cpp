@@ -47,6 +47,7 @@ struct Args {
   bool        build_only     = false;
   int         run_seconds    = 0;   // 0 = don't run
   bool        run_forever    = false;
+  bool        rtsp_reconnect = false;
   bool        help           = false;
   // Phase 5: mosaic recording
   bool        record         = false;
@@ -77,6 +78,7 @@ static void PrintHelp(const char* prog) {
   std::cout << "  --build-only              Build GstPipeline and export dot, then exit" << std::endl;
   std::cout << "  --run-seconds <N>         Run pipeline for N seconds, then stop" << std::endl;
   std::cout << "  --run-forever             Run until SIGINT/SIGTERM (no wall-clock deadline)" << std::endl;
+  std::cout << "  --rtsp-reconnect          Retry disconnected TimeMux RTSP inputs in process" << std::endl;
   std::cout << "  --record [path]           Enable mosaic MKV recording (default: /tmp/mosaic.mkv)" << std::endl;
   std::cout << "  --tile-w <W>              Per-camera tile width  (default: 320)" << std::endl;
   std::cout << "  --tile-h <H>              Per-camera tile height (default: 240)" << std::endl;
@@ -114,6 +116,8 @@ static Args ParseArgs(int argc, char** argv) {
       }
     } else if (arg == "--run-forever") {
       args.run_forever = true;
+    } else if (arg == "--rtsp-reconnect") {
+      args.rtsp_reconnect = true;
     } else if (arg == "--record") {
       args.record = true;
       // optional path follows if it doesn't start with '--'
@@ -259,6 +263,8 @@ struct RunLoopContext {
   bool tick_active = true;
   bool terminal_bus_message = false;
   RunExitReason exit_reason = RunExitReason::kOk;
+  aibox::pipeline::RuntimeRegistry* registry = nullptr;
+  gint64 next_rtsp_tick_us = 0;
   // CP07-rtsp: soft RTSP bus errors are source-scoped and bounded.
   // Exceeding the budget exits so the runner can restart the whole pipeline
   // (no in-process source hot-rebuild; network faults must not reset VPU).
@@ -279,6 +285,24 @@ static gboolean RunLoopTick(gpointer user_data) {
     ctx->tick_active = false;
     g_main_loop_quit(ctx->loop);
     return G_SOURCE_REMOVE;
+  }
+  if (ctx->registry && !ctx->registry->rtsp_inputs.empty()) {
+    const auto now = g_get_monotonic_time();
+    if (now >= ctx->next_rtsp_tick_us) {
+      ctx->next_rtsp_tick_us = now + 200 * G_TIME_SPAN_MILLISECOND;
+      unsigned active_retries = 0;
+      for (auto& input : ctx->registry->rtsp_inputs) {
+        input->Tick(now);
+        if (input->RetryInProgress()) ++active_retries;
+      }
+      for (auto& input : ctx->registry->rtsp_inputs) {
+        if (active_retries >= 2) break;
+        if (input->RetryDue(now)) {
+          input->Start(ctx->pipeline, now);
+          ++active_retries;
+        }
+      }
+    }
   }
   return G_SOURCE_CONTINUE;
 }
@@ -329,6 +353,14 @@ static gboolean RunLoopBusWatch(GstBus* /*bus*/, GstMessage* msg,
 
   if (type == GST_MESSAGE_ELEMENT) {
     const GstStructure* s = gst_message_get_structure(msg);
+    if (ctx->registry && s && gst_structure_has_name(s, "GstRTSPSrcTimeout")) {
+      for (auto& input : ctx->registry->rtsp_inputs) {
+        if (input->Owns(GST_MESSAGE_SRC(msg))) {
+          input->SourceError("RTSP session timeout");
+          return G_SOURCE_CONTINUE;
+        }
+      }
+    }
     std::cerr << "[INFO] ELEMENT src=" << (src_name ? src_name : "?")
               << " name=" << (s ? gst_structure_get_name(s) : "?")
               << std::endl;
@@ -341,6 +373,16 @@ static gboolean RunLoopBusWatch(GstBus* /*bus*/, GstMessage* msg,
   gchar* dbg = nullptr;
   gst_message_parse_error(msg, &err, &dbg);
   const char* err_msg = (err && err->message) ? err->message : "";
+  if (ctx->registry) {
+    for (auto& input : ctx->registry->rtsp_inputs) {
+      if (input->Owns(GST_MESSAGE_SRC(msg))) {
+        input->SourceError(err_msg);
+        g_free(dbg);
+        if (err) g_error_free(err);
+        return G_SOURCE_CONTINUE;
+      }
+    }
+  }
   std::cerr << "[ERROR] " << (err_msg[0] ? err_msg : "?") << std::endl;
   if (dbg) std::cerr << "[DEBUG] " << dbg << std::endl;
 
@@ -607,6 +649,7 @@ int main(int argc, char** argv) {
   aibox::pipeline::GstPipelineBuildOptions build_opts;
   build_opts.enable_yolo_stages = true;  // P2/P3: YOLO stages enabled
   build_opts.scene_frame_sockets = args.scene_frame_sockets;
+  build_opts.enable_rtsp_reconnect = args.rtsp_reconnect;
 
   // Annotated RTSP: enable if configured in [annotated_media] section
   if (plan.annotated_media_config.enabled) {
@@ -964,9 +1007,16 @@ int main(int argc, char** argv) {
     loop_ctx.loop = g_main_loop_new(nullptr, FALSE);
     loop_ctx.pipeline = build_result.value.pipeline;
     loop_ctx.deadline_us = deadline;
+    loop_ctx.registry = &build_result.value.registry;
     const guint bus_watch = gst_bus_add_watch(bus, &RunLoopBusWatch, &loop_ctx);
     const guint tick_source = g_timeout_add(20, &RunLoopTick, &loop_ctx);
+    if (!g_interrupted) {
+      for (auto& input : loop_ctx.registry->rtsp_inputs)
+        input->Start(loop_ctx.pipeline, g_get_monotonic_time());
+    }
     g_main_loop_run(loop_ctx.loop);
+    for (auto& input : loop_ctx.registry->rtsp_inputs) input->Stop();
+    for (auto& input : loop_ctx.registry->rtsp_inputs) input->FinishStop();
     control_server.Stop();
     if (loop_ctx.tick_active) g_source_remove(tick_source);
     if (bus_watch) gst_bus_remove_watch(bus);

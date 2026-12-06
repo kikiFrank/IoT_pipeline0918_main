@@ -1697,24 +1697,49 @@ Status GstPipelineBuilder::BuildDecodeBranch(
   // --- capsfilter ---
   SetCapsFilter(caps, input.decode_output_caps, &err);
 
-  // --- add to pipeline ---
-  gst_bin_add_many(GST_BIN(pipeline), src, depay, parse, decoder, caps, queue, nullptr);
-  if (color_caps) gst_bin_add(GST_BIN(pipeline), color_caps);
+  GstElement* input_bin = pipeline;
+  if (opts_.enable_rtsp_reconnect) {
+    input_bin = gst_bin_new(("rtsp_input_" + input.camera_id).c_str());
+    gst_element_set_locked_state(input_bin, TRUE);
+    g_object_set(src, "tcp-timeout", static_cast<guint64>(5 * G_TIME_SPAN_SECOND), nullptr);
+    gst_bin_add(GST_BIN(pipeline), input_bin);
+  }
+  gst_bin_add_many(GST_BIN(input_bin), src, depay, parse, nullptr);
+  gst_bin_add_many(GST_BIN(pipeline), decoder, caps, queue, nullptr);
+  if (color_caps) gst_bin_add(GST_BIN(input_bin), color_caps);
   if (conv) gst_bin_add(GST_BIN(pipeline), conv);
 
   // --- link: 硬解 depay->parse->decoder->caps->queue; 软解插入 videoconvert ---
   std::vector<GstElement*> chain = {depay, parse};
   if (color_caps) chain.push_back(color_caps);
-  chain.push_back(decoder);
-  if (!is_hw_decoder && conv) chain.push_back(conv);
-  chain.push_back(caps);
-  chain.push_back(queue);
   if (!LinkElements(chain, &err))
     return Status::Error("LINK_FAILED", err);
 
-  // --- rtspsrc pad-added ---
+  // Keep the decoder session and TimeMux slot during network reconnects.
+  GstElement* output = chain.back();
+  if (input_bin != pipeline) {
+    GstPad* encoded_src = gst_element_get_static_pad(output, "src");
+    GstPad* ghost = gst_ghost_pad_new("src", encoded_src);
+    gst_object_unref(encoded_src);
+    if (!ghost || !gst_element_add_pad(input_bin, ghost)) {
+      if (ghost) gst_object_unref(ghost);
+      return Status::Error("RTSP_INPUT_PAD_FAILED", input.camera_id);
+    }
+    output = input_bin;
+    reg->rtsp_inputs.push_back(
+        std::make_unique<RtspReconnect>(input.camera_id, input_bin, depay, decoder, queue));
+  }
+  std::vector<GstElement*> decode_chain = {output, decoder};
+  if (conv) decode_chain.push_back(conv);
+  decode_chain.push_back(caps);
+  decode_chain.push_back(queue);
+  if (!LinkElements(decode_chain, &err))
+    return Status::Error("LINK_FAILED", err);
+
   auto* ctx = new RtspPadCtx{input.camera_id, depay};
-  g_signal_connect(src, "pad-added", G_CALLBACK(OnRtspPadAdded), ctx);
+  g_signal_connect_data(src, "pad-added", G_CALLBACK(OnRtspPadAdded), ctx,
+                        +[](gpointer data, GClosure*) { delete static_cast<RtspPadCtx*>(data); },
+                        GConnectFlags(0));
 
   // Save context for lifetime management
   RuntimeRegistry::RtspPadLinkCtx rctx;
@@ -2464,6 +2489,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           g_object_set_data(G_OBJECT(appsink), "aibox-roi-classification", GINT_TO_POINTER(1));
       }
       gst_bin_add_many(GST_BIN(result.pipeline), q_out, appsink, nullptr);
+      if (opts_.enable_rtsp_reconnect) g_object_set(appsink, "async", FALSE, nullptr);
       if (!gst_element_link_many(term_src, q_out, appsink, nullptr))
         return {Status::Error("LINK_FAILED", "metamux -> q_out -> appsink"),
                 GstPipelineBuildResult{}};
