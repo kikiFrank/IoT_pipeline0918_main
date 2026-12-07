@@ -14,6 +14,7 @@ bool ResultAggregator::Submit(AggregatedResult&& r) {
 
   const std::string cam = r.camera_id.empty() ? "?" : r.camera_id;
   CameraQueue& cq = cameras_[cam];
+  if (!cq.enabled) return false;
 
   const uint64_t ndet = r.detections.size();
   const uint64_t fid  = r.frame_id;
@@ -58,6 +59,16 @@ bool ResultAggregator::Submit(AggregatedResult&& r) {
 
   if (queued) cv_.notify_one();
   return !dropped;
+}
+
+void ResultAggregator::SetCameraEnabled(const std::string& camera_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto& camera = cameras_[camera_id];
+  camera.enabled = enabled;
+  if (!enabled) {
+    camera.q.clear();
+    camera.stats.queue_depth = 0;
+  }
 }
 
 bool ResultAggregator::Pop(const std::string& camera_id, AggregatedResult& out) {

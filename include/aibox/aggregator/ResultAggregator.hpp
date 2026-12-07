@@ -46,9 +46,13 @@ class ResultAggregator {
   explicit ResultAggregator(Options opts);
 
   // Called once per terminal buffer. Routes by camera_id; creates the per-camera
-  // queue on first sight. Returns false if the result was dropped (queue full,
-  // drop_oldest=false) — otherwise true.
+  // queue on first sight. Returns false if the input is disabled or queue
+  // overflow causes the incoming result to be dropped.
   bool Submit(AggregatedResult&& r);
+
+  // Clear pending results from an administratively disabled camera and
+  // suppress late results from frames already in the inference graph.
+  void SetCameraEnabled(const std::string& camera_id, bool enabled);
 
   // Downstream consumer (Phase 4). Pops the oldest result for a camera.
   // Returns false if that camera has no pending result.
@@ -72,6 +76,7 @@ class ResultAggregator {
   struct CameraQueue {
     std::deque<AggregatedResult> q;
     CameraStats                  stats;
+    bool                         enabled = true;
   };
 
   mutable std::mutex                  mu_;

@@ -206,6 +206,10 @@ endif()
 
 # --- pipeline control contract test (dummy GStreamer pipeline + real NATS) ---
 if(BUILD_TESTING)
+    add_executable(disabled_cameras_test tests/unit/disabled_cameras_test.cpp)
+    target_include_directories(disabled_cameras_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME disabled_cameras_test COMMAND disabled_cameras_test
+        ${CMAKE_CURRENT_BINARY_DIR}/disabled-cameras-test.txt)
     add_executable(pipeline_control_test
         tests/unit/pipeline_control_test.cpp
         src/control/PipelineControlServer.cpp

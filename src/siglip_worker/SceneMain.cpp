@@ -5,6 +5,7 @@
 #include "aibox/media/MediaReadyEvent.hpp"
 #include "aibox/media/NatsMediaReadyTransport.hpp"
 #include "aibox/media/SnapshotRequestSubscriber.hpp"
+#include "aibox/runtime/DisabledCameras.hpp"
 #include "aibox/siglip_worker/ImagePreprocess.hpp"
 #include "aibox/siglip_worker/JsonUtil.hpp"
 #include "aibox/siglip_worker/SiglipPipelineBuilder.hpp"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <locale>
@@ -321,7 +323,32 @@ class CameraStream {
       : config_(config), text_embeddings_(std::move(text_embeddings)),
         preprocess_(config.roi_xyxy), phase_ms_(phase_ms) {}
 
+  const std::string& CameraId() const { return config_.camera_id; }
+
+  void SetEnabled(bool enabled) {
+    if (enabled != enabled_) {
+      enabled_ = enabled;
+      if (enabled_) {
+        retry_at_ = 0;
+        std::cout << "[SIGLIP_SCENE_ENABLED] camera=" << CameraId() << std::endl;
+      } else if (input_) {
+        // Closing a capture may block in GStreamer. Other cameras continue
+        // using the shared image encoder while this input is being released.
+        closing_ = std::async(std::launch::async, [input = std::move(input_)]() mutable {
+          input.reset();
+        });
+      } else if (!closing_.valid()) {
+        LogDisabled();
+      }
+    }
+    if (closing_.valid() && closing_.wait_for(0ms) == std::future_status::ready) {
+      closing_.get();
+      if (!enabled_) LogDisabled();
+    }
+  }
+
   std::optional<SceneFrame> TryPrepare() {
+    if (!enabled_ || closing_.valid()) return std::nullopt;
     const auto now = MonotonicMs();
     try {
       if (!input_) {
@@ -406,33 +433,47 @@ class CameraStream {
   }
 
  private:
+  void LogDisabled() const {
+    std::cout << "[SIGLIP_SCENE_DISABLED] camera=" << CameraId() << std::endl;
+  }
+
   const SceneConfig& config_;
   const std::vector<TextEmbeddings> text_embeddings_;
   SceneImagePreprocessor preprocess_;
   const std::uint64_t phase_ms_;
   std::unique_ptr<siglip::SiglipFrameSource> input_;
+  std::future<void> closing_;
   std::string epoch_;
   std::uint64_t sequence_ = 0;
   std::uint64_t next_tick_ = 0;
   std::uint64_t last_frame_ = 0;
   std::uint64_t retry_at_ = 0;
   bool offline_ = false;
+  bool enabled_ = true;
 };
 
 void RunStreams(const WorkerConfig& config, std::vector<CameraStream>& cameras,
-                adapter::NatsAdapter& nats, media::FrameSnapshotCache& cache) {
+                adapter::NatsAdapter& nats, media::FrameSnapshotCache& cache,
+                runtime::DisabledCameras& disabled_cameras) {
   siglip::SiglipPipelineBuilder image(config);
   image.WaitReady();
   while (!stopping) {
     bool inferred = false;
     for (auto& camera : cameras) {
       if (stopping) return;
+      disabled_cameras.Refresh();
+      camera.SetEnabled(!disabled_cameras.Contains(camera.CameraId()));
       auto prepared = camera.TryPrepare();
       if (!prepared) continue;
       // Infer waits for the matching PTS before the next camera can submit a frame.
       const auto embedding = image.Infer(prepared->png, kInferTimeoutMs, [] {
         if (stopping) throw std::runtime_error("scene stopping");
       });
+      disabled_cameras.Refresh();
+      if (disabled_cameras.Contains(camera.CameraId())) {
+        camera.SetEnabled(false);
+        continue;
+      }
       camera.Publish(std::move(*prepared), embedding, nats, cache);
       inferred = true;
     }
@@ -504,9 +545,10 @@ int main(int argc, char** argv) {
       }
       std::cout << "[SIGLIP_SCENE_TEXT_READY] pipeline=NULL cameras="
                 << cameras.size() << std::endl;
+      auto disabled_cameras = runtime::DisabledCameras::FromEnvironment();
       while (!stopping) {
         try {
-          RunStreams(config.image, cameras, nats, cache);
+          RunStreams(config.image, cameras, nats, cache, disabled_cameras);
         } catch (const std::exception& error) {
           if (stopping) break;
           if (cache.Frames() == 0) throw;

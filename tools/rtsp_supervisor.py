@@ -38,7 +38,7 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def validate(config):
+def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
     for name, profile in profiles.items():
         following = profile.get("then")
@@ -81,8 +81,33 @@ def validate(config):
             for prompt in (scene["positive"], scene["negative"]):
                 if not prompt["text"] or len(prompt["input_ids"]) != 64:
                     raise ValueError(f"Invalid SigLIP2 prompt for {camera_id}")
-    if not camera_urls:
+    if not camera_urls and not allow_empty:
         raise ValueError("Configure at least one camera")
+
+
+def disabled_cameras(path, previous=None):
+    if path is None:
+        return set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return previous if previous is not None else set()
+    return {line.strip() for line in lines if re.fullmatch(r"cam-\d{3}", line.strip())}
+
+
+def runtime_config(config):
+    path = config.get("disabled_file")
+    if not path or not Path(path).is_file():
+        return config
+    disabled = disabled_cameras(Path(path))
+    candidates = {**config["cameras"], **{
+        key: camera for key, camera in config.get("dormant_cameras", {}).items()
+        if key in disabled
+    }}
+    # Keep every previously assigned input in its original group across a cold
+    # start. Its worker starts pulling only when the camera is enabled.
+    cameras = {key: candidates[key] for key in config["camera_order"] if key in candidates}
+    return {**config, "cameras": cameras}
 
 
 def write_ini(path, sections):
@@ -206,6 +231,8 @@ def render(config, run):
             stream = {"camera_id": camera_id, "name": camera_id, "enabled": 1,
                       "source_type": "rtsp", "rtsp_url": row["source"], "encoding": "h264",
                       **row.get("stream", {})}
+            if camera_id in config.get("dormant_cameras", {}):
+                stream["enabled"] = 1
             decode = (cnn["decode"][stream["encoding"]] if "decode" in cnn else {
                 "depay": "rtph264depay", "parse": "h264parse", "decoder": "v4l2h264dec",
                 "output_caps": "video/x-raw,format=NV12",
@@ -241,7 +268,7 @@ def identity(pid):
     stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     if stat[0] == "Z":
         raise ProcessLookupError(pid)
-    return {"pid": pid, "start": stat[19], "exe": os.readlink(proc / "exe"),
+    return {"pid": pid, "start": stat[19], "exe": os.readlink(proc / "exe").removesuffix(" (deleted)"),
             "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
 
 
@@ -306,6 +333,7 @@ class Worker:
         self.last = {}
         self.total = {}
         self.reconnects = 0
+        self.disabled = set()
         self.log = run / f"{self.name}.log"
         self.offset = 0
         with self.log.open("wb") as output:
@@ -323,6 +351,10 @@ class Worker:
                     break
                 self.offset += len(raw_line)
                 line = raw_line.decode(errors="replace")
+                if match := re.search(r"\[(RTSP_INPUT_DISABLED|SIGLIP_SCENE_DISABLED)\] camera=(\S+)", line):
+                    self.disabled.add(match[2])
+                elif match := re.search(r"\[(RTSP_INPUT_CONNECT|SIGLIP_SCENE_ENABLED)\] camera=(\S+)", line):
+                    self.disabled.discard(match[2])
                 if "[SIGLIP_SCENE_RECONNECT]" in line or "[RTSP_INPUT_CLOSE]" in line:
                     self.reconnects += 1
                 if "[PIPELINE_READY] state=PLAYING" in line or "[SIGLIP_SCENE_TEXT_READY]" in line:
@@ -340,9 +372,10 @@ class Worker:
             self.total[key] = value
             self.last[key] = time.monotonic()
 
-    def missing(self, seconds):
+    def missing(self, seconds, disabled=frozenset()):
         expiry = time.monotonic() - seconds
-        return [key for key in self.expected if self.last.get(key, 0) < expiry or key not in self.last]
+        return [key for key in self.expected
+                if key.split("/", 1)[0] not in disabled and self.last.get(key, 0) < expiry]
 
 
 def stop_workers(workers):
@@ -365,6 +398,9 @@ def serve(run):
     state = {"status": "starting", "owner": identity(os.getpid()), "workers": []}
     workers = []
     stopping = False
+    disabled_file = policy.get("disabled_file")
+    disabled_path = Path(disabled_file) if disabled_file else None
+    disabled = disabled_cameras(disabled_path)
 
     def request_stop(_signal, _frame):
         nonlocal stopping
@@ -375,20 +411,31 @@ def serve(run):
     write_json(run / "state.json", state)
 
     def poll_all():
+        nonlocal disabled
         if stopping:
             raise InterruptedError
+        updated = disabled_cameras(disabled_path, disabled)
+        reenabled = disabled - updated
+        disabled = updated
         for worker in workers:
+            for key in worker.expected:
+                if key.split("/", 1)[0] in reenabled:
+                    worker.last.pop(key, None)
             worker.poll()
 
     def stale():
         return [key for worker in workers for key in worker.missing(
             policy["cnn_progress_timeout_seconds"] if worker.name == "cnn"
-            else policy["scene_progress_timeout_seconds"])]
+            else policy["scene_progress_timeout_seconds"], disabled)]
+
+    def camera_state():
+        return {"disabled_cameras": sorted(disabled),
+                "disabled_ack": {worker.name: sorted(worker.disabled & disabled) for worker in workers}}
 
     def ready(worker):
         poll_all()
         return worker.ready and (not policy["verify_seconds"] or
-                                 not worker.missing(policy["startup_timeout_seconds"]))
+                                 not worker.missing(policy["startup_timeout_seconds"], disabled))
 
     try:
         for spec in specs:
@@ -407,9 +454,10 @@ def serve(run):
         stalled = stale()
         if stalled and policy["verify_seconds"]:
             raise RuntimeError(f"Streams stalled during startup: {', '.join(stalled)}")
-        initial = {key: value for worker in workers for key, value in worker.total.items()}
+        initial = {key: value for worker in workers for key, value in worker.total.items()
+                   if key.split("/", 1)[0] not in disabled}
         started = time.monotonic()
-        state.update(status="degraded" if stalled else "ready", stalled=stalled)
+        state.update(status="degraded" if stalled else "ready", stalled=stalled, **camera_state())
         write_json(run / "state.json", state)
         while True:
             time.sleep(0.2)
@@ -428,8 +476,9 @@ def serve(run):
                     break
             else:
                 status = "degraded" if stalled else "ready"
-                if state["status"] != status or state.get("stalled", []) != stalled:
-                    state.update(status=status, stalled=stalled)
+                update = {"status": status, "stalled": stalled, **camera_state()}
+                if any(state.get(key) != value for key, value in update.items()):
+                    state.update(update)
                     write_json(run / "state.json", state)
     except InterruptedError:
         state["status"] = "stopped"
@@ -493,6 +542,8 @@ def preflight(config):
 
 
 def start(config, verification):
+    config = runtime_config(config)
+    validate(config, allow_empty=bool(config.get("disabled_file")))
     runtime = config["runtime"]
     directory = ROOT / runtime["state_dir"]
     with control_lock(directory):
@@ -505,10 +556,14 @@ def start(config, verification):
         run = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
         specs = render(config, run)
         write_json(run / "workers.json", specs)
-        write_json(run / "policy.json", {**runtime, "verify_seconds": verification})
+        disabled_file = config.get("disabled_file")
+        write_json(run / "policy.json", {**runtime, "verify_seconds": verification,
+                                         "disabled_file": disabled_file})
         environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
                        "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
                        "GST_REGISTRY": str(run / "gst-registry.bin")}
+        if disabled_file:
+            environment["AIBOX_PIPELINE_DISABLED_CAMERAS"] = disabled_file
         vendor = ROOT / "runtime_vendor_plugins"
         plugins = [str(ROOT / runtime["plugin_dir"])]
         if vendor.is_dir():
@@ -582,7 +637,8 @@ def main():
     config = load_json(args.config) if args.config.suffix.lower() == ".json" else load_split_config(args.config)
     if args.command == "stop":
         return stop(config)
-    validate(config)
+    disabled_file = config.get("disabled_file")
+    validate(config, allow_empty=bool(disabled_file and Path(disabled_file).is_file()))
     if args.check:
         print(f"Config valid: {len(config['cameras'])} cameras")
     elif args.print_rules:

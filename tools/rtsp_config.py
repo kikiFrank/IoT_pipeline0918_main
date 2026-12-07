@@ -58,6 +58,7 @@ def read_scene(path):
 
 def load_split_config(path):
     root = read_sections(path)
+    disabled_file = path.resolve().parent / "disabled-cameras.txt"
 
     def includes(section):
         return (path.parent / filename for filename in root[section]["include"])
@@ -85,20 +86,24 @@ def load_split_config(path):
             profile["then"] = profile_by_code[profile["then"]]
 
     cameras = {}
+    dormant_cameras = {}
+    camera_order = []
     for child in includes("streams"):
         sections = read_sections(child)
         stream, inference = sections["stream"], sections["inference"]
         camera_id = stream.pop("camera_id")
-        if stream.get("enabled", "1") == "0":
+        enabled = stream.get("enabled", "1") != "0"
+        if not enabled and (not disabled_file.is_file() or not stream.get("rtsp_url")):
             continue
-        if camera_id in cameras:
+        if camera_id in cameras or camera_id in dormant_cameras:
             raise ValueError(f"{child}: repeated camera ID {camera_id}")
         camera = {"source": stream.pop("rtsp_url"), "stream": stream, "inference": inference}
         if "algorithm" in inference:
             camera["cnn"] = profile_by_code[inference.pop("algorithm")]
         if "scenes" in inference:
             camera["scenes"] = [name.strip() for name in inference.pop("scenes").split(",")]
-        cameras[camera_id] = camera
+        camera_order.append(camera_id)
+        (cameras if enabled else dormant_cameras)[camera_id] = camera
 
     encoder_path, = includes("siglip2")
     siglip = read_sections(encoder_path)["model"]
@@ -110,4 +115,5 @@ def load_split_config(path):
     decode = {name.removeprefix("decode."): values for name, values in root.items()
               if name.startswith("decode.")}
     return {"runtime": runtime, "cnn": {"settings": settings, "profiles": profiles, "decode": decode},
-            "siglip2": siglip, "cameras": cameras}
+            "siglip2": siglip, "cameras": cameras, "dormant_cameras": dormant_cameras,
+            "camera_order": camera_order, "disabled_file": str(disabled_file)}

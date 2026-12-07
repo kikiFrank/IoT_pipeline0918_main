@@ -33,6 +33,7 @@ RtspReconnect::RtspReconnect(std::string camera, GstElement* bin, GstElement* de
         GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST),
       +[](GstPad*, GstPadProbeInfo*, gpointer data) {
         const auto& state = *static_cast<std::shared_ptr<Observation>*>(data);
+        if (!state->accept_buffers.load(std::memory_order_relaxed)) return GST_PAD_PROBE_DROP;
         state->packet_us.store(g_get_monotonic_time(), std::memory_order_relaxed);
         return GST_PAD_PROBE_OK;
       }, new std::shared_ptr<Observation>(observation_), destroy);
@@ -63,6 +64,7 @@ RtspReconnect::RtspReconnect(std::string camera, GstElement* bin, GstElement* de
       +[](GstPad*, GstPadProbeInfo* info, gpointer data) {
         const auto& state = *static_cast<std::shared_ptr<Observation>*>(data);
         if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
+          if (!state->accept_buffers.load(std::memory_order_relaxed)) return GST_PAD_PROBE_DROP;
           state->frame_us.store(g_get_monotonic_time(), std::memory_order_relaxed);
         } else {
           const auto event = GST_EVENT_TYPE(GST_PAD_PROBE_INFO_EVENT(info));
@@ -97,13 +99,34 @@ void RtspReconnect::ChangeState(GstState target) {
   });
 }
 
+void RtspReconnect::MarkDisabled() {
+  state_ = State::kDisabled;
+  g_printerr("[RTSP_INPUT_DISABLED] camera=%s\n", camera_.c_str());
+}
+
+bool RtspReconnect::SetEnabled(bool enabled, gint64 now) {
+  if (enabled == enabled_) return false;
+  enabled_ = enabled;
+  if (!enabled_) {
+    observation_->accept_buffers.store(false, std::memory_order_relaxed);
+    if (state_ == State::kIdle || state_ == State::kWaiting) MarkDisabled();
+  } else {
+    delay_seconds_ = 1;
+    retry_us_ = now;
+    if (state_ == State::kDisabled) state_ = State::kWaiting;
+  }
+  return true;
+}
+
 void RtspReconnect::Start(GstElement* pipeline, gint64 now) {
+  if (!enabled_) return;
   retry_ = state_ == State::kWaiting;
   failed_ = false;
   decode_stalled_ = false;
   observation_->packet_us.store(0, std::memory_order_relaxed);
   observation_->frame_us.store(0, std::memory_order_relaxed);
   observation_->eos.store(false, std::memory_order_relaxed);
+  observation_->accept_buffers.store(true, std::memory_order_relaxed);
   started_us_ = now;
   state_ = State::kConnecting;
   // The bin is locked against parent state propagation, but shares its clock
@@ -156,6 +179,10 @@ bool RtspReconnect::CollectTransition(gint64 now) {
                  camera_.c_str());
       return true;
     }
+    if (!enabled_) {
+      MarkDisabled();
+      return true;
+    }
     state_ = State::kWaiting;
     retry_us_ = now + delay_seconds_ * G_TIME_SPAN_SECOND;
     g_printerr("[RTSP_RETRY_WAIT] camera=%s seconds=%u cleanup=null\n",
@@ -168,6 +195,11 @@ bool RtspReconnect::CollectTransition(gint64 now) {
 void RtspReconnect::Tick(gint64 now) {
   if (!CollectTransition(now)) return;
   if (state_ != State::kConnecting && state_ != State::kOnline) return;
+
+  if (!enabled_) {
+    Close("administrative_disable");
+    return;
+  }
 
   if (failed_ || observation_->eos.load(std::memory_order_relaxed)) {
     Close(failed_ ? "source_error" : "source_eos");
@@ -202,7 +234,7 @@ void RtspReconnect::Tick(gint64 now) {
 }
 
 bool RtspReconnect::RetryDue(gint64 now) const {
-  return state_ == State::kWaiting && now >= retry_us_;
+  return enabled_ && state_ == State::kWaiting && now >= retry_us_;
 }
 
 bool RtspReconnect::RetryInProgress() const {
@@ -211,7 +243,7 @@ bool RtspReconnect::RetryInProgress() const {
 }
 
 void RtspReconnect::Stop() {
-  if (state_ == State::kIdle || state_ == State::kWaiting) return;
+  if (state_ == State::kIdle || state_ == State::kWaiting || state_ == State::kDisabled) return;
   // Collect an in-flight start/close before scheduling a second state change.
   shutdown_requested_ = state_ != State::kClosing;
   state_ = State::kStopping;

@@ -22,6 +22,7 @@
 #include "aibox/pipeline/GstDotDumper.hpp"
 #include "aibox/pipeline/AppSinkCallbacks.hpp"
 #include "aibox/aggregator/ResultAggregator.hpp"
+#include "aibox/runtime/DisabledCameras.hpp"
 
 #include "aibox/adapter/NatsAdapter.hpp"
 #include "aibox/control/PipelineControlServer.hpp"
@@ -264,6 +265,9 @@ struct RunLoopContext {
   bool terminal_bus_message = false;
   RunExitReason exit_reason = RunExitReason::kOk;
   aibox::pipeline::RuntimeRegistry* registry = nullptr;
+  aibox::aggregator::ResultAggregator* aggregator = nullptr;
+  aibox::runtime::DisabledCameras disabled_cameras =
+      aibox::runtime::DisabledCameras::FromEnvironment();
   gint64 next_rtsp_tick_us = 0;
   // CP07-rtsp: soft RTSP bus errors are source-scoped and bounded.
   // Exceeding the budget exits so the runner can restart the whole pipeline
@@ -273,6 +277,15 @@ struct RunLoopContext {
   gint64 first_soft_rtsp_mono_us = 0;
   gint64 last_soft_rtsp_mono_us = 0;
 };
+
+static void UpdateInputEnabled(RunLoopContext& ctx, gint64 now) {
+  ctx.disabled_cameras.Refresh();
+  for (auto& input : ctx.registry->rtsp_inputs) {
+    const auto& camera = input->CameraId();
+    const bool enabled = !ctx.disabled_cameras.Contains(camera);
+    if (input->SetEnabled(enabled, now)) ctx.aggregator->SetCameraEnabled(camera, enabled);
+  }
+}
 
 static gboolean RunLoopTick(gpointer user_data) {
   auto* ctx = static_cast<RunLoopContext*>(user_data);
@@ -290,6 +303,7 @@ static gboolean RunLoopTick(gpointer user_data) {
     const auto now = g_get_monotonic_time();
     if (now >= ctx->next_rtsp_tick_us) {
       ctx->next_rtsp_tick_us = now + 200 * G_TIME_SPAN_MILLISECOND;
+      UpdateInputEnabled(*ctx, now);
       unsigned active_retries = 0;
       for (auto& input : ctx->registry->rtsp_inputs) {
         input->Tick(now);
@@ -1008,9 +1022,11 @@ int main(int argc, char** argv) {
     loop_ctx.pipeline = build_result.value.pipeline;
     loop_ctx.deadline_us = deadline;
     loop_ctx.registry = &build_result.value.registry;
+    loop_ctx.aggregator = &g_aggregator;
     const guint bus_watch = gst_bus_add_watch(bus, &RunLoopBusWatch, &loop_ctx);
     const guint tick_source = g_timeout_add(20, &RunLoopTick, &loop_ctx);
     if (!g_interrupted) {
+      UpdateInputEnabled(loop_ctx, g_get_monotonic_time());
       for (auto& input : loop_ctx.registry->rtsp_inputs)
         input->Start(loop_ctx.pipeline, g_get_monotonic_time());
     }
