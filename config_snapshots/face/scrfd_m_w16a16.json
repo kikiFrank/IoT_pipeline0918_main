@@ -1,0 +1,10 @@
+{
+    "scrfd_model": "../../data/models/face/det_2.5g_w16a16_center_qcs9075.bin",
+    "arcface_model": "",
+    "opencl_kernel_path": "../../plugins/qtifaceinfer/face_preprocess/kernels",
+    "qnn_backend": "/usr/lib/libQnnHtp.so",
+    "qnn_system": "/usr/lib/libQnnSystem.so",
+    "conf_threshold": 0.30,
+    "nms_threshold": 0.40,
+    "max_faces": 50
+}

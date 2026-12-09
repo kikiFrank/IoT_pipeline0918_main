@@ -10,6 +10,7 @@
 /// 参考: gst-plugin-faceqnn/ml-faceqnn-engine.cc
 
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -28,10 +29,19 @@ public:
     /// 加载 QNN 后端 + 系统库 + 模型, 分配所有 tensor 缓冲区
     bool Init(const std::string& backend_path,   // /usr/lib/libQnnHtp.so
               const std::string& system_path,     // /usr/lib/libQnnSystem.so
-              const std::string& model_path);     // .bin cached model
+              const std::string& model_path,      // .bin cached model
+              uint32_t device_id = 0,
+              bool adaface_shared_input = false);
 
     /// 执行推理: memcpy 输入 → graphExecute → 反量化输出
     bool Execute(const float* input_data, size_t input_bytes);
+
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+    // FDs belong to the caller and must remain valid until deregistration.
+    bool RegisterSharedInputs(const int* fds, std::size_t count, uint32_t allocation_bytes);
+    bool DeregisterSharedInputs();
+    bool ExecuteSharedInput(std::size_t slot);
+#endif
 
     /// 获取第 tensor_idx 个输出的 float32 数据指针
     const float* GetOutputData(uint32_t tensor_idx) const;

@@ -23,6 +23,13 @@
 
 namespace face_infer {
 
+struct ScrfdInput {
+    enum class Format { Unsupported, Legacy, U16Nhwc };
+    Format format = Format::Unsupported;
+    float inverse_quant_scale = 0.0f;
+    int32_t offset = 0;
+};
+
 class QnnInferencer {
 public:
     QnnInferencer() = default;
@@ -39,12 +46,15 @@ public:
               int device_id = 0);
 
     /// 执行推理: memcpy 输入 → graphExecute → 反量化输出
-    bool Execute(const float* input_data, size_t input_bytes);
+    bool Execute(const void* input_data, size_t input_bytes);
+
+    ScrfdInput GetScrfdInput() const;
 
     /// 获取第 tensor_idx 个输出的 float32 数据指针
     const float* GetOutputData(uint32_t tensor_idx) const;
     /// 获取第 tensor_idx 个输出的元素数 (floats)
     uint32_t GetOutputTensorSize(uint32_t tensor_idx) const;
+    int FindOutputTensor(uint32_t rows, uint32_t columns) const;
     /// 输出 tensor 总数
     uint32_t GetNumOutputTensors() const;
     /// 输出 tensor 名称

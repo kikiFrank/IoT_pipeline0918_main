@@ -8,6 +8,7 @@
 
 #include "QnnInferencer.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,11 @@
 #include <QnnMem.h>
 #include <System/QnnSystemInterface.h>
 #include <System/QnnSystemContext.h>
+
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+#include <HTP/QnnHtpMem.h>
+#include "aibox/face/AdaFaceProtocol.hpp"
+#endif
 
 // ============================================================
 // QNN Tensor V1/V2 兼容宏 (ml-faceqnn-engine.cc:37-54)
@@ -189,6 +195,10 @@ static bool graph_info_from_binary_info(
     }
     n_graphs = QNN_GET_SYSTEM_CONTEXT_BINARY_INFO(binary_info).numGraphs;
     auto* graphs = QNN_GET_SYSTEM_CONTEXT_BINARY_INFO(binary_info).graphs;
+    if (!graphs || n_graphs == 0) {
+        fprintf(stderr, LOG_TAG "No cached graphs in model\n");
+        return false;
+    }
 
     graph_infos = new GraphInfo_t*[n_graphs];
     auto* arr   = new GraphInfo_t[n_graphs];
@@ -301,6 +311,9 @@ struct QnnInferencer::Impl {
     uint32_t      n_graphs    = 0;
 
     std::vector<uint8_t> input_buf;
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+    std::vector<Qnn_MemHandle_t> shared_inputs;
+#endif
 
     std::vector<std::vector<uint8_t>> raw_output_bufs;
     std::vector<std::vector<float>>   output_bufs;
@@ -310,7 +323,7 @@ struct QnnInferencer::Impl {
     std::vector<char> model_binary;
 
     // --- Phase A: LoadBackend (ml-faceqnn-engine.cc:540-688) ---
-    bool LoadBackend(const std::string& backend_path) {
+    bool LoadBackend(const std::string& backend_path, uint32_t device_id, bool require_device) {
         libhandle = dlopen(backend_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!libhandle) {
             fprintf(stderr, LOG_TAG "dlopen('%s') failed: %s\n",
@@ -359,16 +372,18 @@ struct QnnInferencer::Impl {
         }
 
         // deviceGetPlatformInfo → deviceCreate (ml-faceqnn-engine.cc:499-536)
-        auto dev_status = interface.deviceGetPlatformInfo(nullptr, &device_platform);
+        const auto dev_status = interface.deviceGetPlatformInfo
+            ? interface.deviceGetPlatformInfo(nullptr, &device_platform)
+            : QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE;
         if (dev_status == QNN_SUCCESS && device_platform) {
             QnnDevice_HardwareDeviceInfo_t* chosen = nullptr;
             for (uint32_t i = 0; i < device_platform->v1.numHwDevices; i++) {
-                if (device_platform->v1.hwDevices[i].v1.deviceId == 0) {
+                if (device_platform->v1.hwDevices[i].v1.deviceId == device_id) {
                     chosen = &device_platform->v1.hwDevices[i];
                     break;
                 }
             }
-            if (chosen) {
+            if (chosen && interface.deviceCreate) {
                 QnnDevice_PlatformInfo_t plat{};
                 plat.version = QNN_DEVICE_PLATFORM_INFO_VERSION_1;
                 plat.v1.numHwDevices = 1;
@@ -378,10 +393,19 @@ struct QnnInferencer::Impl {
                 cfg.option = QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO;
                 cfg.hardwareInfo = &plat;
                 const QnnDevice_Config_t* cfgs[2] = {&cfg, nullptr};
-                interface.deviceCreate(logger, cfgs, &device);
+                const auto create_status = interface.deviceCreate(logger, cfgs, &device);
+                if (require_device && (create_status != QNN_SUCCESS || !device)) {
+                    fprintf(stderr, LOG_TAG "deviceCreate(deviceId=%u) failed (0x%lx)\n",
+                            device_id, static_cast<unsigned long>(QNN_GET_ERROR_CODE(create_status)));
+                    return false;
+                }
             }
         } else if (dev_status != QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE) {
             fprintf(stderr, LOG_TAG "deviceGetPlatformInfo failed (non-fatal)\n");
+        }
+        if (require_device && !device) {
+            fprintf(stderr, LOG_TAG "HTP deviceId=%u unavailable\n", device_id);
+            return false;
         }
         return true;
     }
@@ -419,7 +443,11 @@ struct QnnInferencer::Impl {
             fprintf(stderr, LOG_TAG "Cannot open model file '%s'\n", model_path.c_str());
             return false;
         }
-        auto file_size = ifs.tellg();
+        const auto file_size = ifs.tellg();
+        if (file_size <= 0) {
+            fprintf(stderr, LOG_TAG "Empty or unreadable model file '%s'\n", model_path.c_str());
+            return false;
+        }
         ifs.seekg(0, std::ios::beg);
         model_binary.resize(static_cast<size_t>(file_size));
         if (!ifs.read(model_binary.data(), file_size)) {
@@ -488,7 +516,7 @@ struct QnnInferencer::Impl {
     }
 
     // --- Phase D: AllocTensorBuffers ---
-    bool AllocTensorBuffers() {
+    bool AllocTensorBuffers(bool adaface_shared_input) {
         const GraphInfo_t* gi = graph_infos[0];
 
         if (gi->numInputTensors < 1) {
@@ -500,9 +528,11 @@ struct QnnInferencer::Impl {
             uint32_t n_elem  = tensor_element_count(t);
             uint32_t dt_size = qnn_datatype_size(QNN_TENSOR_DATA_TYPE(t));
             uint32_t total   = n_elem * dt_size;
-            input_buf.resize(total, 0);
-            QNN_TENSOR_CLIENTBUF(t).data     = input_buf.data();
-            QNN_TENSOR_CLIENTBUF(t).dataSize = total;
+            if (!adaface_shared_input) {
+                input_buf.resize(total, 0);
+                QNN_TENSOR_CLIENTBUF(t).data     = input_buf.data();
+                QNN_TENSOR_CLIENTBUF(t).dataSize = total;
+            }
             fprintf(stderr, LOG_TAG "Input tensor '%s': %u elements, %u bytes\n",
                     QNN_TENSOR_NAME(t), n_elem, total);
         }
@@ -534,6 +564,59 @@ struct QnnInferencer::Impl {
         }
         return true;
     }
+
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+    bool IsAdaFaceSharedInputCompatible() const {
+        const auto& graph = *graph_infos[0];
+        if (!interface.memRegister || !interface.memDeRegister ||
+            graph.numInputTensors != 1 || graph.numOutputTensors != 1 ||
+            !graph.inputTensors || !graph.outputTensors ||
+            !QNN_TENSOR_VERSION_SUPPORTED(graph.inputTensors) ||
+            !QNN_TENSOR_VERSION_SUPPORTED(graph.outputTensors)) {
+            return false;
+        }
+        const auto& input = QNN_GET_TENSOR(graph.inputTensors);
+        const auto& quant = input.quantizeParams;
+        const auto& output = QNN_GET_TENSOR(graph.outputTensors);
+        // The OpenCL kernel writes this cached model's BGR NHWC U16 encoding.
+        constexpr float kInputQuantScale = 3.051804378628731e-05f;
+        constexpr int32_t kInputQuantOffset = -32768;
+        return input.rank == 4 && input.dimensions &&
+               input.dimensions[0] == 1 && input.dimensions[1] == 112 &&
+               input.dimensions[2] == 112 && input.dimensions[3] == 3 &&
+               input.dataType == QNN_DATATYPE_UFIXED_POINT_16 &&
+               quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+               quant.scaleOffsetEncoding.scale == kInputQuantScale &&
+               quant.scaleOffsetEncoding.offset == kInputQuantOffset &&
+               output.rank > 0 && output.dimensions &&
+               output.dataType == QNN_DATATYPE_UFIXED_POINT_16 &&
+               output.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+               tensor_element_count(graph.outputTensors) == aibox::adaface::kFeatureSize;
+    }
+#endif
+
+    bool ExecuteGraph(Qnn_Tensor_t* inputs,
+                      const std::function<void(face_async::FaceStage, bool)>& stage_cb) {
+        const auto* graph = graph_infos[0];
+        if (stage_cb) stage_cb(face_async::FaceStage::GRAPH_EXECUTE, true);
+        const auto status = interface.graphExecute(
+            graph->graph, inputs, graph->numInputTensors,
+            graph->outputTensors, graph->numOutputTensors, profiler, nullptr);
+        if (stage_cb) stage_cb(face_async::FaceStage::GRAPH_EXECUTE, false);
+        if (status != QNN_GRAPH_NO_ERROR) {
+            fprintf(stderr, LOG_TAG "graphExecute failed (0x%lx)\n",
+                    static_cast<unsigned long>(QNN_GET_ERROR_CODE(status)));
+            return false;
+        }
+
+        if (stage_cb) stage_cb(face_async::FaceStage::DEQUANT, true);
+        for (uint32_t i = 0; i < graph->numOutputTensors; ++i) {
+            dequantize_output(&graph->outputTensors[i], raw_output_bufs[i].data(),
+                              output_bufs[i].data(), output_elem_counts[i]);
+        }
+        if (stage_cb) stage_cb(face_async::FaceStage::DEQUANT, false);
+        return true;
+    }
 };
 
 // ============================================================
@@ -546,7 +629,9 @@ QnnInferencer::~QnnInferencer() {
 
 bool QnnInferencer::Init(const std::string& backend_path,
                           const std::string& system_path,
-                          const std::string& model_path) {
+                          const std::string& model_path,
+                          uint32_t device_id,
+                          bool adaface_shared_input) {
     if (initialized_) {
         fprintf(stderr, LOG_TAG "Already initialized\n");
         return false;
@@ -554,7 +639,7 @@ bool QnnInferencer::Init(const std::string& backend_path,
 
     impl_ = new Impl();
 
-    if (!impl_->LoadBackend(backend_path)) {
+    if (!impl_->LoadBackend(backend_path, device_id, adaface_shared_input)) {
         fprintf(stderr, LOG_TAG "Phase A (LoadBackend) failed\n");
         Destroy(); return false;
     }
@@ -572,7 +657,14 @@ bool QnnInferencer::Init(const std::string& backend_path,
     }
     fprintf(stderr, LOG_TAG "Phase C (LoadCachedGraphs) OK\n");
 
-    if (!impl_->AllocTensorBuffers()) {
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+    if (adaface_shared_input && !impl_->IsAdaFaceSharedInputCompatible()) {
+        fprintf(stderr, LOG_TAG "Model or backend is incompatible with AdaFace shared input\n");
+        Destroy(); return false;
+    }
+#endif
+
+    if (!impl_->AllocTensorBuffers(adaface_shared_input)) {
         fprintf(stderr, LOG_TAG "Phase D (AllocTensorBuffers) failed\n");
         Destroy(); return false;
     }
@@ -585,7 +677,7 @@ bool QnnInferencer::Init(const std::string& backend_path,
 }
 
 bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
-    if (!initialized_ || !impl_) return false;
+    if (!initialized_ || !impl_ || impl_->input_buf.empty()) return false;
 
     const GraphInfo_t* gi = impl_->graph_infos[0];
 
@@ -594,31 +686,64 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
     std::memcpy(impl_->input_buf.data(), input_data, copy_size);
     if (stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, false);
 
-    if (stage_cb_) stage_cb_(face_async::FaceStage::GRAPH_EXECUTE, true);
-    auto status = impl_->interface.graphExecute(
-        gi->graph,
-        gi->inputTensors,  gi->numInputTensors,
-        gi->outputTensors, gi->numOutputTensors,
-        impl_->profiler, nullptr);
-    if (stage_cb_) stage_cb_(face_async::FaceStage::GRAPH_EXECUTE, false);
+    return impl_->ExecuteGraph(gi->inputTensors, stage_cb_);
+}
 
-    if (status != QNN_GRAPH_NO_ERROR) {
-        fprintf(stderr, LOG_TAG "graphExecute failed (0x%lx)\n",
-                static_cast<unsigned long>(QNN_GET_ERROR_CODE(status)));
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+bool QnnInferencer::RegisterSharedInputs(const int* fds, std::size_t count,
+                                         uint32_t allocation_bytes) {
+    if (!initialized_ || !impl_->input_buf.empty() || !impl_->shared_inputs.empty() ||
+        !fds || count != aibox::adaface::kSlotCount ||
+        allocation_bytes < aibox::adaface::kTensorBytes) {
         return false;
     }
 
-    if (stage_cb_) stage_cb_(face_async::FaceStage::DEQUANT, true);
-    for (uint32_t i = 0; i < gi->numOutputTensors; i++) {
-        Qnn_Tensor_t* t = &gi->outputTensors[i];
-        dequantize_output(t,
-                          impl_->raw_output_bufs[i].data(),
-                          impl_->output_bufs[i].data(),
-                          impl_->output_elem_counts[i]);
+    impl_->shared_inputs.reserve(count);
+    const auto& input = QNN_GET_TENSOR(impl_->graph_infos[0]->inputTensors);
+    Qnn_MemDescriptor_t descriptor = QNN_MEM_DESCRIPTOR_INIT;
+    descriptor.memShape = {input.rank, input.dimensions, nullptr};
+    descriptor.dataType = input.dataType;
+    descriptor.memType = QNN_MEM_TYPE_CUSTOM;
+
+    QnnMemHtp_Descriptor_t shared{};
+    shared.type = QNN_HTP_MEM_SHARED_BUFFER;
+    shared.size = allocation_bytes;
+    descriptor.customInfo = &shared;
+    for (std::size_t slot = 0; slot < count; ++slot) {
+        shared.sharedBufferConfig = {fds[slot], 0};
+        Qnn_MemHandle_t handle = nullptr;
+        const auto status = impl_->interface.memRegister(impl_->context, &descriptor, 1, &handle);
+        if (handle) impl_->shared_inputs.push_back(handle);
+        if (status != QNN_SUCCESS || !handle) {
+            fprintf(stderr, LOG_TAG "memRegister shared input slot %zu failed (0x%lx)\n",
+                    slot, static_cast<unsigned long>(QNN_GET_ERROR_CODE(status)));
+            return false;
+        }
     }
-    if (stage_cb_) stage_cb_(face_async::FaceStage::DEQUANT, false);
     return true;
 }
+
+bool QnnInferencer::DeregisterSharedInputs() {
+    if (!impl_ || impl_->shared_inputs.empty()) return true;
+    const auto count = static_cast<uint32_t>(impl_->shared_inputs.size());
+    const auto status = impl_->interface.memDeRegister(impl_->shared_inputs.data(), count);
+    impl_->shared_inputs.clear();
+    if (status != QNN_SUCCESS) {
+        fprintf(stderr, LOG_TAG "memDeRegister shared inputs failed (0x%lx)\n",
+                static_cast<unsigned long>(QNN_GET_ERROR_CODE(status)));
+        return false;
+    }
+    return true;
+}
+
+bool QnnInferencer::ExecuteSharedInput(std::size_t slot) {
+    if (!initialized_ || slot >= impl_->shared_inputs.size()) return false;
+    auto input = impl_->graph_infos[0]->inputTensors[0];
+    QNN_GET_TENSOR(&input).memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    QNN_GET_TENSOR(&input).memHandle = impl_->shared_inputs[slot];
+    return impl_->ExecuteGraph(&input, stage_cb_);
+}
+#endif
 
 const float* QnnInferencer::GetOutputData(uint32_t tensor_idx) const {
     if (!initialized_ || !impl_ || tensor_idx >= impl_->output_bufs.size())
@@ -648,6 +773,10 @@ std::string QnnInferencer::GetOutputTensorName(uint32_t tensor_idx) const {
 // ============================================================
 void QnnInferencer::Destroy() {
     if (!impl_) return;
+
+#ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+    DeregisterSharedInputs();
+#endif
 
     if (impl_->graph_infos && impl_->n_graphs > 0) {
         const GraphInfo_t* gi = impl_->graph_infos[0];

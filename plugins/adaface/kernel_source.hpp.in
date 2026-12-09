@@ -1,0 +1,5 @@
+#pragma once
+
+inline constexpr char kAdaFaceKernelSource[] = R"OPENCL(
+@ADAFACE_KERNEL_SOURCE@
+)OPENCL";

@@ -14,6 +14,7 @@ pkg_check_modules(GST_JSON  REQUIRED json-glib-1.0)
 
 set(PLUGIN_TARGET gstqtifaceinfer)
 set(FACE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+add_subdirectory("${FACE_DIR}/../adaface" "${CMAKE_CURRENT_BINARY_DIR}/adaface")
 
 option(FACE_ASYNC_TEST_HOOKS
   "Compile test-only debug hooks (debug-infer-delay-ms / debug-infer-gate) into the plugin" OFF)
@@ -48,6 +49,7 @@ add_library(${PLUGIN_TARGET} SHARED
 )
 
 target_include_directories(${PLUGIN_TARGET} PRIVATE
+  ${FACE_DIR}/../../include
   ${FACE_DIR}               # FaceProcessor.hpp, FaceTypes (via scrfd_infer/)
   ${FACE_DIR}/gst_plugin    # gstfacedetectionmeta.h, gstfaceinfer.h
   ${FACE_DIR}/../aiboxframemeta_common   # gstaiboxframemeta.h (single-ABI contract)
@@ -86,6 +88,7 @@ target_link_libraries(${PLUGIN_TARGET} PRIVATE
   ${GST_ALLOC_LIBRARIES}
   ${GST_JSON_LIBRARIES}
   gstaiboxframemeta
+  aibox_adaface_producer
   dl
 )
 

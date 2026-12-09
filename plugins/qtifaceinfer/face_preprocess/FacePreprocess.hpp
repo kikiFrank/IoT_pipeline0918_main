@@ -6,7 +6,7 @@
 /// 用法:
 ///   FacePreprocess gpu;
 ///   gpu.Init("/path/to/kernels", OpenClLoader::Get());
-///   const float* scrfd = gpu.RunScrfd(nv12_cl, plane, &scale, &nw, &nh);
+///   const void* scrfd = gpu.RunScrfd(nv12_cl, plane, letterbox, scale, offset);
 ///   const float* arc   = gpu.ArcfacePreprocess(nv12_cl, plane, inv_affine);
 ///   gpu.Destroy();
 
@@ -16,6 +16,7 @@
 #include "../mem_management/dma_buffer.hpp"
 #include "../mem_management/opencl_loader.hpp"
 #include "../mem_management/mem_types.hpp"
+#include "../scrfd_infer/FaceTypes.hpp"
 
 #include <CL/cl.h>
 #include <cstdint>
@@ -36,21 +37,17 @@ public:
     /// 初始化 OpenCL context, 编译内核, 分配固定输出缓冲区
     /// @param kernel_path 包含 scrfd_preprocess.cl 和 arcface_preprocess.cl 的目录
     /// @param ocl 共享的 OpenCL API 加载器 (OpenClLoader::Get() 单例)
-    bool Init(const std::string& kernel_path, std::shared_ptr<OpenClLoader> ocl);
+    bool Init(const std::string& kernel_path, std::shared_ptr<OpenClLoader> ocl,
+              bool scrfd_u16);
 
     /// 释放所有 OpenCL 资源
     void Destroy();
 
-    /// SCRFD 预处理: NV12 DMABuf → float32 NCHW 640×640 letterbox
-    /// @param nv12_buf  输入帧的 cl_mem (覆盖整个 NV12 帧)
-    /// @param plane     帧平面信息
-    /// @param out_scale    输出 letterbox 缩放因子 (用于 SCRFD 解码)
-    /// @param out_new_w    输出 letterbox 有效宽
-    /// @param out_new_h    输出 letterbox 有效高
-    /// @return 成功时返回指向内部 DmaBuffer 的 float* (零拷贝), 失败返回 nullptr
-    ///         指针在下次调用 RunScrfd 前有效
-    const float* RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
-                          float* out_scale, int* out_new_w, int* out_new_h);
+    /// Output is U16 NHWC when inverse_quant_scale is positive, or legacy FP32 NCHW.
+    /// The borrowed DMA pointer is valid until the next call.
+    const void* RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
+                         const ScrfdLetterbox& letterbox,
+                         float inverse_quant_scale, int32_t quant_offset);
 
     /// ArcFace 预处理: NV12 DMABuf → float32 NCHW 112×112 仿射裁剪
     /// @param nv12_buf  同一帧的 cl_mem
@@ -63,15 +60,16 @@ public:
 
     /// 获取 OpenCL context (供外部 DmaBuffer::BindOpenCl 使用)
     cl_context GetContext() const { return ctx_; }
+    cl_command_queue GetCommandQueue() const { return queue_; }
 
     /// DMABuf fd of the SCRFD / ArcFace output buffers (for DmaSyncGuard
     /// around the CPU consume of RunScrfd / RunArcface results).
     int ScrfdOutFd() const { return scrfd_out_.fd(); }
     int ArcfaceOutFd() const { return arcface_out_.fd(); }
 
-    static constexpr int kScrfdSize = 640;
+    static constexpr int kScrfdSize = kScrfdInputSize;
     static constexpr int kArcfaceSize = 112;
-    static constexpr int kScrfdOutputFloats = 3 * kScrfdSize * kScrfdSize;      // 1,228,800
+    static constexpr int kScrfdOutputElements = 3 * kScrfdSize * kScrfdSize;
     static constexpr int kArcfaceOutputFloats = 3 * kArcfaceSize * kArcfaceSize; // 37,632
 
     /// Diagnostic stage hooks (CL_ENQUEUE / CL_FINISH); no-op when empty.
@@ -96,7 +94,7 @@ private:
 
     // 固定输出缓冲区 (DmaBuffer: Init 时一次分配, 帧间覆写复用)
     // GPU kernel 写入 cl_mem_handle() → CPU 通过 data() 零拷贝读取
-    DmaBuffer scrfd_out_;    // 3*640*640*sizeof(float) = 4.7 MB
+    DmaBuffer scrfd_out_;
     DmaBuffer arcface_out_;  // 3*112*112*sizeof(float) = 144 KB
 
     std::shared_ptr<OpenClLoader> ocl_;

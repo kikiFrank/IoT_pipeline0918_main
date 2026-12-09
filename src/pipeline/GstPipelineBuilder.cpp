@@ -1,5 +1,7 @@
 #include "aibox/common/CodecProfile.hpp"
 #include "aibox/pipeline/GstPipelineBuilder.hpp"
+#include "aibox/face/DetectedFrameView.hpp"
+#include "aibox/media/FaceCropWriter.hpp"
 #include "aibox/pipeline/GstElementHelper.hpp"
 #include "aibox/pipeline/GstLinkHelper.hpp"
 #include "aibox/pipeline/BatchLockstep.hpp"
@@ -11,6 +13,7 @@
 #include "aibox/media/AnomalySnapshotService.hpp"
 
 #include <gst/video/video.h>
+#include <filesystem>
 #include <gst/rtsp/gstrtsptransport.h>
 #include <gst/gsttask.h>  // GstTaskState / gst_pad_get_task_state (diagq)
 #include "aibox/detection/CaptureTimestampTracker.hpp"
@@ -751,14 +754,16 @@ static GQuark HiddenOverlayRois() {
   return g_quark_from_static_string("aibox-hidden-overlay-rois");
 }
 
-static GstPadProbeReturn LimitSerialOverlayRois(GstPad*, GstPadProbeInfo* info, gpointer) {
-  // qtivoverlay holds up to 50 ROI drawing buffers during one frame. The two
-  // detectors can produce up to 100 combined. Limit rendering only.
-  constexpr guint kDrawLimit = 50;
+static GstPadProbeReturn LimitOverlayRois(GstPad*, GstPadProbeInfo* info, gpointer) {
+  // Restore suppressed detector metadata after rendering for rule processing.
   auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-  if (!buffer || !gst_buffer_is_writable(buffer) ||
-      gst_buffer_get_n_meta(buffer, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE) <= kDrawLimit)
+  if (!buffer) return GST_PAD_PROBE_OK;
+  constexpr unsigned draw_limit = 50;
+  if (gst_buffer_get_n_meta(buffer, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE) <= draw_limit)
     return GST_PAD_PROBE_OK;
+  buffer = gst_buffer_make_writable(buffer);
+  GST_PAD_PROBE_INFO_DATA(info) = buffer;
+  if (!buffer) return GST_PAD_PROBE_DROP;
 
   std::unordered_map<GQuark, unsigned> counts;
   std::vector<std::pair<unsigned, GstVideoRegionOfInterestMeta*>> ranked;
@@ -774,7 +779,7 @@ static GstPadProbeReturn LimitSerialOverlayRois(GstPad*, GstPadProbeInfo* info, 
   });
   auto* hidden = gst_buffer_new();
   if (!hidden) return GST_PAD_PROBE_OK;
-  for (auto it = ranked.begin() + kDrawLimit; it != ranked.end(); ++it) {
+  for (auto it = ranked.begin() + draw_limit; it != ranked.end(); ++it) {
     auto* roi = it->second;
     auto* saved = gst_buffer_add_video_region_of_interest_meta_id(
         hidden, roi->roi_type, roi->x, roi->y, roi->w, roi->h);
@@ -2345,6 +2350,21 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
             gst_bin_add(GST_BIN(result.pipeline), q_face_in);
           gst_bin_add_many(GST_BIN(result.pipeline),
                            faceinfer, q_face_out, nullptr);
+          if (opts_.face_crop_writer) {
+            if (!g_signal_lookup("detected-frame", G_OBJECT_TYPE(faceinfer))) {
+              return {Status::Error("FACE_CROP_SIGNAL_MISSING",
+                          "Update qtifaceinfer to enable face crops"),
+                      GstPipelineBuildResult{}};
+            }
+            using CropWriter = std::shared_ptr<media::FaceCropWriter>;
+            g_signal_connect_data(faceinfer, "detected-frame",
+                G_CALLBACK(+[](GstElement*, const face::DetectedFrameView* frame, gpointer data) {
+                  (*static_cast<CropWriter*>(data))->Submit(*frame);
+                }),
+                new CropWriter(opts_.face_crop_writer),
+                +[](gpointer data, GClosure*) { delete static_cast<CropWriter*>(data); },
+                G_CONNECT_DEFAULT);
+          }
           DiagAttach(term_src, "src", D_LM_SRC);  // term_src == last_metamux
           const bool linked = q_face_in
               ? (gst_element_link(term_src, q_face_in)  &&
@@ -2384,20 +2404,40 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           }
         }  // plan.face_plan.enabled
 
-        {
+        const bool blur_faces = plan.face_plan.enabled && plan.face_plan.draw == "blur";
+        const bool draw_white_mask = plan.face_plan.draw != "none" && !blur_faces;
+        if (draw_white_mask || blur_faces) {
           std::string probe_err;
           if (!AttachOverlayMaskProbe(overlay, this_group, &probe_err))
             return {Status::Error("FACE_PROBE_FAILED",
                     probe_err + " for " + tmux.time_mux_group_id),
                     GstPipelineBuildResult{}};
         }
-        if (serial) {
+        if (serial || blur_faces) {
           auto* sink = gst_element_get_static_pad(overlay, "sink");
           auto* src = gst_element_get_static_pad(overlay, "src");
-          gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, LimitSerialOverlayRois, nullptr, nullptr);
+          gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, LimitOverlayRois, nullptr, nullptr);
           gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, RestoreSerialOverlayRois, nullptr, nullptr);
           gst_object_unref(sink);
           gst_object_unref(src);
+        }
+        if (blur_faces) {
+          const auto& group = tmux.time_mux_group_id;
+          std::error_code path_error;
+          const auto executable = std::filesystem::read_symlink("/proc/self/exe", path_error);
+          const auto library = executable.parent_path() / "lib" / "libaibox_faceblur.so";
+          if (path_error || !std::filesystem::is_regular_file(library, path_error))
+            return {Status::Error("FACE_BLUR_LIBRARY_MISSING", library.string()),
+                    GstPipelineBuildResult{}};
+          auto* blur = MakeElement("qtivideotemplate", "face_blur_" + group, &err);
+          if (!blur)
+            return {Status::Error("FACE_BLUR_CREATE_FAILED", err), GstPipelineBuildResult{}};
+          gst_bin_add(GST_BIN(result.pipeline), blur);
+          g_object_set(blur, "custom-lib-name", library.c_str(),
+                             "custom-params", group.c_str(), nullptr);
+          if (!gst_element_link(term_src, blur))
+            return {Status::Error("FACE_BLUR_LINK_FAILED", group), GstPipelineBuildResult{}};
+          term_src = blur;
         }
 
         DiagAttach(overlay, "src", D_OV_SRC);
@@ -2423,7 +2463,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
                                   "metamux -> T0 -> overlay -> T1 -> tee_post " +
                                   tmux.time_mux_group_id),
                     GstPipelineBuildResult{}};
-        } else if (aibox::pipeline::FaceOcEnabled()) {
+        } else if (draw_white_mask && aibox::pipeline::FaceOcEnabled()) {
           // POC: stock overlaycomposition between qtivoverlay and tee_post.
           // Draws opaque white face rectangles from GstFaceDetectionMeta.
           GstElement* oc_el = MakeElement("overlaycomposition",

@@ -1,7 +1,11 @@
 """Read the unified RTSP snapshot and its relative includes."""
 
 import csv
+import os
 import tomllib
+
+
+CONFIG_VERSION_FILE = ".pipeline-config-version"
 
 
 def read_sections(path):
@@ -54,6 +58,36 @@ def read_scene(path):
                        "input_ids": [int(value) for value in prompt["input_ids"].split(",")]}
     scene["rule"] = tomllib.loads("\n".join(f"{key} = {value}" for key, value in sections["rule"].items()))
     return header["name"], scene
+
+
+def read_config_version(path):
+    try:
+        return (path.parent / CONFIG_VERSION_FILE).read_text(encoding="ascii").strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def load_committed_config(path, previous=None):
+    version = read_config_version(path)
+    if version is None or version == previous:
+        return None
+    with (path.parent / ".streams-sync.lock").open("rb") as lock:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_RLCK, 1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+        version = read_config_version(path)
+        if version is None or version == previous:
+            return None
+        config = load_split_config(path)
+        with (path.parent / "disabled-cameras.txt").open(encoding="ascii") as disabled:
+            config["committed_disabled"] = set(disabled.read().splitlines())
+        return version, config
 
 
 def load_split_config(path):
@@ -112,8 +146,22 @@ def load_split_config(path):
     for key in ("startup_timeout_seconds", "cnn_progress_timeout_seconds", "scene_progress_timeout_seconds"):
         runtime[key] = int(runtime[key])
     settings = {name: root[name] for name in ("global", "timemux", "annotated_media", "frame_cache")}
+    cnn = {"settings": settings, "profiles": profiles}
+    if root.get("face", {}).get("enabled") == "1":
+        face_settings = dict(root["face"])
+        model_path = path.parent / face_settings.pop("include")[0]
+        cnn["face"] = read_sections(model_path)
+        settings["face"] = face_settings
     decode = {name.removeprefix("decode."): values for name, values in root.items()
               if name.startswith("decode.")}
-    return {"runtime": runtime, "cnn": {"settings": settings, "profiles": profiles, "decode": decode},
+    cnn["decode"] = decode
+    profiles_path = path.parent / "profile_slots.toml"
+    slot_profiles = {}
+    if profiles_path.is_file():
+        with profiles_path.open("rb") as handle:
+            slot_profiles = tomllib.load(handle)["profiles"]
+    return {"runtime": runtime, "cnn": cnn,
+            **({"adaface": root["adaface"]} if "adaface" in root else {}),
             "siglip2": siglip, "cameras": cameras, "dormant_cameras": dormant_cameras,
-            "camera_order": camera_order, "disabled_file": str(disabled_file)}
+            "camera_order": camera_order, "slot_profiles": slot_profiles,
+            "disabled_file": str(disabled_file)}

@@ -1,0 +1,8 @@
+[model]
+model_id=scrfd_m_w16a16
+name=SCRFD M W16A16 Face Detector
+framework=qnn
+backend=htp
+element=qtifaceinfer
+model_path=data/models/face/det_2.5g_w16a16_center_qcs9075.bin
+config_path=config_snapshots/face/scrfd_m_w16a16.json

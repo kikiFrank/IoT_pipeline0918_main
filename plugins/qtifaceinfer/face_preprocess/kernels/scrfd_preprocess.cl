@@ -1,5 +1,5 @@
 /// @file scrfd_preprocess.cl
-/// @brief NV12 DMABuf → float32 NCHW 640×640 (letterbox + BT.601 limited-range + normalize)
+/// @brief NV12 DMABuf → SCRFD letterbox (centered NHWC U16 or legacy NCHW FP32)
 ///
 /// 移植自: face_preprocess.cu:14-68 (scrfd_preprocess_kernel)
 /// 关键差异: CUDA 版输入为 RGB HWC uint8; 本版输入为 NV12 单 cl_mem + 偏移量
@@ -8,9 +8,26 @@
 /// Y/UV 通过 y_offset/uv_offset 偏移访问
 /// 参考: overlay_blit_rgba_kernel.cl 使用 __global uchar* frame + y_offset + nv_offset
 
+static inline void store_scrfd_pixel(__global uchar* output, uint idx, uint plane_size,
+                                     float3 rgb, float inverse_quant_scale, int offset)
+{
+    if (inverse_quant_scale > 0.0f) {
+        // Calibration resized RGB byte images before normalization.
+        float3 normalized = (rint(rgb) - 127.5f) * (1.0f / 128.0f);
+        ushort3 encoded = convert_ushort3_sat_rte(rint(normalized * inverse_quant_scale) - (float)offset);
+        vstore3(encoded, idx, (__global ushort*)output);
+    } else {
+        float3 normalized = (rgb - 127.5f) * (1.0f / 128.0f);
+        __global float* planar = (__global float*)output;
+        planar[idx] = normalized.x;
+        planar[plane_size + idx] = normalized.y;
+        planar[2 * plane_size + idx] = normalized.z;
+    }
+}
+
 __kernel void scrfd_preprocess(
     __global const uchar* nv12_buf,   // 单个 DMABuf import (整帧)
-    __global float* output,           // 3 * dst_size * dst_size NCHW
+    __global uchar* output,
     uint y_offset,                    // Y 平面字节偏移
     uint uv_offset,                   // UV 平面字节偏移
     uint y_stride,                    // Y 平面行步长 (字节)
@@ -18,9 +35,14 @@ __kernel void scrfd_preprocess(
     uint src_w,                       // 源帧宽 (像素)
     uint src_h,                       // 源帧高 (像素)
     uint dst_size,                    // 目标尺寸 (640)
-    uint new_w,                       // letterbox 有效宽
-    uint new_h,                       // letterbox 有效高
-    float scale)                      // src_w / new_w (逆缩放因子)
+    int new_w,
+    int new_h,
+    int pad_left,
+    int pad_top,
+    float inverse_x,
+    float inverse_y,
+    float inverse_quant_scale,
+    int quant_offset)
 {
     int dx = get_global_id(0);
     int dy = get_global_id(1);
@@ -28,18 +50,18 @@ __kernel void scrfd_preprocess(
 
     uint plane_size = dst_size * dst_size;
     uint idx = dy * dst_size + dx;
+    const int x = dx - pad_left;
+    const int y = dy - pad_top;
 
     // ─── Letterbox 填充区域: (0 - 127.5) / 128.0 = -0.99609375 ───
-    if (dx >= (int)new_w || dy >= (int)new_h) {
-        output[0 * plane_size + idx] = -0.99609375f;
-        output[1 * plane_size + idx] = -0.99609375f;
-        output[2 * plane_size + idx] = -0.99609375f;
+    if (x < 0 || x >= new_w || y < 0 || y >= new_h) {
+        store_scrfd_pixel(output, idx, plane_size, (float3)(0.0f), inverse_quant_scale, quant_offset);
         return;
     }
 
     // ─── 坐标映射: dst → src (与 CUDA 参考一致, face_preprocess.cu:38-39) ───
-    float src_x = (dx + 0.5f) * scale - 0.5f;
-    float src_y = (dy + 0.5f) * scale - 0.5f;
+    float src_x = (x + 0.5f) * inverse_x - 0.5f;
+    float src_y = (y + 0.5f) * inverse_y - 0.5f;
     src_x = clamp(src_x, 0.0f, (float)(src_w - 1));
     src_y = clamp(src_y, 0.0f, (float)(src_h - 1));
 
@@ -98,7 +120,5 @@ __kernel void scrfd_preprocess(
 
     // ─── SCRFD 归一化: (pixel - 127.5) / 128.0 ───
     // 参考: face_preprocess.cu:65-67, CLAUDE.md SCRFD 规格
-    output[0 * plane_size + idx] = (R - 127.5f) / 128.0f;
-    output[1 * plane_size + idx] = (G - 127.5f) / 128.0f;
-    output[2 * plane_size + idx] = (B - 127.5f) / 128.0f;
+    store_scrfd_pixel(output, idx, plane_size, (float3)(R, G, B), inverse_quant_scale, quant_offset);
 }

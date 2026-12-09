@@ -56,6 +56,7 @@ list(APPEND MAIN_SOURCES
     src/detection/FrameEventPublisher.cpp
     src/detection/NatsFrameTransport.cpp
     src/media/SnapshotEncoder.cpp
+    src/media/FaceCropWriter.cpp
     src/media/ThumbnailEncoder.cpp
     src/media/MediaFileWriter.cpp
     src/media/NatsMediaReadyTransport.cpp
@@ -73,6 +74,13 @@ target_include_directories(aibox_frame_cache PUBLIC
 target_link_libraries(aibox_frame_cache PUBLIC Threads::Threads)
 
 add_executable(aibox_stream_pipeline_demo ${MAIN_SOURCES})
+
+find_package(OpenCL QUIET)
+find_path(QCOM_OPENCL_INCLUDE_DIR CL/cl_ext_qcom.h HINTS ${OpenCL_INCLUDE_DIRS})
+if(OpenCL_FOUND AND QCOM_OPENCL_INCLUDE_DIR)
+    add_subdirectory(plugins/faceblur)
+    add_dependencies(aibox_stream_pipeline_demo aibox_faceblur)
+endif()
 
 target_include_directories(aibox_stream_pipeline_demo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -142,6 +150,23 @@ target_include_directories(aibox_siglip_worker PRIVATE
 target_link_libraries(aibox_siglip_worker PRIVATE
     aibox_siglip_core ${GST_LIBRARIES} ${GST_APP_LIBRARIES}
     ${NATS_LIBRARIES} Threads::Threads)
+
+# The AdaFace worker reuses the cached-context loader without linking GStreamer.
+find_path(AIBOX_QNN_INCLUDE_DIR NAMES QnnInterface.h PATHS /usr/include /usr/include/QNN)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
+   EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpMem.h")
+    add_executable(aibox_adaface_worker
+        src/adaface_worker/main.cpp
+        plugins/qtifaceinfer/arcface_infer/QnnInferencer.cpp)
+    target_compile_definitions(aibox_adaface_worker PRIVATE AIBOX_ADAFACE_HTP_SHARED_INPUT=1)
+    target_include_directories(aibox_adaface_worker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/plugins/qtifaceinfer/arcface_infer
+        ${AIBOX_QNN_INCLUDE_DIR})
+    target_link_libraries(aibox_adaface_worker PRIVATE ${CMAKE_DL_LIBS})
+    install(TARGETS aibox_adaface_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 add_executable(aibox_siglip_scene
     src/siglip_worker/SceneMain.cpp
     src/siglip_worker/SiglipPipelineBuilder.cpp

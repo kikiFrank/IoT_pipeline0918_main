@@ -34,6 +34,7 @@
 #include "aibox/media/FrameSnapshotCache.hpp"
 #include "aibox/media/SnapshotRequestSubscriber.hpp"
 #include "aibox/media/MediaFileWriter.hpp"
+#include "aibox/media/FaceCropWriter.hpp"
 #include "aibox/media/NatsMediaReadyTransport.hpp"
 #include "aibox/media/SnapshotEncoder.hpp"
 #include "aibox/media/SnapshotZoneOverlay.hpp"
@@ -664,6 +665,11 @@ int main(int argc, char** argv) {
   build_opts.enable_yolo_stages = true;  // P2/P3: YOLO stages enabled
   build_opts.scene_frame_sockets = args.scene_frame_sockets;
   build_opts.enable_rtsp_reconnect = args.rtsp_reconnect;
+  const std::string media_dir = ResolveMediaDir(args.media_dir);
+  if (plan.face_plan.enabled && !args.build_only) {
+    auto crop_writer = std::make_shared<aibox::media::FaceCropWriter>(media_dir);
+    if (crop_writer->IsReady()) build_opts.face_crop_writer = std::move(crop_writer);
+  }
 
   // Annotated RTSP: enable if configured in [annotated_media] section
   if (plan.annotated_media_config.enabled) {
@@ -821,7 +827,6 @@ int main(int argc, char** argv) {
     std::cout << "[INFO] FrameEventPublisher started (NATS subject: detection.frame)"
               << std::endl;
 
-    const std::string media_dir = ResolveMediaDir(args.media_dir);
     aibox::media::MediaFileWriter media_writer(media_dir);
     if (!media_writer.EnsureDirectory()) {
       std::cerr << "[WARN] media dir not writable: " << media_dir << std::endl;

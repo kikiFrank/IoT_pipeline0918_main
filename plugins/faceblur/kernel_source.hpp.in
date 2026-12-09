@@ -1,0 +1,5 @@
+#pragma once
+
+inline constexpr char kKernelSource[] = R"OPENCL(
+@kernel_source@
+)OPENCL";

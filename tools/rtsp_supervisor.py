@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import time
 import tomllib
 from urllib.parse import urlsplit
 
-from rtsp_config import load_split_config
+from rtsp_config import load_committed_config, load_split_config, read_config_version, read_sections
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,21 @@ AGG = re.compile(r"\[AGG\] camera=(\S+) frame=(\d+).*?cam_total=(\d+)")
 SCORE = "[SIGLIP_SCENE_SCORE] "
 TERMINAL = {"passed", "stopped", "failed"}
 STOP_SECONDS = 25
+READY_MARKERS = {"cnn": "[PIPELINE_READY] state=PLAYING",
+                 "siglip2": "[SIGLIP_SCENE_TEXT_READY]", "adaface": "[ADAFACE_READY]"}
+ADAFACE_DEFAULTS = {
+    "model": "data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin",
+    "binary": "build_unified/aibox_adaface_worker",
+    "slots": 14,
+    "sample_interval_ms": 200,
+    "device_id": 0,
+}
+ADAFACE_SOCKET_ENV = "AIBOX_ADAFACE_SOCKET"
+ADAFACE_SAMPLE_ENV = "AIBOX_ADAFACE_SAMPLE_MS"
+ADAFACE_TRACE_ENV = "AIBOX_ADAFACE_TRACE_RESULTS"
+ADAFACE_SOCKET_DIRECTORY_PREFIX = "aibox-adaface-"
+ADAFACE_SOCKET_NAME = "worker.sock"
+ADAFACE_MAX_RETRY_SECONDS = 30
 
 
 def load_json(path):
@@ -38,8 +54,45 @@ def write_json(path, value):
     temp.replace(path)
 
 
+def adaface_config(config):
+    settings = config.get("adaface", {})
+    if not isinstance(settings, dict):
+        raise ValueError("AdaFace configuration must be a mapping")
+    enabled = str(settings.get("enabled", "0")).lower()
+    if enabled in ("0", "false"):
+        return None
+    if enabled not in ("1", "true"):
+        raise ValueError("AdaFace enabled must be 0 or 1")
+    settings = {**ADAFACE_DEFAULTS, **settings}
+    for key in ("slots", "sample_interval_ms", "device_id"):
+        try:
+            settings[key] = int(str(settings[key]))
+        except ValueError:
+            raise ValueError(f"AdaFace {key} must be an integer") from None
+    if settings["slots"] != 14:
+        raise ValueError("AdaFace requires 14 slots")
+    if not 1 <= settings["sample_interval_ms"] <= 60_000:
+        raise ValueError("AdaFace sample_interval_ms must be between 1 and 60000")
+    if not 0 <= settings["device_id"] <= 0xFFFFFFFF:
+        raise ValueError("AdaFace device_id must be an unsigned 32-bit integer")
+    for key in ("model", "binary"):
+        if not isinstance(settings[key], str) or not settings[key].strip():
+            raise ValueError(f"AdaFace {key} must be a path")
+    return {key: settings[key] for key in ADAFACE_DEFAULTS}
+
+
 def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
+    cnn = config["cnn"]
+    if adaface_config(config) and "face" not in cnn:
+        raise ValueError("AdaFace requires face detection")
+    if "face" in cnn:
+        face = cnn["settings"]["face"]
+        model = cnn["face"]["model"]
+        if (face["model_id"] != model["model_id"] or model["element"] != "qtifaceinfer"
+                or str(cnn["settings"]["global"]["batch"]) != "1"
+                or str(cnn["settings"]["timemux"]["enabled"]) != "1"):
+            raise ValueError("Face requires a qtifaceinfer model and non-batch TimeMux")
     for name, profile in profiles.items():
         following = profile.get("then")
         if following is None:
@@ -59,6 +112,8 @@ def validate(config, allow_empty=False):
         camera_urls.add(camera["source"])
         if "cnn" not in camera and "scenes" not in camera:
             raise ValueError(f"Missing CNN or SigLIP2 assignment for {camera_id}")
+        if "face" in cnn and "cnn" not in camera:
+            raise ValueError(f"Face requires a CNN video path for {camera_id}")
         if "cnn" in camera:
             profiles[camera["cnn"]]
         if "scenes" not in camera:
@@ -97,9 +152,11 @@ def disabled_cameras(path, previous=None):
 
 def runtime_config(config):
     path = config.get("disabled_file")
-    if not path or not Path(path).is_file():
-        return config
-    disabled = disabled_cameras(Path(path))
+    disabled = config.get("committed_disabled")
+    if disabled is None:
+        if not path or not Path(path).is_file():
+            return config
+        disabled = disabled_cameras(Path(path))
     candidates = {**config["cameras"], **{
         key: camera for key, camera in config.get("dormant_cameras", {}).items()
         if key in disabled
@@ -118,10 +175,22 @@ def write_ini(path, sections):
     path.write_text(content + "\n", encoding="utf-8")
 
 
-def rule_fragment(config):
+def worker_inputs(config):
+    return [
+        (camera_id, {**camera, "stream": {
+            key: value for key, value in camera["stream"].items() if key not in {"enabled", "name"}
+        }})
+        for camera_id, camera in config["cameras"].items()
+    ]
+
+
+def rule_fragment(config, all_slots=False):
     fragments = []
     scenes = config["siglip2"]["scenes"]
-    for camera_id, camera in config["cameras"].items():
+    cameras = config.get("slot_profiles", {}) if all_slots else config["cameras"]
+    if all_slots and not cameras:
+        raise ValueError("All-slot rules require profile_slots.toml")
+    for camera_id, camera in cameras.items():
         for name in camera.get("scenes", []):
             if name == "workstation_organization":
                 fragment = ["[workstation_organization_monitor]"]
@@ -171,10 +240,10 @@ def render(config, run):
         scene_configs.append(destination.name)
         expected_scores.extend(f"{camera_id}/{name}" for name in row["scenes"])
     if scene_configs:
-        destination = native / "siglip2.json"
-        write_json(destination, {"camera_configs": scene_configs})
+        scene_config = native / "siglip2.json"
+        write_json(scene_config, {"camera_configs": scene_configs})
         workers.append({"name": "siglip2", "expected": expected_scores,
-                        "argv": [str(ROOT / runtime["siglip_binary"]), str(destination)]})
+                        "argv": [str(ROOT / runtime["siglip_binary"]), str(scene_config)]})
 
     if cnn_cameras:
         settings = deepcopy(cnn["settings"])
@@ -224,6 +293,13 @@ def render(config, run):
             write_ini(native / model, model_settings)
             models.append(model)
 
+        if "face" in cnn:
+            face_model = deepcopy(cnn["face"])
+            for key in ("model_path", "config_path"):
+                face_model["model"][key] = os.path.relpath(ROOT / face_model["model"][key], exe_dir)
+            write_ini(native / "face-model.txt", face_model)
+            models.append("face-model.txt")
+
         streams = []
         for camera_id, row in cnn_cameras.items():
             algorithm = cnn["profiles"][row["cnn"]]["algorithm"]["algorithm"]["code"]
@@ -259,6 +335,11 @@ def render(config, run):
             workers.insert(0, cnn_worker)
         else:
             workers.append(cnn_worker)
+        if settings := adaface_config(config):
+            workers.append({"name": "adaface", "expected": [],
+                            "argv": [str(ROOT / settings["binary"]), "--model", str(ROOT / settings["model"]),
+                                     "--slots", str(settings["slots"]), "--device", str(settings["device_id"])],
+                            "sample_interval_ms": settings["sample_interval_ms"]})
     (native / "rule_engine.fragment.toml").write_text(rule_fragment(config), encoding="utf-8")
     return workers
 
@@ -326,7 +407,7 @@ def snapshot(run):
 
 
 class Worker:
-    def __init__(self, run, spec):
+    def __init__(self, run, spec, environment=None):
         self.name = spec["name"]
         self.expected = spec["expected"]
         self.ready = False
@@ -335,15 +416,23 @@ class Worker:
         self.reconnects = 0
         self.disabled = set()
         self.log = run / f"{self.name}.log"
-        self.offset = 0
-        with self.log.open("wb") as output:
+        with self.log.open("ab" if self.name == "adaface" else "wb") as output:
+            self.offset = output.tell()
             self.process = subprocess.Popen(spec["argv"], stdin=subprocess.DEVNULL,
-                                            stdout=output, stderr=subprocess.STDOUT)
-        self.owner = identity(self.process.pid)
+                                            stdout=output, stderr=subprocess.STDOUT,
+                                            env=environment)
+        try:
+            self.owner = identity(self.process.pid)
+        except (FileNotFoundError, ProcessLookupError):
+            code = self.process.wait()
+            raise RuntimeError(f"{self.name} exited with {code}; see {self.log}") from None
 
     def poll(self):
         if self.process.poll() is not None:
             raise RuntimeError(f"{self.name} exited with {self.process.returncode}; see {self.log}")
+        if self.name == "adaface" and self.ready:
+            return
+        ready_marker = READY_MARKERS[self.name]
         with self.log.open("rb") as reader:
             reader.seek(self.offset)
             for raw_line in reader:
@@ -351,18 +440,20 @@ class Worker:
                     break
                 self.offset += len(raw_line)
                 line = raw_line.decode(errors="replace")
+                if ready_marker in line:
+                    self.ready = True
+                if self.name == "adaface":
+                    continue
                 if match := re.search(r"\[(RTSP_INPUT_DISABLED|SIGLIP_SCENE_DISABLED)\] camera=(\S+)", line):
                     self.disabled.add(match[2])
                 elif match := re.search(r"\[(RTSP_INPUT_CONNECT|SIGLIP_SCENE_ENABLED)\] camera=(\S+)", line):
                     self.disabled.discard(match[2])
                 if "[SIGLIP_SCENE_RECONNECT]" in line or "[RTSP_INPUT_CLOSE]" in line:
                     self.reconnects += 1
-                if "[PIPELINE_READY] state=PLAYING" in line or "[SIGLIP_SCENE_TEXT_READY]" in line:
-                    self.ready = True
                 match = AGG.search(line)
                 if match and self.name == "cnn":
                     self.record(match[1], int(match[3]))
-                elif line.startswith(SCORE) and self.name != "cnn":
+                elif self.name == "siglip2" and line.startswith(SCORE):
                     score = json.loads(line[len(SCORE):])
                     key = f"{score['camera_id']}/{score['scene']}"
                     self.record(key, (score["stream_epoch"], score["sample_sequence"]))
@@ -375,7 +466,8 @@ class Worker:
     def missing(self, seconds, disabled=frozenset()):
         expiry = time.monotonic() - seconds
         return [key for key in self.expected
-                if key.split("/", 1)[0] not in disabled and self.last.get(key, 0) < expiry]
+                if key.split("/", 1)[0] not in disabled
+                and (key not in self.last or self.last[key] < expiry)]
 
 
 def stop_workers(workers):
@@ -392,12 +484,55 @@ def stop_workers(workers):
     return [owner["pid"] for owner in forced]
 
 
-def serve(run):
+def cleanup_adaface(state):
+    adaface = state.get("adaface")
+    if not adaface or alive(adaface.get("owner")):
+        return
+    adaface["status"] = "stopped"
+    if not adaface.get("socket"):
+        return
+    path = Path(adaface["socket"])
+    directory = path.parent
+    if (directory.parent != Path("/tmp") or not directory.name.startswith(ADAFACE_SOCKET_DIRECTORY_PREFIX)
+            or path.name != ADAFACE_SOCKET_NAME):
+        return
+    try:
+        info = directory.lstat()
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
+            path.unlink(missing_ok=True)
+            directory.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"AdaFace socket cleanup failed: {error}", file=sys.stderr, flush=True)
+
+
+def worker_ready(worker, policy, disabled):
+    require_frames = policy["verify_seconds"] or (
+        worker.name == "siglip2" and not policy.get("foreground")
+    )
+    return worker.ready and (
+        not require_frames or not worker.missing(policy["startup_timeout_seconds"], disabled)
+    )
+
+
+def serve(run, interrupt=None, environment=None):
     specs = load_json(run / "workers.json")
     policy = load_json(run / "policy.json")
+    state_file = run / "state.json"
     state = {"status": "starting", "owner": identity(os.getpid()), "workers": []}
     workers = []
     stopping = False
+    adaface_spec = next((spec for spec in specs if spec["name"] == "adaface"), None)
+    adaface_worker = None
+    adaface_socket = None
+    adaface_retry_at = 0.0
+    adaface_retry_delay = 1.0
+    adaface_ready_since = None
+    environment = dict(os.environ if environment is None else environment)
+    environment.pop(ADAFACE_SOCKET_ENV, None)
+    environment.pop(ADAFACE_SAMPLE_ENV, None)
+    adaface_trace = environment.pop(ADAFACE_TRACE_ENV, None)
     disabled_file = policy.get("disabled_file")
     disabled_path = Path(disabled_file) if disabled_file else None
     disabled = disabled_cameras(disabled_path)
@@ -406,9 +541,63 @@ def serve(run):
         nonlocal stopping
         stopping = True
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-    write_json(run / "state.json", state)
+    if interrupt is None:
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+    write_json(state_file, state)
+
+    def retry_adaface(error, now):
+        nonlocal adaface_retry_at, adaface_retry_delay, adaface_ready_since
+        if adaface_ready_since is not None and now - adaface_ready_since >= ADAFACE_MAX_RETRY_SECONDS:
+            adaface_retry_delay = 1.0
+        adaface_ready_since = None
+        adaface_retry_at = now + adaface_retry_delay
+        adaface_retry_delay = min(adaface_retry_delay * 2, ADAFACE_MAX_RETRY_SECONDS)
+        state["adaface"].update(status="retrying", error=str(error))
+        write_json(state_file, state)
+
+    def poll_adaface():
+        nonlocal adaface_worker, adaface_ready_since
+        if adaface_socket is None:
+            return
+        now = time.monotonic()
+        status = state["adaface"]
+        if adaface_worker is None:
+            if now < adaface_retry_at:
+                return
+            if adaface_retry_at:
+                status["restarts"] += 1
+            argv = adaface_spec["argv"]
+            spec = {**adaface_spec, "argv": [argv[0], "--socket", str(adaface_socket), *argv[1:]]}
+            try:
+                adaface_socket.unlink(missing_ok=True)
+                adaface_worker = Worker(run, spec, environment)
+            except (OSError, RuntimeError, ValueError) as error:
+                retry_adaface(error, now)
+            else:
+                state["workers"].append(adaface_worker.owner)
+                status.update(status="starting", owner=adaface_worker.owner)
+                status.pop("error", None)
+                write_json(state_file, state)
+            return
+
+        try:
+            adaface_worker.poll()
+        except RuntimeError as error:
+            state["workers"].remove(adaface_worker.owner)
+            status.pop("owner", None)
+            adaface_worker = None
+            retry_adaface(error, now)
+        except OSError as error:
+            if status.get("error") != str(error):
+                status["error"] = str(error)
+                write_json(state_file, state)
+        else:
+            if adaface_worker.ready and status["status"] != "ready":
+                adaface_ready_since = now
+                status.update(status="ready")
+                status.pop("error", None)
+                write_json(state_file, state)
 
     def poll_all():
         nonlocal disabled
@@ -422,6 +611,9 @@ def serve(run):
                 if key.split("/", 1)[0] in reenabled:
                     worker.last.pop(key, None)
             worker.poll()
+        if interrupt is not None and interrupt():
+            raise InterruptedError
+        poll_adaface()
 
     def stale():
         return [key for worker in workers for key in worker.missing(
@@ -434,16 +626,33 @@ def serve(run):
 
     def ready(worker):
         poll_all()
-        return worker.ready and (not policy["verify_seconds"] or
-                                 not worker.missing(policy["startup_timeout_seconds"], disabled))
+        return worker_ready(worker, policy, disabled)
 
     try:
+        if adaface_spec is not None:
+            state["adaface"] = {"status": "starting", "restarts": 0}
+            try:
+                directory = Path(tempfile.mkdtemp(prefix=ADAFACE_SOCKET_DIRECTORY_PREFIX, dir="/tmp"))
+            except OSError as error:
+                state["adaface"].update(status="unavailable", error=str(error))
+            else:
+                adaface_socket = directory / ADAFACE_SOCKET_NAME
+                state["adaface"]["socket"] = str(adaface_socket)
+            write_json(state_file, state)
         for spec in specs:
+            if spec["name"] == "adaface":
+                continue
             poll_all()
-            worker = Worker(run, spec)
+            worker_environment = environment
+            if spec["name"] == "cnn" and adaface_socket is not None:
+                worker_environment = {**environment, ADAFACE_SOCKET_ENV: str(adaface_socket),
+                                      ADAFACE_SAMPLE_ENV: str(adaface_spec["sample_interval_ms"])}
+                if adaface_trace is not None:
+                    worker_environment[ADAFACE_TRACE_ENV] = adaface_trace
+            worker = Worker(run, spec, worker_environment)
             workers.append(worker)
             state["workers"].append(worker.owner)
-            write_json(run / "state.json", state)
+            write_json(state_file, state)
             try:
                 wait_until(lambda: ready(worker), policy["startup_timeout_seconds"],
                            f"{worker.name} readiness timed out")
@@ -458,7 +667,7 @@ def serve(run):
                    if key.split("/", 1)[0] not in disabled}
         started = time.monotonic()
         state.update(status="degraded" if stalled else "ready", stalled=stalled, **camera_state())
-        write_json(run / "state.json", state)
+        write_json(state_file, state)
         while True:
             time.sleep(0.2)
             poll_all()
@@ -479,7 +688,7 @@ def serve(run):
                 update = {"status": status, "stalled": stalled, **camera_state()}
                 if any(state.get(key) != value for key, value in update.items()):
                     state.update(update)
-                    write_json(run / "state.json", state)
+                    write_json(state_file, state)
     except InterruptedError:
         state["status"] = "stopped"
     except (OSError, RuntimeError, ValueError) as error:
@@ -493,15 +702,24 @@ def serve(run):
             state.update(status="failed", error=str(error))
         for worker in workers:
             worker.process.poll()
-        write_json(run / "state.json", state)
+        if adaface_worker is not None:
+            adaface_worker.process.poll()
+        cleanup_adaface(state)
+        write_json(state_file, state)
+    return state["status"]
 
 
 def preflight(config):
     runtime = config["runtime"]
     profiles = config["cnn"]["profiles"]
-    paths = [runtime["cnn_binary"], runtime["siglip_binary"], runtime["plugin_dir"], runtime["ml_modules_dir"],
+    paths = [runtime["cnn_binary"], runtime["plugin_dir"], runtime["ml_modules_dir"],
              config["siglip2"]["image_encoder"], config["siglip2"]["text_encoder"]]
+    if any("scenes" in cam for cam in config["cameras"].values()):
+        paths.append(runtime["siglip_binary"])
     paths.extend(profile["model"]["model"]["model_path"] for profile in profiles.values())
+    if "face" in config["cnn"]:
+        model = config["cnn"]["face"]["model"]
+        paths.extend(model[key] for key in ("model_path", "config_path"))
     for path in paths:
         if not (ROOT / path).exists():
             raise FileNotFoundError(path)
@@ -541,34 +759,142 @@ def preflight(config):
                                    f" for {rule['camera_id']}; see --print-rules and {path}")
 
 
+def service_owner(directory):
+    service = directory / "service.json"
+    return load_json(service).get("owner") if service.exists() else None
+
+
+def ensure_available(directory):
+    if alive(service_owner(directory)):
+        raise RuntimeError("A foreground supervisor already owns this pipeline")
+    previous = current_run(directory)
+    if previous:
+        state = snapshot(previous)
+        if alive(state.get("owner")) or any(alive(item) for item in state.get("workers", [])):
+            raise RuntimeError(f"Existing owned run: {previous}")
+        cleanup_adaface(state)
+
+
+def prepare_run(config, verification=0, foreground=False):
+    preflight(config)
+    runtime = config["runtime"]
+    directory = ROOT / runtime["state_dir"]
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
+    specs = render(config, run)
+    write_json(run / "workers.json", specs)
+    disabled_file = config.get("disabled_file")
+    write_json(run / "policy.json", {**runtime, "verify_seconds": verification,
+                                     "disabled_file": disabled_file, "foreground": foreground})
+    environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
+                   "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
+                   "GST_REGISTRY": str(run / "gst-registry.bin")}
+    environment.pop(ADAFACE_SOCKET_ENV, None)
+    environment.pop(ADAFACE_SAMPLE_ENV, None)
+    if not any(spec["name"] == "adaface" for spec in specs):
+        environment.pop(ADAFACE_TRACE_ENV, None)
+    if disabled_file:
+        environment["AIBOX_PIPELINE_DISABLED_CAMERAS"] = disabled_file
+    vendor = ROOT / "runtime_vendor_plugins"
+    plugins = [str(ROOT / runtime["plugin_dir"])]
+    if vendor.is_dir():
+        plugins.insert(0, str(vendor))
+    environment["GST_PLUGIN_PATH"] = os.pathsep.join(plugins)
+    return run, specs, environment
+
+
+def start_foreground(path):
+    directory = ROOT / read_sections(path)["runtime"]["state_dir"]
+    state_file = directory / "service.json"
+    owner = identity(os.getpid())
+    stopping = False
+
+    def request_stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    with control_lock(directory):
+        ensure_available(directory)
+        write_json(state_file, {"owner": owner, "status": "waiting_config"})
+    print("Pipeline waiting for committed camera configuration", flush=True)
+
+    version = None
+    pending = None
+    inputs = []
+    adaface = None
+    checked_at = 0
+
+    def interrupted():
+        nonlocal checked_at, version, pending
+        if stopping:
+            return True
+        now = time.monotonic()
+        if now < checked_at:
+            return False
+        checked_at = now + 1
+        observed = read_config_version(path)
+        if observed is None or observed == version:
+            return False
+        try:
+            committed = load_committed_config(path, version)
+            if committed is None:
+                return False
+            observed, desired = committed
+            desired = runtime_config(desired)
+            validate(desired, allow_empty=True)
+        except (OSError, ValueError, KeyError) as error:
+            if not inputs:
+                raise
+            print(f"Camera configuration rejected ({type(error).__name__})", file=sys.stderr, flush=True)
+            version = observed
+            return False
+        version = observed
+        if worker_inputs(desired) == inputs and adaface_config(desired) == adaface:
+            return False
+        pending = desired
+        return True
+
+    final_status = "failed"
+    try:
+        while not stopping:
+            if pending is None:
+                interrupted()
+                if pending is None:
+                    time.sleep(0.2)
+                    continue
+            if stopping:
+                break
+            config, pending = pending, None
+            inputs = worker_inputs(config)
+            adaface = adaface_config(config)
+            if not inputs:
+                write_json(state_file, {"owner": owner, "status": "waiting_config"})
+                print("Pipeline waiting for committed camera configuration", flush=True)
+                continue
+            run, _, environment = prepare_run(config, foreground=True)
+            write_json(directory / "current.json", {"run": run.name})
+            write_json(state_file, {"owner": owner, "status": "running", "run": run.name})
+            print(f"RTSP_RUN={run.relative_to(ROOT)}", flush=True)
+            status = serve(run, interrupt=interrupted, environment=environment)
+            if status == "failed":
+                print(f"Pipeline failed: {snapshot(run).get('error', 'worker shutdown failed')}",
+                      file=sys.stderr, flush=True)
+                return 1
+        final_status = "stopped"
+        return 0
+    finally:
+        write_json(state_file, {"owner": owner, "status": final_status})
+
+
 def start(config, verification):
     config = runtime_config(config)
     validate(config, allow_empty=bool(config.get("disabled_file")))
     runtime = config["runtime"]
     directory = ROOT / runtime["state_dir"]
     with control_lock(directory):
-        previous = current_run(directory)
-        if previous:
-            state = snapshot(previous)
-            if alive(state.get("owner")) or any(alive(item) for item in state.get("workers", [])):
-                raise RuntimeError(f"Existing owned run: {previous}")
-        preflight(config)
-        run = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
-        specs = render(config, run)
-        write_json(run / "workers.json", specs)
-        disabled_file = config.get("disabled_file")
-        write_json(run / "policy.json", {**runtime, "verify_seconds": verification,
-                                         "disabled_file": disabled_file})
-        environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
-                       "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
-                       "GST_REGISTRY": str(run / "gst-registry.bin")}
-        if disabled_file:
-            environment["AIBOX_PIPELINE_DISABLED_CAMERAS"] = disabled_file
-        vendor = ROOT / "runtime_vendor_plugins"
-        plugins = [str(ROOT / runtime["plugin_dir"])]
-        if vendor.is_dir():
-            plugins.insert(0, str(vendor))
-        environment["GST_PLUGIN_PATH"] = os.pathsep.join(plugins)
+        ensure_available(directory)
+        run, specs, environment = prepare_run(config, verification)
         with (run / "supervisor.log").open("wb") as output:
             supervisor = subprocess.Popen([sys.executable, __file__, "--serve", str(run)],
                                           env=environment, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -596,6 +922,10 @@ def start(config, verification):
 def stop(config):
     directory = ROOT / config["runtime"]["state_dir"]
     with control_lock(directory):
+        owner = service_owner(directory)
+        if alive(owner):
+            signal_owned(owner, signal.SIGTERM)
+            wait_until(lambda: not alive(owner), STOP_SECONDS + 8, "Foreground supervisor did not exit")
         run = current_run(directory)
         if run is None:
             print("No owned run")
@@ -607,6 +937,7 @@ def stop(config):
             wait_until(lambda: not alive(owner), STOP_SECONDS + 8, "Supervisor did not exit")
         state = snapshot(run)
         forced = stop_workers(state.get("workers", []))
+        cleanup_adaface(state)
         if forced:
             state.update(status="failed", forced_pids=forced)
             write_json(run / "state.json", state)
@@ -627,22 +958,28 @@ def main():
                         help="Require all workers to stay healthy for this duration, then stop them")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--print-rules", action="store_true")
+    parser.add_argument("--all-slot-rules", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--foreground", action="store_true",
+                        help="Keep running under systemd and watch committed camera configuration")
     parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
-        serve(args.serve)
-        return 0
+        return int(serve(args.serve) == "failed")
+    if args.foreground:
+        if args.command != "start" or args.config.suffix.lower() == ".json" or args.verify_seconds:
+            parser.error("--foreground requires start, a TXT snapshot and no verification window")
+        return start_foreground(args.config)
     if args.verify_seconds < 0:
         parser.error("--verify-seconds cannot be negative")
     config = load_json(args.config) if args.config.suffix.lower() == ".json" else load_split_config(args.config)
     if args.command == "stop":
         return stop(config)
     disabled_file = config.get("disabled_file")
-    validate(config, allow_empty=bool(disabled_file and Path(disabled_file).is_file()))
+    validate(config, allow_empty=args.all_slot_rules or bool(disabled_file and Path(disabled_file).is_file()))
     if args.check:
         print(f"Config valid: {len(config['cameras'])} cameras")
     elif args.print_rules:
-        print(rule_fragment(config), end="")
+        print(rule_fragment(config, all_slots=args.all_slot_rules), end="")
     elif args.command == "start":
         return start(config, args.verify_seconds)
     else:

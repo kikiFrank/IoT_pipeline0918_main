@@ -9,6 +9,7 @@
 #define GST_FACE_INFER_PRIV_H
 
 #include "gstfaceinfer.h"
+#include "AdaFaceProducer.hpp"
 
 #include "../FaceProcessor.hpp"
 #include "../async/face_worker.hpp"
@@ -55,6 +56,8 @@ struct _GstFaceInferPrivate {
     std::string config_path;
     gint backend_device_id = -1;
     std::unique_ptr<face_infer::FaceProcessor> processor;
+    aibox::adaface::Producer adaface_producer;
+    std::shared_ptr<GWeakRef> adaface_result_source;
     GstVideoInfo vinfo {};
     gboolean processor_initialized = FALSE;
     /* NOTE: caps/stream generations live INSIDE FaceWorker's state mutex —

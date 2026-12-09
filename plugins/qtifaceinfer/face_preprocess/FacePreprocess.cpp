@@ -32,7 +32,7 @@ FacePreprocess::~FacePreprocess() {
 // Init
 // ============================================================
 bool FacePreprocess::Init(const std::string& kernel_path,
-                           std::shared_ptr<OpenClLoader> ocl) {
+                           std::shared_ptr<OpenClLoader> ocl, bool scrfd_u16) {
     if (initialized_) {
         fprintf(stderr, "[FacePreprocess] already initialized\n");
         return false;
@@ -96,7 +96,8 @@ bool FacePreprocess::Init(const std::string& kernel_path,
     }
 
     // ⑥ 分配固定输出缓冲区 (DmaBuffer: DMA Heap + mmap + OpenCL 绑定)
-    if (!scrfd_out_.Init(kScrfdOutputFloats * sizeof(float))) {
+    const size_t scrfd_element_bytes = scrfd_u16 ? sizeof(uint16_t) : sizeof(float);
+    if (!scrfd_out_.Init(kScrfdOutputElements * scrfd_element_bytes)) {
         fprintf(stderr, "[FacePreprocess] scrfd_out_ DmaBuffer Init failed\n");
         Destroy();
         return false;
@@ -157,7 +158,7 @@ bool FacePreprocess::BuildProgram(const std::string& cl_path, cl_program* prog,
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    std::string source = oss.str();
+    const std::string source = oss.str();
     const char* src_ptr = source.c_str();
     size_t src_len = source.size();
 
@@ -206,36 +207,25 @@ bool FacePreprocess::SetArg(cl_kernel k, cl_uint idx, size_t size, const void* v
 }
 
 // ============================================================
-// RunScrfd: NV12 → NCHW 640×640 letterbox
+// RunScrfd: NV12 → 640×640 letterbox with the model's native input layout
 // 移植自 face_preprocess.cu:230-261 (cuda_scrfd_preprocess)
 // ============================================================
-const float* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
-                                       float* out_scale, int* out_new_w, int* out_new_h) {
+const void* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
+                                      const ScrfdLetterbox& letterbox,
+                                      float inverse_quant_scale, int32_t quant_offset) {
     if (!initialized_) {
         fprintf(stderr, "[FacePreprocess] RunScrfd: not initialized\n");
         return nullptr;
     }
 
-    // ① Letterbox 参数计算 (face_preprocess.cu:237-254)
-    float im_ratio = (float)plane.height / (float)plane.width;
-    int new_w, new_h;
-    if (im_ratio > 1.0f) {
-        new_h = kScrfdSize;
-        new_w = (int)((float)kScrfdSize / im_ratio);
-    } else {
-        new_w = kScrfdSize;
-        new_h = (int)((float)kScrfdSize * im_ratio);
-    }
-    new_w = std::min(new_w, kScrfdSize);
-    new_h = std::min(new_h, kScrfdSize);
-    float scale = (float)plane.width / (float)new_w;
-
-    // ② 设置 12 个 kernel 参数
     cl_mem out_cl = scrfd_out_.cl_mem_handle();
     cl_uint arg = 0;
-    uint32_t dst_size = kScrfdSize;
-    uint32_t nw = (uint32_t)new_w;
-    uint32_t nh = (uint32_t)new_h;
+    const cl_uint dst_size = kScrfdSize;
+    const cl_int new_w = letterbox.width;
+    const cl_int new_h = letterbox.height;
+    const cl_int pad_left = letterbox.left;
+    const cl_int pad_top = letterbox.top;
+    const cl_int offset = quant_offset;
 
     bool ok = true;
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(cl_mem),   &nv12_buf);
@@ -247,9 +237,14 @@ const float* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& pla
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(uint32_t), &plane.width);
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(uint32_t), &plane.height);
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(uint32_t), &dst_size);
-    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(uint32_t), &nw);
-    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(uint32_t), &nh);
-    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float),    &scale);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(new_w), &new_w);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(new_h), &new_h);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(pad_left), &pad_left);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(pad_top), &pad_top);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float), &letterbox.inverse_x);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float), &letterbox.inverse_y);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float), &inverse_quant_scale);
+    ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(offset), &offset);
     if (!ok) return nullptr;
 
     // ③ Dispatch: 640×640, workgroup 16×16
@@ -276,11 +271,7 @@ const float* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& pla
 
     // CPU consume of scrfd_out_ is wrapped by DmaSyncGuard in FaceProcessor.
 
-    // ⑤ 输出
-    *out_scale = scale;
-    *out_new_w = new_w;
-    *out_new_h = new_h;
-    return static_cast<const float*>(scrfd_out_.data());
+    return scrfd_out_.data();
 }
 
 // ============================================================

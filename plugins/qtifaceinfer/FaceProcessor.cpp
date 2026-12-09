@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <stdexcept>
 
 namespace face_infer {
 
@@ -28,24 +29,41 @@ bool FaceProcessor::Init(const FaceProcessorConfig& config) {
         return false;
     }
 
-    // ② GPU 预处理 (OpenCL context + kernel 编译 + DmaBuffer 输出缓冲区)
-    if (!gpu_.Init(config_.opencl_kernel_path, ocl_)) {
-        fprintf(stderr, "[FaceProcessor] FacePreprocess::Init failed\n");
-        return false;
-    }
-    fprintf(stderr, "[FaceProcessor] FacePreprocess initialized\n");
-
-    // ③ SCRFD QNN (dlopen + contextCreateFromBinary + graphRetrieve)
+    // Load the model first so OpenCL can write its native tensor format.
     fprintf(stderr, "[FaceProcessor] SCRFD HTP backend-device-id=%d\n",
             config_.backend_device_id);
     if (!scrfd_qnn_.Init(config_.qnn_backend, config_.qnn_system,
                           config_.scrfd_model, config_.backend_device_id)) {
         fprintf(stderr, "[FaceProcessor] SCRFD QnnInferencer::Init failed\n");
-        gpu_.Destroy();
         return false;
     }
-    fprintf(stderr, "[FaceProcessor] SCRFD QNN initialized (%u output tensors)\n",
-            scrfd_qnn_.GetNumOutputTensors());
+    scrfd_input_ = scrfd_qnn_.GetScrfdInput();
+    if (scrfd_input_.format == ScrfdInput::Format::Unsupported ||
+        scrfd_qnn_.GetNumOutputTensors() < scrfd_outputs_.size()) {
+        fprintf(stderr, "[FaceProcessor] Unsupported SCRFD input or output count\n");
+        scrfd_qnn_.Destroy();
+        return false;
+    }
+    const bool native_u16 = scrfd_input_.format == ScrfdInput::Format::U16Nhwc;
+    constexpr uint32_t channels[] = {1, 4, 10};
+    for (size_t i = 0; i < scrfd_outputs_.size(); ++i) {
+        const uint32_t rows = ScrfdTensorMap::anchor_count[i / 3];
+        const uint32_t cols = channels[i % 3];
+        const int index = native_u16 ? scrfd_qnn_.FindOutputTensor(rows, cols) : static_cast<int>(i);
+        if (index < 0 || scrfd_qnn_.GetOutputTensorSize(static_cast<uint32_t>(index)) != rows * cols) {
+            fprintf(stderr, "[FaceProcessor] Missing SCRFD output [%u,%u]\n", rows, cols);
+            scrfd_qnn_.Destroy();
+            return false;
+        }
+        scrfd_outputs_[i] = static_cast<uint32_t>(index);
+    }
+    if (!gpu_.Init(config_.opencl_kernel_path, ocl_, native_u16)) {
+        fprintf(stderr, "[FaceProcessor] FacePreprocess::Init failed\n");
+        scrfd_qnn_.Destroy();
+        return false;
+    }
+    fprintf(stderr, "[FaceProcessor] SCRFD QNN initialized (%s, %u output tensors)\n",
+            native_u16 ? "centered NHWC U16" : "legacy NCHW", scrfd_qnn_.GetNumOutputTensors());
 
     // ④ ArcFace QNN (可选)
     arcface_enabled_ = !config_.arcface_model.empty();
@@ -62,7 +80,10 @@ bool FaceProcessor::Init(const FaceProcessorConfig& config) {
         fprintf(stderr, "[FaceProcessor] ArcFace disabled (no model path)\n");
     }
 
-    scrfd_cpu_copy_.resize(FacePreprocess::kScrfdOutputFloats);
+    if (native_u16)
+        scrfd_u16_copy_.resize(FacePreprocess::kScrfdOutputElements);
+    else
+        scrfd_cpu_copy_.resize(FacePreprocess::kScrfdOutputElements);
     if (arcface_enabled_)
         arcface_cpu_copy_.resize(FacePreprocess::kArcfaceOutputFloats);
 
@@ -77,8 +98,7 @@ std::vector<FaceResult> FaceProcessor::ProcessFrame(
 
     std::vector<FaceResult> results;
     if (!initialized_) {
-        fprintf(stderr, "[FaceProcessor] Not initialized\n");
-        return results;
+        throw std::runtime_error("FaceProcessor is not initialized");
     }
 
     // Phase A: SCRFD 全帧检测
@@ -113,47 +133,38 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
 
     std::vector<FaceDetection> dets;
 
-    // ① GPU 预处理: NV12 → NCHW 640×640 letterbox
-    float scale = 0;
-    int new_w = 0, new_h = 0;
-    const float* scrfd_input = gpu_.RunScrfd(nv12_cl, plane,
-                                              &scale, &new_w, &new_h);
+    if (plane.width < 2 || plane.height < 2) throw std::runtime_error("Invalid SCRFD frame dimensions");
+    const bool native_u16 = scrfd_input_.format == ScrfdInput::Format::U16Nhwc;
+    const auto letterbox = MakeScrfdLetterbox(plane.width, plane.height, native_u16);
+    const void* scrfd_input = gpu_.RunScrfd(nv12_cl, plane, letterbox,
+        scrfd_input_.inverse_quant_scale, scrfd_input_.offset);
     if (!scrfd_input) {
-        fprintf(stderr, "[FaceProcessor] RunScrfd failed\n");
-        return dets;
+        throw std::runtime_error("SCRFD OpenCL preprocessing failed");
     }
 
     // CPU-consume GPU output under DMA sync, then drop the lock before HTP.
     const size_t input_bytes =
-        FacePreprocess::kScrfdOutputFloats * sizeof(float);
+        FacePreprocess::kScrfdOutputElements * (native_u16 ? sizeof(uint16_t) : sizeof(float));
+    void* snapshot = native_u16 ? static_cast<void*>(scrfd_u16_copy_.data())
+                               : static_cast<void*>(scrfd_cpu_copy_.data());
     {
         if (stage_cb_) stage_cb_(face_async::FaceStage::DMA_SYNC, true);
         DmaSyncGuard scrfd_cpu(gpu_.ScrfdOutFd());
-        std::memcpy(scrfd_cpu_copy_.data(), scrfd_input, input_bytes);
+        std::memcpy(snapshot, scrfd_input, input_bytes);
         if (stage_cb_) stage_cb_(face_async::FaceStage::DMA_SYNC, false);
     }
 
     // ② QNN SCRFD 推理
-    if (!scrfd_qnn_.Execute(scrfd_cpu_copy_.data(), input_bytes)) {
-        fprintf(stderr, "[FaceProcessor] SCRFD Execute failed\n");
-        return dets;
+    if (!scrfd_qnn_.Execute(snapshot, input_bytes)) {
+        throw std::runtime_error("SCRFD QNN execution failed");
     }
 
     // ③ 收集 9 个输出 tensor 指针
-    uint32_t n_out = scrfd_qnn_.GetNumOutputTensors();
-    if (n_out < 9) {
-        fprintf(stderr, "[FaceProcessor] SCRFD expected 9 tensors, got %u\n",
-                n_out);
-        return dets;
-    }
-
     const float* output_tensors[9];
-    for (int i = 0; i < 9; i++) {
-        output_tensors[i] = scrfd_qnn_.GetOutputData(
-                static_cast<uint32_t>(i));
+    for (size_t i = 0; i < scrfd_outputs_.size(); ++i) {
+        output_tensors[i] = scrfd_qnn_.GetOutputData(scrfd_outputs_[i]);
         if (!output_tensors[i]) {
-            fprintf(stderr, "[FaceProcessor] SCRFD tensor[%d] is null\n", i);
-            return dets;
+            throw std::runtime_error("Missing SCRFD output data");
         }
     }
 
@@ -161,7 +172,7 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
     int max_dets = std::min(config_.max_faces, kFaceMaxDetections);
     std::vector<FaceDetection> det_buf(max_dets);
     if (stage_cb_) stage_cb_(face_async::FaceStage::SCRFD_DECODE, true);
-    int n_det = ScrfdDecode(output_tensors, scale,
+    int n_det = ScrfdDecode(output_tensors, letterbox,
                             static_cast<int>(plane.width),
                             static_cast<int>(plane.height),
                             config_.conf_threshold,
@@ -224,6 +235,7 @@ void FaceProcessor::Destroy() {
     scrfd_qnn_.Destroy();
     gpu_.Destroy();
     scrfd_cpu_copy_.clear();
+    scrfd_u16_copy_.clear();
     arcface_cpu_copy_.clear();
 
     initialized_ = false;

@@ -73,6 +73,16 @@ gst_face_infer_class_init (GstFaceInferClass *klass)
     gobject_class->get_property = gst_face_infer_get_property;
     gobject_class->finalize = gst_face_infer_finalize;
 
+    g_signal_new ("detected-frame", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
+        G_TYPE_NONE, 1, G_TYPE_POINTER);
+
+    // Payload is const aibox::adaface::Result*, borrowed for the callback only.
+    // Delivered on the AdaFace IPC receiver thread.
+    g_signal_new ("adaface-embedding", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
+        G_TYPE_NONE, 1, G_TYPE_POINTER);
+
     g_object_class_install_property (gobject_class, PROP_CONFIG_PATH,
         g_param_spec_string ("config-path", "Config Path",
             "Path to face_config.json",
@@ -151,6 +161,12 @@ gst_face_infer_init (GstFaceInfer *self)
         gst_face_infer_get_instance_private (self);
     new (self->priv) GstFaceInferPrivate ();
     GstFaceInferPrivate *priv = self->priv;
+
+    priv->adaface_result_source = std::shared_ptr<GWeakRef>(new GWeakRef, [](GWeakRef* ref) {
+        g_weak_ref_clear(ref);
+        delete ref;
+    });
+    g_weak_ref_init(priv->adaface_result_source.get(), G_OBJECT(self));
 
     priv->stage_reporter = std::make_shared<face_async::StageReporter> (
         []() -> std::int64_t { return g_get_monotonic_time (); });

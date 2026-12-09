@@ -15,10 +15,13 @@ cd "$AIBOX_ROOT" || { echo ROOT_MISSING="$AIBOX_ROOT"; exit 3; }
 echo "AIBOX_ROOT=$AIBOX_ROOT NPROC=$NPROC"
 
 echo "== cmake configure build_unified =="
+QNN_ARGS=()
+[ -z "${AIBOX_QNN_INCLUDE_DIR:-}" ] || QNN_ARGS+=("-DAIBOX_QNN_INCLUDE_DIR=$AIBOX_QNN_INCLUDE_DIR")
 cmake -S "$AIBOX_ROOT" -B "$AIBOX_ROOT/build_unified" \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DBUILD_TESTING=OFF \
   -DQTI_SOURCE_ROOT="${QTI_SOURCE_ROOT:-}" \
+  "${QNN_ARGS[@]}" \
   2>&1 | tee "$OUT/cmake.log"
 if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   echo CMAKE_FAIL
@@ -45,6 +48,15 @@ if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   exit 16
 fi
 [ -x "$AIBOX_ROOT/build_unified/aibox_siglip_worker" ] || { echo MISSING_SIGLIP_WORKER; exit 16; }
+
+echo "== build aibox_adaface_worker =="
+cmake --build "$AIBOX_ROOT/build_unified" -j"$NPROC" --target aibox_adaface_worker \
+  2>&1 | tee "$OUT/make_adaface_worker.log"
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+  echo MAKE_ADAFACE_WORKER_FAIL
+  exit 21
+fi
+[ -x "$AIBOX_ROOT/build_unified/aibox_adaface_worker" ] || { echo MISSING_ADAFACE_WORKER; exit 21; }
 
 echo "== build aibox_siglip_scene =="
 cmake --build "$AIBOX_ROOT/build_unified" -j"$NPROC" --target aibox_siglip_scene \

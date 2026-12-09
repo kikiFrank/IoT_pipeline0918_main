@@ -3,6 +3,7 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/app/gstappsink.h>
+#include <gst/video/video.h>
 
 namespace aibox::media {
 namespace {
@@ -129,6 +130,16 @@ bool GstSnapshotEncoder::EncodeNv12(const uint8_t* packed_nv12, uint32_t width,
   GstBuffer* buffer = gst_buffer_new_allocate(nullptr, nbytes, nullptr);
   if (!buffer) return false;
   if (gst_buffer_fill(buffer, 0, packed_nv12, nbytes) != nbytes) {
+    gst_buffer_unref(buffer);
+    return false;
+  }
+  // Crops can have an even width that is not divisible by four. Describe
+  // their packed planes explicitly instead of relying on caps-based strides.
+  gsize offsets[GST_VIDEO_MAX_PLANES] = {0, size_t(width) * height};
+  gint strides[GST_VIDEO_MAX_PLANES] = {static_cast<gint>(width), static_cast<gint>(width)};
+  if (!gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE,
+                                     GST_VIDEO_FORMAT_NV12, width, height, 2,
+                                     offsets, strides)) {
     gst_buffer_unref(buffer);
     return false;
   }

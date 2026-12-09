@@ -263,7 +263,10 @@ gst_face_infer_stop_impl (GstBaseTransform *base)
             "pool not idle at stop — leaking slots to avoid use-after-free");
     }
 
-    /* ⑤ destroy processor (ArcFace → SCRFD QNN → OpenCL last) */
+    /* ⑤ release the AdaFace imports while the shared OpenCL context is live */
+    priv->adaface_producer.Reset ();
+
+    /* Destroy processor (ArcFace → SCRFD QNN → OpenCL last). */
     if (priv->processor) {
         try {
             priv->processor->Destroy ();

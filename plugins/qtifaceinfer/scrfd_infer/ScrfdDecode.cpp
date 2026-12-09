@@ -56,7 +56,7 @@ static void nms(std::vector<FaceDetection>& dets, float thresh) {
 // SCRFD 输出解码 (trt_face.cpp:620-698)
 // ============================================================
 int ScrfdDecode(const float* const* output_tensors,
-                float scale, int orig_w, int orig_h,
+                const ScrfdLetterbox& letterbox, int orig_w, int orig_h,
                 float conf_thresh, float nms_thresh,
                 FaceDetection* out_dets, int max_dets)
 {
@@ -90,15 +90,15 @@ int ScrfdDecode(const float* const* output_tensors,
             int point_idx = i / anchors_per_point;
             int ax = point_idx % feat_w;
             int ay = point_idx / feat_w;
-            float anchor_cx = ax * stride;
-            float anchor_cy = ay * stride;
+            float anchor_cx = ax * stride - letterbox.left;
+            float anchor_cy = ay * stride - letterbox.top;
 
             // distance bbox 解码 (trt_face.cpp:656-660)
             const float* bbox = &bboxes[i * 4];
-            float x1 = (anchor_cx - bbox[0] * stride) * scale;
-            float y1 = (anchor_cy - bbox[1] * stride) * scale;
-            float x2 = (anchor_cx + bbox[2] * stride) * scale;
-            float y2 = (anchor_cy + bbox[3] * stride) * scale;
+            float x1 = (anchor_cx - bbox[0] * stride) * letterbox.inverse_x;
+            float y1 = (anchor_cy - bbox[1] * stride) * letterbox.inverse_y;
+            float x2 = (anchor_cx + bbox[2] * stride) * letterbox.inverse_x;
+            float y2 = (anchor_cy + bbox[3] * stride) * letterbox.inverse_y;
 
             // landmark 解码 (trt_face.cpp:673-676)
             const float* lm = &kps[i * 10];
@@ -113,8 +113,8 @@ int ScrfdDecode(const float* const* output_tensors,
             det.y2 = y2;
 
             for (int j = 0; j < kFaceNumLandmarks; j++) {
-                det.landmarks[j][0] = (lm[j * 2]     * stride + anchor_cx) * scale;
-                det.landmarks[j][1] = (lm[j * 2 + 1] * stride + anchor_cy) * scale;
+                det.landmarks[j][0] = (lm[j * 2]     * stride + anchor_cx) * letterbox.inverse_x;
+                det.landmarks[j][1] = (lm[j * 2 + 1] * stride + anchor_cy) * letterbox.inverse_y;
             }
 
             // clamp 到原图范围 (trt_face.cpp:678-682)
@@ -122,6 +122,8 @@ int ScrfdDecode(const float* const* output_tensors,
             det.y1 = std::max(0.0f, std::min(det.y1, static_cast<float>(orig_h)));
             det.x2 = std::max(0.0f, std::min(det.x2, static_cast<float>(orig_w)));
             det.y2 = std::max(0.0f, std::min(det.y2, static_cast<float>(orig_h)));
+
+            if (letterbox.centered && (det.x2 <= det.x1 || det.y2 <= det.y1)) continue;
 
             dets.push_back(det);
         }

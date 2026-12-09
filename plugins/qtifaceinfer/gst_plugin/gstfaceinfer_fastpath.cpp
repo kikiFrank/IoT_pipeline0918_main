@@ -23,6 +23,7 @@
 
 #include "../async/frame_layout.hpp"
 #include "../mem_management/dma_sync_guard.hpp"
+#include "aibox/face/DetectedFrameView.hpp"
 
 #include <gst/allocators/gstfdmemory.h>
 #include <gst/video/video.h>
@@ -62,18 +63,19 @@ gst_face_infer_fail_closed (GstFaceInfer *self, const char *why)
 static std::vector<face_async::FaceBox>
 face_infer_fn (const face_async::TaskRecord &task, void *user_data)
 {
-    auto *priv = static_cast<GstFaceInferPrivate *> (user_data);
+    auto *self = GST_FACE_INFER (user_data);
+    auto *priv = self->priv;
     std::vector<face_async::FaceBox> out;
     if (!priv || !priv->processor || !priv->processor_initialized)
-        return out;
+        throw std::runtime_error ("Face processor is unavailable");
     if (task.slot_idx >= priv->slots.size ())
-        return out;
+        throw std::runtime_error ("Face input slot is unavailable");
 
     face_infer::DmaBuffer &slot = *priv->slots[task.slot_idx];
     const face_infer::FramePlaneInfo &plane = priv->slot_planes[task.slot_idx];
     const cl_mem nv12_cl = slot.cl_mem_handle ();
     if (!nv12_cl)
-        return out;
+        throw std::runtime_error ("Face input has no OpenCL buffer");
 
     const gint64 t0 = g_get_monotonic_time ();
     /* clFinish / graphExecute / DmaSync+memcpy / SCRFD decode all run here */
@@ -83,6 +85,22 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         std::lock_guard<std::mutex> lk (priv->rings_mtx);
         priv->infer_ring.add (g_get_monotonic_time () - t0);
         priv->n_iframes++;
+    }
+
+    if (!faces.empty () && aibox::adaface::Producer::Enabled()) {
+        const auto highest = std::max_element(faces.begin(), faces.end(),
+            [](const auto& a, const auto& b) { return a.det.score < b.det.score; });
+        const aibox::adaface::FrameView frame{
+            nv12_cl, plane.y_offset, plane.uv_offset, plane.y_stride, plane.uv_stride,
+            plane.width, plane.height, task.camera_id, task.det_frame_id, task.pts_ns, task.sample_mono_us};
+        priv->adaface_producer.Submit(priv->processor->GetCommandQueue(), frame, highest->det.landmarks,
+            static_cast<uint32_t>(highest - faces.begin()),
+            [weak = priv->adaface_result_source](const aibox::adaface::Result& result) {
+                auto* source = g_weak_ref_get(weak.get());
+                if (!source) return;
+                g_signal_emit_by_name(source, "adaface-embedding", &result);
+                g_object_unref(source);
+            });
     }
 
     out.reserve (faces.size ());
@@ -103,6 +121,27 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         }
         out.push_back (std::move (b));
     }
+    if (!out.empty ()) {
+        const guint signal = g_signal_lookup ("detected-frame", G_OBJECT_TYPE (self));
+        if (g_signal_has_handler_pending (self, signal, 0, FALSE)) {
+            aibox::face::RawBox boxes[FACE_META_MAX_FACES];
+            const auto count = std::min<std::size_t> (out.size (), FACE_META_MAX_FACES);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto &box = out[i];
+                boxes[i] = {box.x1, box.y1, box.x2, box.y2};
+            }
+            const auto *pixels = static_cast<const guint8 *> (slot.data ());
+            const auto captured_us = g_get_real_time () -
+                (g_get_monotonic_time () - task.sample_mono_us);
+            aibox::face::DetectedFrameView view{
+                task.camera_id.c_str (), task.det_frame_id, captured_us,
+                plane.width, plane.height, pixels + plane.y_offset,
+                pixels + plane.uv_offset, plane.y_stride, plane.uv_stride,
+                boxes, static_cast<guint32> (count)};
+            face_infer::DmaSyncGuard read_slot (slot.fd (), DMA_BUF_SYNC_READ);
+            g_signal_emit (self, signal, 0, &view);
+        }
+    }
     return out;
 }
 
@@ -113,7 +152,7 @@ gst_face_infer_worker_loop (gpointer user_data)
     GstFaceInferPrivate *priv = self->priv;
     if (!priv->worker)
         return;
-    priv->worker->worker_loop (face_infer_fn, priv);
+    priv->worker->worker_loop (face_infer_fn, self);
 }
 
 /* ------------------------------------------------------------------ */
@@ -385,7 +424,10 @@ gst_face_infer_heartbeat (GstFaceInfer *self, gint64 now_us)
             results += "VALID_EMPTY";
         else
             results += "VALID";
-        if (age >= 0) results += "(age=" + std::to_string (age / 1000) + "ms)";
+        if (e && age >= 0) {
+            results += "(age=" + std::to_string (age / 1000) + "ms,seq=" +
+                std::to_string (e->seq) + ",faces=" + std::to_string (e->faces.size ()) + ")";
+        }
     }
     if (results.empty ()) results = "-";
 

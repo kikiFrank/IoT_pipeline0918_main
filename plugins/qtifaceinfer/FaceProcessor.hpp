@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <array>
+
 #include "async/stage_reporter.hpp"
 #include "face_preprocess/FacePreprocess.hpp"
 #include "face_preprocess/inverse_affine.hpp"
@@ -67,6 +69,7 @@ public:
 
     /// 获取 OpenCL context (供外部 DmaBuffer::BindOpenCl 使用)
     cl_context GetContext() const;
+    cl_command_queue GetCommandQueue() const { return gpu_.GetCommandQueue(); }
 
     /// 是否启用 ArcFace 识别
     bool HasArcFace() const { return arcface_enabled_; }
@@ -97,6 +100,8 @@ private:
     arcface_infer::ArcFaceInfer     arcface_;
 
     FaceProcessorConfig config_;
+    ScrfdInput scrfd_input_;
+    std::array<uint32_t, 9> scrfd_outputs_{};
     bool arcface_enabled_ = false;
     bool initialized_     = false;
     std::function<void(face_async::FaceStage, bool)> stage_cb_;
@@ -105,6 +110,7 @@ private:
     // graphExecute: DMA_BUF_SYNC_RW held across HTP + Venus encode
     // deadlocks the whole pipeline after ~1-2 min of WebRTC.
     std::vector<float> scrfd_cpu_copy_;
+    std::vector<uint16_t> scrfd_u16_copy_;
     std::vector<float> arcface_cpu_copy_;
 
 };

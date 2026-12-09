@@ -12,7 +12,7 @@
 namespace face_infer {
 
 // ---- 全局常量 (对应 trt_face.h FACE_MAX_DETECTIONS / FACE_EMBEDDING_DIM / FACE_NUM_LANDMARKS) ----
-constexpr int kFaceMaxDetections = 32;
+constexpr int kFaceMaxDetections = 50;
 constexpr int kFaceEmbeddingDim  = 512;
 constexpr int kFaceNumLandmarks  = 5;
 
@@ -21,6 +21,33 @@ constexpr int kScrfdInputSize   = 640;
 constexpr int kScrfdNumStrides  = 3;
 constexpr int kScrfdStrides[3]  = {8, 16, 32};
 constexpr int kScrfdFmc         = 2;   // anchors per grid cell
+
+struct ScrfdLetterbox {
+    int width;
+    int height;
+    int left;
+    int top;
+    float inverse_x;
+    float inverse_y;
+    bool centered;
+};
+
+inline ScrfdLetterbox MakeScrfdLetterbox(int width, int height, bool centered) {
+    const float ratio = static_cast<float>(height) / width;
+    const int longest = std::max(width, height);
+    const int resized_w = std::max(1, centered ? static_cast<int>(
+        static_cast<int64_t>(kScrfdInputSize) * width / longest) :
+        (ratio > 1.0f ? static_cast<int>(kScrfdInputSize / ratio) : kScrfdInputSize));
+    const int resized_h = std::max(1, centered ? static_cast<int>(
+        static_cast<int64_t>(kScrfdInputSize) * height / longest) :
+        (ratio > 1.0f ? kScrfdInputSize : static_cast<int>(kScrfdInputSize * ratio)));
+    const float inverse_x = static_cast<float>(width) / resized_w;
+    return {resized_w, resized_h,
+            centered ? (kScrfdInputSize - resized_w) / 2 : 0,
+            centered ? (kScrfdInputSize - resized_h) / 2 : 0,
+            inverse_x, centered ? static_cast<float>(height) / resized_h : inverse_x,
+            centered};
+}
 
 // ---- 数据结构 (对应 trt_face.h FaceDetection / FaceResult) ----
 
@@ -55,7 +82,7 @@ struct ScrfdTensorMap {
 /// 算法移植自 test/Neel_cpp/trt_face.cpp:620-698 (解码) + 213-243 (NMS)
 ///
 /// @param output_tensors  9 个 float* 指针数组 (顺序同 ScrfdTensorMap)
-/// @param scale           letterbox 缩放因子 (FacePreprocess::RunScrfd 输出)
+/// @param letterbox       与 OpenCL 预处理一致的缩放和补边参数
 /// @param orig_w, orig_h  原图宽高 (用于 clamp)
 /// @param conf_thresh     置信度阈值 (推荐 0.5)
 /// @param nms_thresh      NMS IoU 阈值 (推荐 0.4)
@@ -63,7 +90,7 @@ struct ScrfdTensorMap {
 /// @param max_dets        最大输出检测数
 /// @return 实际检测数
 int ScrfdDecode(const float* const* output_tensors,
-                float scale, int orig_w, int orig_h,
+                const ScrfdLetterbox& letterbox, int orig_w, int orig_h,
                 float conf_thresh, float nms_thresh,
                 FaceDetection* out_dets, int max_dets);
 

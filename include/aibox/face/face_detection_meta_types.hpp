@@ -11,7 +11,7 @@
 
 #include <gst/gst.h>
 
-#define FACE_META_MAX_FACES     32
+#define FACE_META_MAX_FACES     50
 #define FACE_META_EMBEDDING_DIM 512
 #define FACE_META_NUM_LANDMARKS  5
 

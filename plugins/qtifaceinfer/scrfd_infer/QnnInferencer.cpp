@@ -5,6 +5,7 @@
 /// 关键差异: 无 GStreamer 依赖, 无 GST_ML_MAX_TENSORS 限制, 直接支持全部输出 tensor
 
 #include "QnnInferencer.hpp"
+#include "FaceTypes.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -730,7 +731,31 @@ bool QnnInferencer::Init(const std::string& backend_path,
 调 graphExecute
 对每个输出调用 dequantize_output 到 float
  */
-bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
+ScrfdInput QnnInferencer::GetScrfdInput() const {
+    if (!initialized_ || !impl_) return {};
+    const auto* graph = impl_->graph_infos[0];
+    if (graph->numInputTensors != 1) return {};
+    const auto* tensor = &graph->inputTensors[0];
+    if (QNN_TENSOR_DATA_TYPE(tensor) != QNN_DATATYPE_UFIXED_POINT_16)
+        return {ScrfdInput::Format::Legacy};
+
+    const auto& quant = QNN_TENSOR_QUANTIZE_PARAMS(tensor);
+    if (QNN_TENSOR_RANK(tensor) != 4 ||
+        QNN_TENSOR_DIMENSION(tensor, 0) != 1 ||
+        QNN_TENSOR_DIMENSION(tensor, 1) != kScrfdInputSize ||
+        QNN_TENSOR_DIMENSION(tensor, 2) != kScrfdInputSize ||
+        QNN_TENSOR_DIMENSION(tensor, 3) != 3 ||
+        quant.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+        return {};
+    }
+    const auto& encoding = quant.scaleOffsetEncoding;
+    if (!std::isfinite(encoding.scale) || encoding.scale <= 0.0f) return {};
+    const float inverse_scale = 1.0f / encoding.scale;
+    if (!std::isfinite(inverse_scale)) return {};
+    return {ScrfdInput::Format::U16Nhwc, inverse_scale, encoding.offset};
+}
+
+bool QnnInferencer::Execute(const void* input_data, size_t input_bytes) {
     if (!initialized_ || !impl_) return false;
 
     const GraphInfo_t* gi = impl_->graph_infos[0];
@@ -755,6 +780,11 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
     // ============================================================
     Qnn_Tensor_t* in_t = &gi->inputTensors[0];
     const Qnn_DataType_t in_dt = QNN_TENSOR_DATA_TYPE(in_t);
+    if (in_dt == QNN_DATATYPE_UFIXED_POINT_16 && input_bytes != impl_->input_buf.size()) {
+        fprintf(stderr, LOG_TAG "Expected %zu native U16 bytes, got %zu\n",
+                impl_->input_buf.size(), input_bytes);
+        return false;
+    }
 
     if (stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, true);
     if (in_dt == QNN_DATATYPE_UFIXED_POINT_8) {
@@ -780,7 +810,7 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
         const float inv_scale = 1.0f / scale;
         uint8_t* dst = impl_->input_buf.data();
         for (size_t i = 0; i < n_elem; ++i) {
-            int32_t q = static_cast<int32_t>(std::lrintf(input_data[i] * inv_scale))
+            int32_t q = static_cast<int32_t>(std::lrintf(static_cast<const float*>(input_data)[i] * inv_scale))
                         - offset;
             if (q < 0)        q = 0;
             else if (q > 255) q = 255;
@@ -809,14 +839,14 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
         const float inv_scale = 1.0f / scale;
         int8_t* dst = reinterpret_cast<int8_t*>(impl_->input_buf.data());
         for (size_t i = 0; i < n_elem; ++i) {
-            int32_t q = static_cast<int32_t>(std::lrintf(input_data[i] * inv_scale))
+            int32_t q = static_cast<int32_t>(std::lrintf(static_cast<const float*>(input_data)[i] * inv_scale))
                         - offset;
             if (q < -128)      q = -128;
             else if (q >  127) q =  127;
             dst[i] = static_cast<int8_t>(q);
         }
     } else {
-        // 原有路径 (FLOAT_32 / FLOAT_16 / 其它): 行为完全不变
+        // Copy native U16 or the legacy floating-point byte stream.
         size_t copy_size = std::min(input_bytes, impl_->input_buf.size());
         std::memcpy(impl_->input_buf.data(), input_data, copy_size);
     }
@@ -858,6 +888,20 @@ uint32_t QnnInferencer::GetOutputTensorSize(uint32_t tensor_idx) const {
     if (!initialized_ || !impl_ || tensor_idx >= impl_->output_elem_counts.size())
         return 0;
     return impl_->output_elem_counts[tensor_idx];
+}
+
+int QnnInferencer::FindOutputTensor(uint32_t rows, uint32_t columns) const {
+    if (!initialized_ || !impl_) return -1;
+    const auto* graph = impl_->graph_infos[0];
+    int match = -1;
+    for (uint32_t i = 0; i < graph->numOutputTensors; ++i) {
+        const auto* tensor = &graph->outputTensors[i];
+        if (QNN_TENSOR_RANK(tensor) != 2 || QNN_TENSOR_DIMENSION(tensor, 0) != rows ||
+            QNN_TENSOR_DIMENSION(tensor, 1) != columns) continue;
+        if (match >= 0) return -1;
+        match = static_cast<int>(i);
+    }
+    return match;
 }
 
 uint32_t QnnInferencer::GetNumOutputTensors() const {

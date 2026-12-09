@@ -81,6 +81,20 @@ include=algorithms/light.txt
 include=models/ppe.txt
 include=models/light.txt
 
+[face]
+enabled=1
+model_id=scrfd_m_w16a16
+draw=blur
+include=models/scrfd_m_w16a16.txt
+
+[adaface]
+enabled=0
+model=data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin
+binary=build_unified/aibox_adaface_worker
+slots=14
+sample_interval_ms=200
+device_id=0
+
 [siglip2]
 include=models/siglip2.txt
 

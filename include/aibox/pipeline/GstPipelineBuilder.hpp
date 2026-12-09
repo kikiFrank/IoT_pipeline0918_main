@@ -1,11 +1,16 @@
 #pragma once
 
 #include <gst/gst.h>
+#include <memory>
 #include <unordered_map>
 
 #include "aibox/common/Types.hpp"
 #include "aibox/orchestrator/Plan.hpp"
 #include "aibox/runtime/RuntimeRegistry.hpp"
+
+namespace aibox::media {
+class FaceCropWriter;
+}
 
 namespace aibox::pipeline {
 
@@ -29,6 +34,7 @@ struct GstPipelineBuildOptions {
   // When false (default) the builder topology is byte-identical to legacy.
   bool enable_annotated_rtsp = false;
   bool enable_rtsp_reconnect = false;
+  std::shared_ptr<media::FaceCropWriter> face_crop_writer;
   std::unordered_map<CameraId, std::string> scene_frame_sockets;
 };
 
