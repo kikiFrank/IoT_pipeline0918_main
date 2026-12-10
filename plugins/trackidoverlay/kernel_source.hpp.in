@@ -1,0 +1,5 @@
+#pragma once
+
+static constexpr char kTrackIdKernelSource[] = R"OPENCL(
+@kernel_source@
+)OPENCL";

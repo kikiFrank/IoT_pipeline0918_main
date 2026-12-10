@@ -1,0 +1,472 @@
+#include "aibox/pipeline/PpeTracking.hpp"
+
+#include <gst/video/video.h>
+
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <unordered_map>
+
+#include "../../plugins/aiboxframemeta_common/gstaiboxframemeta.h"
+
+namespace aibox::pipeline {
+namespace {
+
+constexpr char kTrackerFactory[] = "qtiobjtracker";
+constexpr char kDetectionParam[] = "ObjectDetection";
+constexpr unsigned kBoundaryLogLimit = 16;
+constexpr GstClockTime kSourcePtsRewind = GST_SECOND;
+
+struct ObjectUnref {
+  void operator()(gpointer object) const { gst_object_unref(object); }
+};
+
+template <typename T>
+using ObjectPtr = std::unique_ptr<T, ObjectUnref>;
+using BufferPtr = std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)>;
+using StringPtr = std::unique_ptr<gchar, decltype(&g_free)>;
+
+bool Fail(std::string* error, const std::string& message) {
+  if (error) *error = message;
+  return false;
+}
+
+std::string TrackerPluginPath() {
+  const gchar* configured = g_getenv("AIBOX_PPE_TRACKER_PLUGIN");
+  if (configured && *configured) {
+    return StringPtr(g_canonicalize_filename(configured, nullptr), g_free).get();
+  }
+  const StringPtr executable(g_file_read_link("/proc/self/exe", nullptr), g_free);
+  if (!executable) return {};
+  return (std::filesystem::path(executable.get()).parent_path() /
+          "ppe_tracking" / "libgstqtiobjtracker.so").string();
+}
+
+ObjectPtr<GstElementFactory> LoadTracker(std::string* error) {
+  const std::string path = TrackerPluginPath();
+  if (path.empty() || !g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR)) {
+    Fail(error, "private qtiobjtracker plugin missing at " + path);
+    return {};
+  }
+
+  // Board images may cache the installed tracker in the registry. Load the
+  // private build directly. Older packaged ByteTrack builds crash on unmatched
+  // detections, so creating the factory from another plugin is unsafe.
+  GError* load_error = nullptr;
+  const ObjectPtr<GstPlugin> plugin(gst_plugin_load_file(path.c_str(), &load_error));
+  if (!plugin) {
+    Fail(error, "cannot load " + path + ": " +
+                    (load_error ? load_error->message : "unknown error"));
+    g_clear_error(&load_error);
+    return {};
+  }
+  ObjectPtr<GstElementFactory> factory(gst_element_factory_find(kTrackerFactory));
+  const ObjectPtr<GstPlugin> factory_plugin(
+      factory ? gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(factory.get())) : nullptr);
+  if (!factory_plugin ||
+      g_strcmp0(gst_plugin_get_filename(factory_plugin.get()), path.c_str()) != 0) {
+    Fail(error, "qtiobjtracker factory did not load from " + path);
+    return {};
+  }
+  return factory;
+}
+
+// qtiobjtracker may reorder, smooth, or remove its input ROIs. Drive it with
+// an isolated video buffer containing only ROI metadata. Both pads run in the
+// source streaming thread, so the reply is available when gst_pad_push returns.
+class Tracker {
+ public:
+  Tracker() = default;
+  Tracker(const Tracker&) = delete;
+  Tracker& operator=(const Tracker&) = delete;
+
+  ~Tracker() {
+    if (element_) gst_element_set_state(element_.get(), GST_STATE_NULL);
+    if (input_) gst_pad_set_active(input_.get(), FALSE);
+    if (output_) gst_pad_set_active(output_.get(), FALSE);
+  }
+
+  bool Start(GstElementFactory* factory, GstCaps* caps, const char* camera) {
+    if (!caps || gst_caps_is_empty(caps) ||
+        !gst_structure_has_name(gst_caps_get_structure(caps, 0), "video/x-raw")) {
+      return false;
+    }
+
+    element_.reset(gst_element_factory_create(factory, nullptr));
+    if (!element_) return false;
+    const ObjectPtr<GstPad> sink(gst_element_get_static_pad(element_.get(), "sink"));
+    const ObjectPtr<GstPad> source(gst_element_get_static_pad(element_.get(), "src"));
+    input_.reset(gst_pad_new("ppe-tracker-input", GST_PAD_SRC));
+    output_.reset(gst_pad_new("ppe-tracker-output", GST_PAD_SINK));
+    if (!sink || !source || !input_ || !output_) return false;
+
+    gst_pad_set_element_private(output_.get(), this);
+    gst_pad_set_chain_function(output_.get(), CollectBuffer);
+    gst_pad_set_event_function(output_.get(), AcceptEvent);
+    if (!gst_pad_set_active(input_.get(), TRUE) ||
+        !gst_pad_set_active(output_.get(), TRUE) ||
+        gst_pad_link(input_.get(), sink.get()) != GST_PAD_LINK_OK ||
+        gst_pad_link(source.get(), output_.get()) != GST_PAD_LINK_OK ||
+        gst_element_set_state(element_.get(), GST_STATE_PLAYING) != GST_STATE_CHANGE_SUCCESS) {
+      return false;
+    }
+
+    GstSegment segment;
+    gst_segment_init(&segment, GST_FORMAT_TIME);
+    return gst_pad_push_event(input_.get(), gst_event_new_stream_start(camera)) &&
+           gst_pad_push_event(input_.get(), gst_event_new_caps(caps)) &&
+           gst_pad_push_event(input_.get(), gst_event_new_segment(&segment));
+  }
+
+  GstFlowReturn Track(BufferPtr input, BufferPtr& output) {
+    const GstFlowReturn flow = gst_pad_push(input_.get(), input.release());
+    output = std::move(result_);
+    return flow;
+  }
+
+ private:
+  static GstFlowReturn CollectBuffer(GstPad* pad, GstObject*, GstBuffer* buffer) {
+    auto* self = static_cast<Tracker*>(gst_pad_get_element_private(pad));
+    self->result_.reset(buffer);
+    return GST_FLOW_OK;
+  }
+
+  static gboolean AcceptEvent(GstPad*, GstObject*, GstEvent* event) {
+    gst_event_unref(event);
+    return TRUE;
+  }
+
+  ObjectPtr<GstElement> element_;
+  ObjectPtr<GstPad> input_;
+  ObjectPtr<GstPad> output_;
+  BufferPtr result_{nullptr, gst_buffer_unref};
+};
+
+struct CameraSession {
+  std::unique_ptr<Tracker> tracker;
+  guint64 last_frame = 0;
+  GstClockTime last_pts = GST_CLOCK_TIME_NONE;
+  guint64 next_token = 1;
+  bool failed = false;
+};
+
+struct TrackingProbe {
+  ObjectPtr<GstElementFactory> factory;
+  std::unordered_map<std::string, CameraSession> cameras;
+  bool diagnostics = false;
+  bool route_error_logged = false;
+  bool write_error_logged = false;
+  unsigned reset_logs = 0;
+  unsigned gap_logs = 0;
+  int width = 0;
+  int height = 0;
+};
+
+struct Detection {
+  GstVideoRegionOfInterestMeta* source;
+  std::size_t roi_index;
+  gdouble confidence;
+  guint tracking_id = 0;
+};
+
+GstVideoRegionOfInterestMeta* NextRoi(GstBuffer* buffer, gpointer* state) {
+  return reinterpret_cast<GstVideoRegionOfInterestMeta*>(
+      gst_buffer_iterate_meta_filtered(buffer, state, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE));
+}
+
+std::vector<Detection> FindDetections(GstBuffer* buffer) {
+  static const GQuark human = g_quark_from_static_string("human");
+  static const GQuark gesture = g_quark_from_static_string("gesture");
+  std::vector<Detection> detections;
+  gpointer state = nullptr;
+  std::size_t index = 0;
+  while (auto* roi = NextRoi(buffer, &state)) {
+    const std::size_t roi_index = index++;
+    if ((roi->roi_type != human && roi->roi_type != gesture) || roi->w == 0 || roi->h == 0) {
+      continue;
+    }
+    const GstStructure* params = gst_video_region_of_interest_meta_get_param(roi, kDetectionParam);
+    if (!params) continue;
+    gdouble confidence = 0.0;
+    if (!gst_structure_get_double(params, "confidence", &confidence)) {
+      const GValue* value = gst_structure_get_value(params, "confidence");
+      if (!value || !G_VALUE_HOLDS_FLOAT(value)) continue;
+      confidence = g_value_get_float(value);
+    }
+    if (std::isfinite(confidence) && confidence >= 0.0 && confidence <= 100.0) {
+      detections.push_back({roi, roi_index, confidence});
+    }
+  }
+  return detections;
+}
+
+bool AddSidecarRois(GstBuffer* sidecar, const std::vector<Detection>& detections,
+                    guint64 first_token) {
+  for (const auto& detection : detections) {
+    const auto& native = *detection.source;
+    auto* roi = gst_buffer_add_video_region_of_interest_meta(
+        sidecar, "person", native.x, native.y, native.w, native.h);
+    if (!roi) return false;
+    // Tokens remain unique across frames because a predicted/lost track can
+    // still carry a token from an earlier detection.
+    roi->id = static_cast<gint>(first_token++);
+    gst_video_region_of_interest_meta_add_param(
+        roi, gst_structure_new(kDetectionParam, "confidence", G_TYPE_DOUBLE,
+                               detection.confidence, nullptr));
+  }
+  return true;
+}
+
+std::size_t ReadTrackIds(GstBuffer* sidecar, guint64 first_token,
+                        std::vector<Detection>& detections) {
+  std::size_t matched = 0;
+  gpointer state = nullptr;
+  while (auto* roi = NextRoi(sidecar, &state)) {
+    if (roi->id < 1 || static_cast<guint64>(roi->id) < first_token) continue;
+    const guint64 index = static_cast<guint64>(roi->id) - first_token;
+    if (index >= detections.size()) continue;
+    const GstStructure* params = gst_video_region_of_interest_meta_get_param(roi, kDetectionParam);
+    guint tracking_id = 0;
+    if (params && gst_structure_get_uint(params, kPpeTrackIdField, &tracking_id) &&
+        tracking_id != 0 && detections[index].tracking_id == 0) {
+      detections[index].tracking_id = tracking_id;
+      ++matched;
+    }
+  }
+  return matched;
+}
+
+bool WriteTrackIds(GstBuffer* buffer, const std::vector<Detection>& detections,
+                   BufferPtr& copy) {
+  if (!gst_buffer_is_writable(buffer)) {
+    for (guint i = 0; i < gst_buffer_n_memory(buffer); ++i) {
+      if (GST_MEMORY_IS_NO_SHARE(gst_buffer_peek_memory(buffer, i))) return false;
+    }
+    // Copy the metadata header and share the same video memory.
+    copy.reset(gst_buffer_copy(buffer));
+    if (!copy) return false;
+  }
+
+  gpointer state = nullptr;
+  std::size_t index = 0;
+  auto it = detections.begin();
+  while (it != detections.end()) {
+    auto* roi = NextRoi(copy ? copy.get() : buffer, &state);
+    if (!roi) break;
+    if (index++ != it->roi_index) continue;
+    if (it->tracking_id != 0) {
+      gst_video_region_of_interest_meta_add_param(
+          roi, gst_structure_new(kPpeTrackRoiParam, kPpeTrackIdField, G_TYPE_UINT,
+                                 it->tracking_id, nullptr));
+    }
+    ++it;
+  }
+
+  return true;
+}
+
+void PrintDiagnostics(const char* camera, guint64 frame,
+                      const std::vector<Detection>& detections, std::size_t matched) {
+  std::fprintf(stderr, "[PPE_TRACK_FRAME] camera=%s frame=%" G_GUINT64_FORMAT
+                       " candidates=%zu tracked=%zu\n",
+               camera, frame, detections.size(), matched);
+  for (const auto& detection : detections) {
+    const auto& roi = *detection.source;
+    const std::string id = (matched && detection.tracking_id)
+                                ? std::to_string(detection.tracking_id) : "-";
+    std::fprintf(stderr, "[PPE_TRACK] camera=%s frame=%" G_GUINT64_FORMAT
+                         " label=%s box=%u,%u,%u,%u track_id=%s\n",
+                 camera, frame, g_quark_to_string(roi.roi_type),
+                 roi.x, roi.y, roi.w, roi.h, id.c_str());
+  }
+}
+
+void LogFrameBoundary(TrackingProbe& probe, const char* camera, const char* reset_reason,
+                      const CameraSession& session, guint64 frame, GstClockTime pts) {
+  unsigned& count = reset_reason ? probe.reset_logs : probe.gap_logs;
+  if (!probe.diagnostics || count >= kBoundaryLogLimit) return;
+  ++count;
+  std::fprintf(stderr, "[PPE_TRACK_%s] camera=%s reason=%s frame=%" G_GUINT64_FORMAT
+                       " previous_frame=%" G_GUINT64_FORMAT " pts=%" GST_TIME_FORMAT
+                       " previous_pts=%" GST_TIME_FORMAT "\n",
+               reset_reason ? "RESET" : "GAP", camera, reset_reason ? reset_reason : "discont",
+               frame, session.last_frame, GST_TIME_ARGS(pts), GST_TIME_ARGS(session.last_pts));
+}
+
+void ObserveStreamEvent(TrackingProbe& probe, GstEvent* event) {
+  const char* reason = nullptr;
+  switch (GST_EVENT_TYPE(event)) {
+    case GST_EVENT_STREAM_START:
+      reason = "stream-start";
+      break;
+    case GST_EVENT_FLUSH_STOP:
+      reason = "flush-stop";
+      break;
+    case GST_EVENT_CAPS: {
+      GstCaps* caps = nullptr;
+      gst_event_parse_caps(event, &caps);
+      const GstStructure* structure = gst_caps_get_structure(caps, 0);
+      int width = 0;
+      int height = 0;
+      if (gst_structure_get_int(structure, "width", &width) &&
+          gst_structure_get_int(structure, "height", &height)) {
+        if (probe.width && (width != probe.width || height != probe.height)) {
+          reason = "geometry-change";
+        }
+        probe.width = width;
+        probe.height = height;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  if (!reason) return;
+  for (auto& entry : probe.cameras) {
+    if (entry.second.last_frame != 0) {
+      LogFrameBoundary(probe, entry.first.c_str(), reason, entry.second, 0, GST_CLOCK_TIME_NONE);
+    }
+    entry.second = {};
+  }
+}
+
+void TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
+  GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+  if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP)) return;
+
+  const GType frame_api = g_type_from_name("GstAiboxFrameMetaAPI");
+  const auto* meta = frame_api == G_TYPE_INVALID ? nullptr :
+      reinterpret_cast<const GstAiboxFrameMeta*>(gst_buffer_get_meta(buffer, frame_api));
+  const auto camera = (meta && meta->camera_id) ? probe.cameras.find(meta->camera_id)
+                                                : probe.cameras.end();
+  if (camera == probe.cameras.end() || meta->frame_id == 0) {
+    if (!probe.route_error_logged) {
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] missing or unknown camera/frame metadata\n");
+      probe.route_error_logged = true;
+    }
+    return;
+  }
+
+  auto& session = camera->second;
+  const char* camera_id = camera->first.c_str();
+  const guint64 frame_id = meta->frame_id;
+  const GstClockTime pts = GST_CLOCK_TIME_IS_VALID(meta->pts) ? meta->pts : GST_BUFFER_PTS(buffer);
+  const bool discont = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+  const char* reset_reason = nullptr;
+  if (frame_id < session.last_frame) {
+    reset_reason = "frame-rewind";
+  } else if (discont && GST_CLOCK_TIME_IS_VALID(pts) &&
+             GST_CLOCK_TIME_IS_VALID(session.last_pts) && pts < session.last_pts &&
+             session.last_pts - pts >= kSourcePtsRewind) {
+    reset_reason = "pts-rewind";
+  }
+  if (reset_reason) {
+    LogFrameBoundary(probe, camera_id, reset_reason, session, frame_id, pts);
+    session = {};
+  } else if (discont && session.last_frame != 0) {
+    // Leaky queues mark a discontinuity on the next frame after a drop.
+    // A camera's tracker should retain its identity state through those gaps.
+    LogFrameBoundary(probe, camera_id, nullptr, session, frame_id, pts);
+  }
+  if (frame_id == session.last_frame) return;
+
+  auto detections = FindDetections(buffer);
+  if (session.next_token + detections.size() > static_cast<guint64>(G_MAXINT) + 1) {
+    session = {};
+  }
+  session.last_frame = frame_id;
+  session.last_pts = pts;
+
+  if (!session.tracker && !session.failed) {
+    auto tracker = std::make_unique<Tracker>();
+    const std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> caps(
+        gst_pad_get_current_caps(pad), gst_caps_unref);
+    if (tracker->Start(probe.factory.get(), caps.get(), camera_id)) {
+      session.tracker = std::move(tracker);
+    } else {
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot start qtiobjtracker\n",
+                   camera_id);
+      session.failed = true;
+    }
+  }
+
+  std::size_t matched = 0;
+  if (session.tracker) {
+    BufferPtr sidecar(gst_buffer_new(), gst_buffer_unref);
+    const guint64 first_token = session.next_token;
+    if (sidecar && AddSidecarRois(sidecar.get(), detections, first_token)) {
+      session.next_token += detections.size();
+      GST_BUFFER_PTS(sidecar.get()) = GST_BUFFER_PTS(buffer);
+      GST_BUFFER_DURATION(sidecar.get()) = GST_BUFFER_DURATION(buffer);
+      BufferPtr result(nullptr, gst_buffer_unref);
+      const GstFlowReturn flow = session.tracker->Track(std::move(sidecar), result);
+      if (flow == GST_FLOW_OK && result) {
+        matched = ReadTrackIds(result.get(), first_token, detections);
+      } else {
+        std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s qtiobjtracker flow=%s\n",
+                     camera_id, gst_flow_get_name(flow));
+        session.tracker.reset();
+        session.failed = true;
+      }
+    }
+  }
+
+  BufferPtr copy(nullptr, gst_buffer_unref);
+  if (matched != 0 && !WriteTrackIds(buffer, detections, copy)) {
+    matched = 0;
+    if (!probe.write_error_logged) {
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot update ROI metadata on the shared buffer\n",
+                   camera_id);
+      probe.write_error_logged = true;
+    }
+  }
+  if (probe.diagnostics) PrintDiagnostics(camera_id, frame_id, detections, matched);
+  if (copy) {
+    GST_PAD_PROBE_INFO_DATA(info) = copy.release();
+    gst_buffer_unref(buffer);
+  }
+}
+
+GstPadProbeReturn OnPpeFrame(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+  auto& probe = *static_cast<TrackingProbe*>(data);
+  if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
+    try {
+      TrackFrame(pad, info, probe);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] %s\n", e.what());
+    }
+  } else {
+    ObserveStreamEvent(probe, GST_PAD_PROBE_INFO_EVENT(info));
+  }
+  return GST_PAD_PROBE_OK;
+}
+
+}  // namespace
+
+bool AttachPpeTracking(GstElement* ppe_metamux,
+                       const std::vector<std::string>& cameras, std::string* error) {
+  if (!ppe_metamux || cameras.empty()) return Fail(error, "missing PPE metamux or cameras");
+  const ObjectPtr<GstPad> pad(gst_element_get_static_pad(ppe_metamux, "src"));
+  if (!pad) return Fail(error, "PPE metamux has no source pad");
+  auto probe = std::make_unique<TrackingProbe>();
+  probe->factory = LoadTracker(error);
+  if (!probe->factory) return false;
+  probe->diagnostics = g_strcmp0(g_getenv("AIBOX_TRACK_DIAGNOSTICS"), "1") == 0;
+  for (const auto& camera : cameras) {
+    if (camera.empty()) return Fail(error, "empty PPE camera ID");
+    probe->cameras.try_emplace(camera);
+  }
+  const auto mask = static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER |
+                                                GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+                                                GST_PAD_PROBE_TYPE_EVENT_FLUSH);
+  if (!gst_pad_add_probe(pad.get(), mask, OnPpeFrame, probe.get(),
+                         [](gpointer data) { delete static_cast<TrackingProbe*>(data); })) {
+    return Fail(error, "could not install PPE tracking probe");
+  }
+  probe.release();
+  return true;
+}
+
+}  // namespace aibox::pipeline

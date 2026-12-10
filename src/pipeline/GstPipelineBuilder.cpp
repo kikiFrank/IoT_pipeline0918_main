@@ -10,6 +10,7 @@
 #include "aibox/face/face_result_state_meta_types.hpp"
 #include "aibox/face/face_mask_policy.hpp"
 #include "aibox/pipeline/FaceOcOverlay.hpp"
+#include "aibox/pipeline/PpeTracking.hpp"
 #include "aibox/media/AnomalySnapshotService.hpp"
 
 #include <gst/video/video.h>
@@ -43,6 +44,30 @@ namespace {
 bool UsesYolox1121(const StagePlan& stage) {
   return stage.postprocess_module == "yolox-ppe-gesture1121" ||
          stage.postprocess_module == "yolox-light1121";
+}
+
+bool IsPpeStage(const StagePlan& stage) {
+  return stage.postprocess_module == "yolox-ppe-gesture1121" ||
+         stage.postprocess_module == "yolox-ppe";
+}
+
+Status AttachTrackIdRenderer(GstElement* pipeline, GstElement* overlay,
+                             const std::string& group, GstElement** tail) {
+  std::error_code path_error;
+  const auto executable = std::filesystem::read_symlink("/proc/self/exe", path_error);
+  if (path_error) return Status::Error("TRACK_ID_RENDERER_PATH_FAILED", path_error.message());
+  const auto library = executable.parent_path() / "lib" / "libaibox_trackid_overlay.so";
+  if (!std::filesystem::is_regular_file(library, path_error))
+    return Status::Error("TRACK_ID_RENDERER_LIBRARY_MISSING", library.string());
+  std::string error;
+  auto* renderer = MakeElement("qtivideotemplate", "track_id_overlay_" + group, &error);
+  if (!renderer) return Status::Error("TRACK_ID_RENDERER_CREATE_FAILED", error);
+  gst_bin_add(GST_BIN(pipeline), renderer);
+  g_object_set(renderer, "custom-lib-name", library.c_str(), "custom-params", group.c_str(), nullptr);
+  if (!gst_element_link(overlay, renderer))
+    return Status::Error("TRACK_ID_RENDERER_LINK_FAILED", group);
+  *tail = renderer;
+  return Status::Ok();
 }
 
 constexpr int kYoloxSide = 640;
@@ -2195,6 +2220,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
 
       GstElement* prev_src     = mux_q;
       GstElement* last_metamux = nullptr;
+      bool track_people = false;
 
       for (size_t si = 0; si < plan.stage_plans.size(); ++si) {
         const StagePlan& sp = plan.stage_plans[si];
@@ -2247,6 +2273,17 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
                   GstPipelineBuildResult{}};
         st = LinkPostOutputToMetamux(elems.post, q_txt, mmux, sfx);
         if (!st.ok) { gst_object_unref(result.pipeline); return {st, GstPipelineBuildResult{}}; }
+        if (IsPpeStage(sp)) {
+          std::vector<std::string> cameras;
+          cameras.reserve(tmux.stream_inputs.size());
+          for (const auto& input : tmux.stream_inputs) cameras.push_back(input.camera_id);
+          if (!AttachPpeTracking(mmux, cameras, &err)) {
+            gst_object_unref(result.pipeline);
+            return {Status::Error("PPE_TRACKER_ATTACH_FAILED", sfx + ": " + err),
+                    GstPipelineBuildResult{}};
+          }
+          track_people = true;
+        }
 
         prev_src     = mmux;
         last_metamux = mmux;
@@ -2285,6 +2322,14 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           return {Status::Error("TERMINAL_TEE_FAILED", err),
                   GstPipelineBuildResult{}};
         gst_bin_add_many(GST_BIN(result.pipeline), overlay, tee_post, nullptr);
+        GstElement* overlay_tail = overlay;
+        if (track_people) {
+          Status st = AttachTrackIdRenderer(result.pipeline, overlay, tmux.time_mux_group_id, &overlay_tail);
+          if (!st.ok) {
+            gst_object_unref(result.pipeline);
+            return {st, GstPipelineBuildResult{}};
+          }
+        }
         for (const auto& stage : plan.stage_plans) {
           if (stage.time_mux_group_id == tmux.time_mux_group_id &&
               (stage.postprocess_module == "yolox-ppe" ||
@@ -2415,7 +2460,8 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         }
         if (serial || blur_faces) {
           auto* sink = gst_element_get_static_pad(overlay, "sink");
-          auto* src = gst_element_get_static_pad(overlay, "src");
+          // Keep the same visible ROI set for boxes and the numeric overlay.
+          auto* src = gst_element_get_static_pad(overlay_tail, "src");
           gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, LimitOverlayRois, nullptr, nullptr);
           gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, RestoreSerialOverlayRois, nullptr, nullptr);
           gst_object_unref(sink);
@@ -2457,7 +2503,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           gst_bin_add_many(GST_BIN(result.pipeline), tap_t0, tap_t1, nullptr);
           if (!gst_element_link(term_src, tap_t0) ||
               !gst_element_link(tap_t0, overlay) ||
-              !gst_element_link(overlay, tap_t1) ||
+              !gst_element_link(overlay_tail, tap_t1) ||
               !gst_element_link(tap_t1, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> T0 -> overlay -> T1 -> tee_post " +
@@ -2477,14 +2523,14 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
                     GstPipelineBuildResult{}};
           gst_bin_add(GST_BIN(result.pipeline), oc_el);
           if (!gst_element_link(term_src, overlay) ||
-              !gst_element_link(overlay, oc_el) ||
+              !gst_element_link(overlay_tail, oc_el) ||
               !gst_element_link(oc_el, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> overlay -> overlaycomposition -> "
                                   "tee_post " + tmux.time_mux_group_id),
                     GstPipelineBuildResult{}};
         } else if (!gst_element_link(term_src, overlay) ||
-                   !gst_element_link(overlay, tee_post))
+                   !gst_element_link(overlay_tail, tee_post))
           return {Status::Error("LINK_FAILED",
                                 "metamux -> overlay -> tee_post " +
                                 tmux.time_mux_group_id),
@@ -3981,6 +4027,8 @@ Status GstPipelineBuilder::BuildBatchStage(
 
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
+    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err))
+      return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;
     reg->batch_by_group_stage[gskey] = batch;
@@ -4237,6 +4285,8 @@ Status GstPipelineBuilder::BuildBatchCascadeStage(
     if (!st.ok) return st;
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
+    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err))
+      return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;
     reg->batch_by_group_stage[gskey] = batch;

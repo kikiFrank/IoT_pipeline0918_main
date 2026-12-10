@@ -39,6 +39,7 @@ set(MAIN_SOURCES
     src/orchestrator/PlanExporter.cpp
     src/pipeline/PipelineStructureDumper.cpp
     src/pipeline/FaceOcOverlay.cpp
+    src/pipeline/PpeTracking.cpp
     src/pipeline/GstElementHelper.cpp
     src/pipeline/GstLinkHelper.cpp
     src/pipeline/GstPipelineBuilder.cpp
@@ -75,11 +76,18 @@ target_link_libraries(aibox_frame_cache PUBLIC Threads::Threads)
 
 add_executable(aibox_stream_pipeline_demo ${MAIN_SOURCES})
 
+find_library(AIBOX_QTI_UTILS_LIBRARY NAMES gstqtiutilsbase libgstqtiutilsbase.so.1)
+if(AIBOX_QTI_UTILS_LIBRARY)
+    add_subdirectory(plugins/ppe_tracking)
+    add_dependencies(aibox_stream_pipeline_demo aibox_qtiobjtracker)
+endif()
+
 find_package(OpenCL QUIET)
 find_path(QCOM_OPENCL_INCLUDE_DIR CL/cl_ext_qcom.h HINTS ${OpenCL_INCLUDE_DIRS})
 if(OpenCL_FOUND AND QCOM_OPENCL_INCLUDE_DIR)
     add_subdirectory(plugins/faceblur)
-    add_dependencies(aibox_stream_pipeline_demo aibox_faceblur)
+    add_subdirectory(plugins/trackidoverlay)
+    add_dependencies(aibox_stream_pipeline_demo aibox_faceblur aibox_trackid_overlay)
 endif()
 
 target_include_directories(aibox_stream_pipeline_demo PRIVATE

@@ -15,13 +15,16 @@ cd "$AIBOX_ROOT" || { echo ROOT_MISSING="$AIBOX_ROOT"; exit 3; }
 echo "AIBOX_ROOT=$AIBOX_ROOT NPROC=$NPROC"
 
 echo "== cmake configure build_unified =="
-QNN_ARGS=()
-[ -z "${AIBOX_QNN_INCLUDE_DIR:-}" ] || QNN_ARGS+=("-DAIBOX_QNN_INCLUDE_DIR=$AIBOX_QNN_INCLUDE_DIR")
+CMAKE_ARGS=()
+[ -z "${AIBOX_QNN_INCLUDE_DIR:-}" ] || CMAKE_ARGS+=("-DAIBOX_QNN_INCLUDE_DIR=$AIBOX_QNN_INCLUDE_DIR")
+if [ -n "${AIBOX_EIGEN_INCLUDE_DIR:-}" ]; then
+  CMAKE_ARGS+=("-DAIBOX_EIGEN_INCLUDE_DIR=$AIBOX_EIGEN_INCLUDE_DIR")
+fi
 cmake -S "$AIBOX_ROOT" -B "$AIBOX_ROOT/build_unified" \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DBUILD_TESTING=OFF \
   -DQTI_SOURCE_ROOT="${QTI_SOURCE_ROOT:-}" \
-  "${QNN_ARGS[@]}" \
+  "${CMAKE_ARGS[@]}" \
   2>&1 | tee "$OUT/cmake.log"
 if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   echo CMAKE_FAIL
