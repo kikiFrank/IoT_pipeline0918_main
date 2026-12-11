@@ -35,7 +35,8 @@ class Module : public IModule {
     uint32_t class_id;
   };
 
-  static float IntersectionScore(const Candidate& a, const Candidate& b);
+  static bool Overlaps(const Candidate& a, const Candidate& b, float iou,
+                       bool same_head);
   static void TransformDimensions(ObjectDetection& box, const Region& region);
   float ReadValue(const Tensor& tensor, uint32_t index) const;
 

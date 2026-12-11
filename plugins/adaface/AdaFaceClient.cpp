@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <poll.h>
 #include <string>
@@ -56,7 +57,7 @@ struct Session {
     }
 };
 
-std::shared_ptr<Session> ReceivePool(int sock) {
+std::shared_ptr<Session> ReceivePool(int sock, Model model) {
     auto pool = std::make_shared<Session>();
     iovec payload{&pool->hello, sizeof(Hello)};
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * kSlotCount)]{};
@@ -85,10 +86,12 @@ std::shared_ptr<Session> ReceivePool(int sock) {
         }
     }
     const auto& hello = pool->hello;
+    const auto magic = model == Model::OsNet ? kOsNetMagic : kMagic;
+    const auto tensor_bytes = model == Model::OsNet ? kOsNetTensorBytes : kTensorBytes;
     if (!valid || bytes != sizeof(Hello) || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC) ||
-        count != kSlotCount || hello.magic != kMagic || hello.session_id == 0 ||
-        hello.slot_count != kSlotCount || hello.tensor_bytes != kTensorBytes ||
-        hello.allocation_bytes < kTensorBytes || hello.allocation_bytes > 1024 * 1024)
+        count != kSlotCount || hello.magic != magic || hello.session_id == 0 ||
+        hello.slot_count != kSlotCount || hello.tensor_bytes != tensor_bytes ||
+        hello.allocation_bytes < tensor_bytes || hello.allocation_bytes > 1024 * 1024)
         return {};
     return pool;
 }
@@ -106,6 +109,8 @@ bool IsEmbedding(const Result& result) {
 
 struct AdaFaceClient::State {
     std::string path;
+    const Model model;
+    const char* const tag;
     int64_t interval_us;
     int wake;
     bool trace_results = false;
@@ -122,12 +127,12 @@ struct AdaFaceClient::State {
     unsigned latency_count = 0, latency_pos = 0;
     int64_t last_report = 0;
 
-    State(const char* socket, int ms)
-        : path(socket), interval_us(ms * 1000), wake(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
-        const char* trace = std::getenv("AIBOX_ADAFACE_TRACE_RESULTS");
+    State(const char* socket, int ms, Model selected)
+        : path(socket), model(selected), tag(model == Model::OsNet ? "OSNET" : "ADAFACE"), interval_us(ms * 1000), wake(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
+        const char* trace = std::getenv(model == Model::OsNet ? "AIBOX_OSNET_TRACE_RESULTS" : "AIBOX_ADAFACE_TRACE_RESULTS");
         trace_results = trace && std::strcmp(trace, "1") == 0;
         if (wake >= 0) thread = std::thread(&State::Run, this);
-        else std::perror("[ADAFACE_SESSION] eventfd");
+        else std::perror("embedding worker eventfd");
     }
 
     ~State() {
@@ -140,13 +145,13 @@ struct AdaFaceClient::State {
     void Wake() const {
         const uint64_t one = 1;
         if (wake >= 0 && write(wake, &one, sizeof(one)) < 0 && errno != EAGAIN && errno != EINTR)
-            std::perror("[ADAFACE_SESSION] wake");
+            std::perror("embedding worker wake");
     }
 
     void ReadWake() const {
         uint64_t value;
         if (read(wake, &value, sizeof(value)) < 0 && errno != EAGAIN && errno != EINTR)
-            std::perror("[ADAFACE_SESSION] wake read");
+            std::perror("embedding worker wake read");
     }
 
     bool Poll(int sock, short flags, int timeout_ms, short& out) const {
@@ -218,10 +223,11 @@ struct AdaFaceClient::State {
         }
         if (trace_results && latency_us >= 0) {
             const auto& request = result.request;
-            fprintf(stderr, "[ADAFACE_RESULT] mono_us=%lld latency_us=%lld camera=%s frame=%llu face=%u "
+            fprintf(stderr, "[%s_RESULT] mono_us=%lld latency_us=%lld camera=%s frame=%llu %s=%u "
                             "session=%llu slot=%u generation=%llu\n",
-                    static_cast<long long>(now), static_cast<long long>(latency_us), request.camera_id,
-                    static_cast<unsigned long long>(request.frame_id), request.face_index,
+                    tag, static_cast<long long>(now), static_cast<long long>(latency_us), request.camera_id,
+                    static_cast<unsigned long long>(request.frame_id),
+                    model == Model::OsNet ? "track" : "face", request.face_index,
                     static_cast<unsigned long long>(request.session_id), request.slot_id,
                     static_cast<unsigned long long>(request.generation));
         }
@@ -236,10 +242,10 @@ struct AdaFaceClient::State {
         auto sorted = latency;
         std::sort(sorted.begin(), sorted.begin() + latency_count);
         const double p95 = latency_count ? sorted[(latency_count - 1) * 95 / 100] / 1000.0 : 0.0;
-        fprintf(stderr, "[ADAFACE] mono_us=%lld accepted=%llu sent=%llu done=%llu pool_full=%llu "
+        fprintf(stderr, "[%s] mono_us=%lld accepted=%llu sent=%llu done=%llu pool_full=%llu "
                         "replaced=%llu contention=%llu gpu_errors=%llu failed=%llu mismatch=%llu "
                         "disconnects=%llu peak=%u p95_ms=%.2f\n",
-                static_cast<long long>(now), static_cast<unsigned long long>(accepted),
+                tag, static_cast<long long>(now), static_cast<unsigned long long>(accepted),
                 static_cast<unsigned long long>(sent), static_cast<unsigned long long>(completed),
                 static_cast<unsigned long long>(full), static_cast<unsigned long long>(replaced),
                 static_cast<unsigned long long>(contention.load()), static_cast<unsigned long long>(gpu_errors),
@@ -252,7 +258,7 @@ struct AdaFaceClient::State {
             std::lock_guard lock(mutex);
             active = pool;
         }
-        fprintf(stderr, "[ADAFACE_SESSION] connected session=%llu slots=%u\n",
+        fprintf(stderr, "[%s_SESSION] connected session=%llu slots=%u\n", tag,
                 static_cast<unsigned long long>(pool->hello.session_id), pool->hello.slot_count);
         for (;;) {
             bool pending;
@@ -274,7 +280,7 @@ struct AdaFaceClient::State {
                 });
             }
             if (expired) {
-                fprintf(stderr, "[ADAFACE_SESSION] result timeout; closing session\n");
+                fprintf(stderr, "[%s_SESSION] result timeout; closing session\n", tag);
                 break;
             }
             Report(now);
@@ -288,7 +294,7 @@ struct AdaFaceClient::State {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         if (path.size() >= sizeof(address.sun_path)) {
-            fprintf(stderr, "[ADAFACE_SESSION] socket path too long\n");
+            fprintf(stderr, "[%s_SESSION] socket path too long\n", tag);
             return;
         }
         std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
@@ -300,7 +306,7 @@ struct AdaFaceClient::State {
                     short events = 0;
                     while (!stop && NowUs() < limit && Poll(fd, POLLIN, 100, events)) {
                         if (events & POLLIN) {
-                            if (auto pool = ReceivePool(fd)) Serve(fd, pool);
+                            if (auto pool = ReceivePool(fd, model)) Serve(fd, pool);
                             break;
                         }
                         if (events & (POLLERR | POLLHUP | POLLNVAL)) break;
@@ -314,22 +320,28 @@ struct AdaFaceClient::State {
     }
 };
 
-AdaFaceClient::AdaFaceClient(const char* socket, int interval_ms)
-    : state_(std::make_unique<State>(socket, interval_ms)) {}
+AdaFaceClient::AdaFaceClient(const char* socket, int interval_ms, Model model)
+    : state_(std::make_unique<State>(socket, interval_ms, model)) {}
 AdaFaceClient::~AdaFaceClient() = default;
 
-AdaFaceClient* AdaFaceClient::Get() {
-    static auto instance = []() -> std::unique_ptr<AdaFaceClient> {
-        const char* socket = std::getenv("AIBOX_ADAFACE_SOCKET");
+AdaFaceClient* AdaFaceClient::Get(Model model) {
+    const auto make = [](Model selected) -> std::unique_ptr<AdaFaceClient> {
+        const bool osnet = selected == Model::OsNet;
+        const char* socket = std::getenv(osnet ? "AIBOX_OSNET_SOCKET" : "AIBOX_ADAFACE_SOCKET");
         if (!socket || !*socket) return {};
         int interval = kSampleIntervalMs;
-        if (const char* value = std::getenv("AIBOX_ADAFACE_SAMPLE_MS")) {
+        if (const char* value = std::getenv(osnet ? "AIBOX_OSNET_SAMPLE_MS" : "AIBOX_ADAFACE_SAMPLE_MS")) {
             const auto parsed = std::strtol(value, nullptr, 10);
             if (parsed >= 1 && parsed <= 60'000) interval = static_cast<int>(parsed);
         }
-        return std::unique_ptr<AdaFaceClient>(new AdaFaceClient(socket, interval));
-    }();
-    return instance.get();
+        return std::unique_ptr<AdaFaceClient>(new AdaFaceClient(socket, interval, selected));
+    };
+    if (model == Model::OsNet) {
+        static const auto osnet = make(Model::OsNet);
+        return osnet.get();
+    }
+    static const auto adaface = make(Model::AdaFace);
+    return adaface.get();
 }
 
 void AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts,
@@ -362,8 +374,13 @@ void AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts
                                              [](const Slot& slot) { return slot.phase != Phase::Free; });
         state.peak = std::max(state.peak, occupied);
     }
-    const auto written = writer(request.session_id, request.slot_id, pool->fds[request.slot_id],
-                                pool->hello.allocation_bytes);
+    auto written = TensorWrite::Uncertain;
+    try {
+        written = writer(request.session_id, request.slot_id, pool->fds[request.slot_id],
+                         pool->hello.allocation_bytes);
+    } catch (const std::exception& error) {
+        fprintf(stderr, "[%s_SESSION] tensor writer interrupted: %s\n", state.tag, error.what());
+    }
     {
         std::lock_guard lock(state.mutex);
         auto& slot = pool->slots[request.slot_id];

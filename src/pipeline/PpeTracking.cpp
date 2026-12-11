@@ -9,6 +9,11 @@
 #include <memory>
 #include <unordered_map>
 
+#ifdef AIBOX_OSNET_PRODUCER
+#include "OsNetProducer.hpp"
+#include <atomic>
+#endif
+
 #include "../../plugins/aiboxframemeta_common/gstaiboxframemeta.h"
 
 namespace aibox::pipeline {
@@ -150,6 +155,9 @@ struct CameraSession {
   GstClockTime last_pts = GST_CLOCK_TIME_NONE;
   guint64 next_token = 1;
   bool failed = false;
+#ifdef AIBOX_OSNET_PRODUCER
+  uint64_t reid_epoch = 0;
+#endif
 };
 
 struct TrackingProbe {
@@ -162,6 +170,13 @@ struct TrackingProbe {
   unsigned gap_logs = 0;
   int width = 0;
   int height = 0;
+#ifdef AIBOX_OSNET_PRODUCER
+  std::unique_ptr<reid::OsNetProducer> reid_producer;
+  ~TrackingProbe() {
+    if (reid_producer)
+      for (const auto& entry : cameras) reid_producer->Forget(entry.first, entry.second.reid_epoch);
+  }
+#endif
 };
 
 struct Detection {
@@ -295,6 +310,16 @@ void LogFrameBoundary(TrackingProbe& probe, const char* camera, const char* rese
                frame, session.last_frame, GST_TIME_ARGS(pts), GST_TIME_ARGS(session.last_pts));
 }
 
+void ResetCamera(TrackingProbe& probe, const std::string& camera, CameraSession& session) {
+#ifdef AIBOX_OSNET_PRODUCER
+  if (probe.reid_producer) probe.reid_producer->Forget(camera, session.reid_epoch);
+#else
+  (void)probe;
+  (void)camera;
+#endif
+  session = {};
+}
+
 void ObserveStreamEvent(TrackingProbe& probe, GstEvent* event) {
   const char* reason = nullptr;
   switch (GST_EVENT_TYPE(event)) {
@@ -328,13 +353,13 @@ void ObserveStreamEvent(TrackingProbe& probe, GstEvent* event) {
     if (entry.second.last_frame != 0) {
       LogFrameBoundary(probe, entry.first.c_str(), reason, entry.second, 0, GST_CLOCK_TIME_NONE);
     }
-    entry.second = {};
+    ResetCamera(probe, entry.first, entry.second);
   }
 }
 
-void TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
+GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-  if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP)) return;
+  if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP)) return GST_PAD_PROBE_OK;
 
   const GType frame_api = g_type_from_name("GstAiboxFrameMetaAPI");
   const auto* meta = frame_api == G_TYPE_INVALID ? nullptr :
@@ -346,7 +371,7 @@ void TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
       std::fprintf(stderr, "[PPE_TRACK_ERROR] missing or unknown camera/frame metadata\n");
       probe.route_error_logged = true;
     }
-    return;
+    return GST_PAD_PROBE_OK;
   }
 
   auto& session = camera->second;
@@ -364,17 +389,17 @@ void TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
   }
   if (reset_reason) {
     LogFrameBoundary(probe, camera_id, reset_reason, session, frame_id, pts);
-    session = {};
+    ResetCamera(probe, camera->first, session);
   } else if (discont && session.last_frame != 0) {
     // Leaky queues mark a discontinuity on the next frame after a drop.
     // A camera's tracker should retain its identity state through those gaps.
     LogFrameBoundary(probe, camera_id, nullptr, session, frame_id, pts);
   }
-  if (frame_id == session.last_frame) return;
+  if (frame_id == session.last_frame) return GST_PAD_PROBE_OK;
 
   auto detections = FindDetections(buffer);
   if (session.next_token + detections.size() > static_cast<guint64>(G_MAXINT) + 1) {
-    session = {};
+    ResetCamera(probe, camera->first, session);
   }
   session.last_frame = frame_id;
   session.last_pts = pts;
@@ -423,17 +448,53 @@ void TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
     }
   }
   if (probe.diagnostics) PrintDiagnostics(camera_id, frame_id, detections, matched);
+#ifdef AIBOX_OSNET_PRODUCER
+  if (probe.reid_producer) {
+    static std::atomic<uint64_t> next_epoch{1};
+    if (!session.reid_epoch) session.reid_epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+    std::vector<reid::Person> people;
+    if (matched) {
+      people.reserve(matched);
+      for (const auto& detection : detections) {
+        const auto& roi = *detection.source;
+        if (detection.tracking_id)
+          people.push_back({detection.tracking_id, roi.x, roi.y, roi.w, roi.h});
+      }
+    }
+    const std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> caps(
+        gst_pad_get_current_caps(pad), gst_caps_unref);
+    if (!probe.reid_producer->Process(buffer, caps.get(), camera->first, session.reid_epoch,
+                                     frame_id, pts, people)) {
+      return GST_PAD_PROBE_DROP;
+    }
+    if (matched) {
+      gpointer state = nullptr;
+      while (auto* roi = NextRoi(copy ? copy.get() : buffer, &state)) {
+        auto* tracking = gst_video_region_of_interest_meta_get_param(roi, kPpeTrackRoiParam);
+        guint local = 0;
+        if (!tracking || !gst_structure_get_uint(tracking, kPpeTrackIdField, &local)) continue;
+        for (const auto& person : people) {
+          if (person.local_id == local && person.global_id) {
+            gst_structure_set(tracking, "global-person-id", G_TYPE_UINT64, person.global_id, nullptr);
+            break;
+          }
+        }
+      }
+    }
+  }
+#endif
   if (copy) {
     GST_PAD_PROBE_INFO_DATA(info) = copy.release();
     gst_buffer_unref(buffer);
   }
+  return GST_PAD_PROBE_OK;
 }
 
 GstPadProbeReturn OnPpeFrame(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
   auto& probe = *static_cast<TrackingProbe*>(data);
   if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
     try {
-      TrackFrame(pad, info, probe);
+      return TrackFrame(pad, info, probe);
     } catch (const std::exception& e) {
       std::fprintf(stderr, "[PPE_TRACK_ERROR] %s\n", e.what());
     }
@@ -454,6 +515,9 @@ bool AttachPpeTracking(GstElement* ppe_metamux,
   probe->factory = LoadTracker(error);
   if (!probe->factory) return false;
   probe->diagnostics = g_strcmp0(g_getenv("AIBOX_TRACK_DIAGNOSTICS"), "1") == 0;
+#ifdef AIBOX_OSNET_PRODUCER
+  probe->reid_producer = reid::OsNetProducer::Create();
+#endif
   for (const auto& camera : cameras) {
     if (camera.empty()) return Fail(error, "empty PPE camera ID");
     probe->cameras.try_emplace(camera);

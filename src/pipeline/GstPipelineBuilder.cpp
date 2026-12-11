@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -41,13 +42,17 @@
 namespace aibox::pipeline {
 
 namespace {
-bool UsesYolox1121(const StagePlan& stage) {
+constexpr char kPpeHeadModule[] = "yolox-ppe-head1210";
+
+bool UsesYoloxByteBgr(const StagePlan& stage) {
   return stage.postprocess_module == "yolox-ppe-gesture1121" ||
-         stage.postprocess_module == "yolox-light1121";
+         stage.postprocess_module == "yolox-light1121" ||
+         stage.postprocess_module == kPpeHeadModule;
 }
 
 bool IsPpeStage(const StagePlan& stage) {
   return stage.postprocess_module == "yolox-ppe-gesture1121" ||
+         stage.postprocess_module == kPpeHeadModule ||
          stage.postprocess_module == "yolox-ppe";
 }
 
@@ -77,11 +82,32 @@ constexpr gsize kYoloxTensorBytes =
 
 struct YoloxInputEncoding {
   std::array<std::uint16_t, 256> codes{};
+  bool centered = false;
   bool logged = false;
 };
 
-GstPadProbeReturn EncodeYolox1121Tensor(GstPad* pad, GstPadProbeInfo* info,
-                                      gpointer data) {
+bool ReadYoloxTensorRegion(GstBuffer* buffer, GstVideoRectangle& region) {
+  // These are the QTI converter's source-region fields on batch protection
+  // metadata, also consumed by qtimlpostprocess_roi to restore coordinates.
+  gpointer state = nullptr;
+  while (auto* base = gst_buffer_iterate_meta_filtered(buffer, &state,
+                                                       GST_PROTECTION_META_API_TYPE)) {
+    const auto* meta = reinterpret_cast<const GstProtectionMeta*>(base);
+    const GstStructure* layout = meta->info;
+    if (layout && gst_structure_get_int(layout, "input-region-x", &region.x) &&
+        gst_structure_get_int(layout, "input-region-y", &region.y) &&
+        gst_structure_get_int(layout, "input-region-width", &region.w) &&
+        gst_structure_get_int(layout, "input-region-height", &region.h)) {
+      return region.x >= 0 && region.y >= 0 && region.w > 0 && region.h > 0 &&
+             region.x < kYoloxSide && region.y < kYoloxSide &&
+             region.w <= kYoloxSide - region.x && region.h <= kYoloxSide - region.y;
+    }
+  }
+  return false;
+}
+
+GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
+                                          gpointer data) {
   auto& encoding = *static_cast<YoloxInputEncoding*>(data);
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP))
@@ -96,37 +122,55 @@ GstPadProbeReturn EncodeYolox1121Tensor(GstPad* pad, GstPadProbeInfo* info,
   if (caps) gst_caps_unref(caps);
   if (sink) gst_object_unref(sink);
 
+  GstVideoRectangle region{};
+  const bool valid_dimensions = valid_video && video_info.width > 0 && video_info.height > 0;
+  bool valid_region = false;
+  if (valid_dimensions && encoding.centered) {
+    valid_region = ReadYoloxTensorRegion(buffer, region) &&
+        region.x == (kYoloxSide - region.w) / 2 &&
+        region.y == (kYoloxSide - region.h) / 2;
+  } else if (valid_dimensions) {
+    const int longest = std::max(video_info.width, video_info.height);
+    region.w = kYoloxSide * video_info.width / longest;
+    region.h = kYoloxSide * video_info.height / longest;
+    valid_region = region.w > 0 && region.h > 0;
+  }
+
   GstMapInfo map = GST_MAP_INFO_INIT;
-  if (!valid_video || video_info.width == 0 || video_info.height == 0 ||
+  if (!valid_region ||
       gst_buffer_get_size(buffer) != kYoloxTensorBytes ||
       !gst_buffer_is_writable(buffer) || !gst_buffer_is_all_memory_writable(buffer) ||
       !gst_buffer_map(buffer, &map, GST_MAP_READWRITE)) {
     GST_ELEMENT_ERROR(converter, STREAM, FORMAT,
-                      ("Cannot encode YOLOX 1121 input"),
-                      ("Expected video caps and a writable NHWC 640x640x3 U16 tensor"));
+                      ("Cannot encode YOLOX input"),
+                      ("Expected a valid image region and a writable NHWC 640x640x3 U16 tensor"));
     gst_object_unref(converter);
     return GST_PAD_PROBE_DROP;
   }
   gst_object_unref(converter);
 
-  // Top-left resize uses the longer source edge to calculate the content size.
-  const int longest = std::max(video_info.width, video_info.height);
-  const int content_width = kYoloxSide * video_info.width / longest;
-  const int content_height = kYoloxSide * video_info.height / longest;
   auto* values = reinterpret_cast<std::uint16_t*>(map.data);
+  const auto padding = encoding.codes[114];
+  const int first_pixel = region.x * kYoloxChannels;
+  const int last_pixel = (region.x + region.w) * kYoloxChannels;
   for (int y = 0; y < kYoloxSide; ++y) {
     auto* row = values + y * kYoloxSide * kYoloxChannels;
-    const int content_samples = y < content_height ? content_width * kYoloxChannels : 0;
-    // Observed converter U16 uses 0..65535; training uses byte-valued BGR.
-    for (int i = 0; i < content_samples; ++i)
+    auto* end = row + kYoloxSide * kYoloxChannels;
+    if (y < region.y || y >= region.y + region.h) {
+      std::fill(row, end, padding);
+      continue;
+    }
+    std::fill(row, row + first_pixel, padding);
+    // Converter U16 represents scaled bytes. The model encodes byte-valued BGR.
+    for (int i = first_pixel; i < last_pixel; ++i)
       row[i] = encoding.codes[(static_cast<unsigned>(row[i]) + 128U) / 257U];
-    std::fill(row + content_samples, row + kYoloxSide * kYoloxChannels,
-              encoding.codes[114]);
+    std::fill(row + last_pixel, end, padding);
   }
   gst_buffer_unmap(buffer, &map);
   if (!encoding.logged) {
-    fprintf(stderr, "[YOLOX1121_INPUT] BGR top-left %dx%d in 640x640 U16 pad=114 code=%u\n",
-            content_width, content_height, static_cast<unsigned>(encoding.codes[114]));
+    fprintf(stderr, "[YOLOX_INPUT] BGR %s region=%d,%d,%d,%d in 640x640 U16 pad=114 code=%u\n",
+            encoding.centered ? "centre" : "top-left", region.x, region.y,
+            region.w, region.h, static_cast<unsigned>(padding));
     encoding.logged = true;
   }
   return GST_PAD_PROBE_OK;
@@ -483,6 +527,65 @@ static void ConfigureBoundedQueue(GstElement* q, guint max_buffers,
                "max-size-time", (guint64)0,
                "leaky", leaky,
                nullptr);
+}
+
+static Status AttachAdaFaceMetadata(GstElement* pipeline, GstElement* faceinfer,
+                                    const std::string& group) {
+  if (!g_signal_lookup("adaface-metadata", G_OBJECT_TYPE(faceinfer)))
+    return Status::Error("ADAFACE_META_SIGNAL_MISSING", group);
+  std::string err;
+  auto* source = MakeElement("appsrc", "adaface_metadata_" + group, &err);
+  auto* tee = MakeElement("tee", "adaface_metadata_tee_" + group, &err);
+  auto* queue = MakeElement("queue", "adaface_metadata_queue_" + group, &err);
+  auto* sink = MakeElement("fakesink", "adaface_metadata_sink_" + group, &err);
+  if (!source || !tee || !queue || !sink) {
+    for (auto* element : {source, tee, queue, sink})
+      if (element) gst_object_unref(element);
+    return Status::Error("ADAFACE_META_ELEMENTS_FAILED", group + ": " + err);
+  }
+  gst_bin_add_many(GST_BIN(pipeline), source, tee, queue, sink, nullptr);
+  g_object_set(source, "is-live", TRUE, "format", GST_FORMAT_TIME,
+               "block", FALSE, "max-buffers", guint64{2 * FACE_META_MAX_FACES}, "max-bytes", guint64{0},
+               "leaky-type", GST_APP_LEAKY_TYPE_DOWNSTREAM, nullptr);
+  ConfigureBoundedQueue(queue, 2 * FACE_META_MAX_FACES, 2);
+  g_object_set(sink, "sync", FALSE, "async", FALSE, nullptr);
+  if (!gst_element_link_many(source, tee, queue, sink, nullptr))
+    return Status::Error("ADAFACE_META_LINK_FAILED", group);
+  g_signal_connect_object(faceinfer, "adaface-metadata",
+      G_CALLBACK(+[](GstElement*, GstBuffer* meta, GstElement* appsrc) {
+        gst_app_src_push_buffer(GST_APP_SRC(appsrc), gst_buffer_ref(meta));
+      }), source, G_CONNECT_DEFAULT);
+  if (g_strcmp0(g_getenv("AIBOX_ADAFACE_META_TRACE"), "1") == 0) {
+    auto* pad = gst_element_get_static_pad(sink, "sink");
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER,
+        +[](GstPad*, GstPadProbeInfo* info, gpointer) -> GstPadProbeReturn {
+          auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+          const auto* frame = reinterpret_cast<const GstAiboxFrameMeta*>(gst_buffer_get_meta(
+              buffer, g_type_from_name("GstAiboxFrameMetaAPI")));
+          const auto* detection = reinterpret_cast<const GstFaceDetectionMeta*>(
+              gst_buffer_get_meta(buffer, g_type_from_name("GstFaceDetectionMetaAPI")));
+          const auto* state = reinterpret_cast<const GstFaceResultStateMeta*>(
+              gst_buffer_get_meta(buffer, g_type_from_name("GstFaceResultStateMetaAPI")));
+          if (!frame || !frame->camera_id || !state || state->detection_frame_id != frame->frame_id ||
+              state->applied_video_frame_id != frame->frame_id || frame->pts != GST_BUFFER_PTS(buffer) ||
+              GST_BUFFER_OFFSET(buffer) == GST_BUFFER_OFFSET_NONE ||
+              !detection || detection->n_faces != 1 || !detection->faces[0].has_embedding) {
+            std::fprintf(stderr, "[ADAFACE_META_ERROR] invalid metadata buffer\n");
+            return GST_PAD_PROBE_OK;
+          }
+          double squared_norm = 0;
+          for (float value : detection->faces[0].embedding) squared_norm += double(value) * value;
+          std::fprintf(stderr,
+              "[ADAFACE_META] camera=%s frame=%" G_GUINT64_FORMAT " face=%" G_GUINT64_FORMAT
+              " dims=%u norm=%.6f age_ms=%u pts=%" G_GUINT64_FORMAT
+              " caps=%" G_GUINT64_FORMAT " stream=%" G_GUINT64_FORMAT "\n", frame->camera_id, frame->frame_id,
+              GST_BUFFER_OFFSET(buffer), FACE_META_EMBEDDING_DIM, std::sqrt(squared_norm),
+              state->result_age_ms, frame->pts, state->caps_gen, state->stream_gen);
+          return GST_PAD_PROBE_OK;
+        }, nullptr, nullptr);
+    gst_object_unref(pad);
+  }
+  return Status::Ok();
 }
 
 // Sample (camera_id, video_frame_id, PTS) + result state (detection_frame_id,
@@ -2334,7 +2437,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           if (stage.time_mux_group_id == tmux.time_mux_group_id &&
               (stage.postprocess_module == "yolox-ppe" ||
                stage.postprocess_module == "yolox-stacklight" ||
-               stage.postprocess_module == "yolox-color8" || UsesYolox1121(stage))) {
+               stage.postprocess_module == "yolox-color8" || UsesYoloxByteBgr(stage))) {
             g_object_set_data(G_OBJECT(overlay), "aibox-ppe-filter-empty-roi",
                               GINT_TO_POINTER(1));
             break;
@@ -2378,8 +2481,21 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
             g_object_set(faceinfer, "config-path",
                          plan.face_plan.config_path.c_str(), nullptr);
           const int n_htp = DetectHtpCount();
-          const int htp_id = (n_htp > 1) ? ((this_group + 1) % 2) : 0;
+          const int configured = plan.face_plan.htp_device_id;
+          if (configured >= n_htp ||
+              (configured >= 0 && !g_object_class_find_property(
+                                      G_OBJECT_GET_CLASS(faceinfer), "backend-device-id"))) {
+            return {Status::Error("FACE_HTP_DEVICE_UNAVAILABLE", grp + ": requested device " +
+                                     std::to_string(configured)), GstPipelineBuildResult{}};
+          }
+          const int htp_id = configured >= 0 ? configured : (this_group + 1) % n_htp;
           g_object_set(faceinfer, "backend-device-id", htp_id, nullptr);
+          if (configured >= 0) {
+            gint applied = -1;
+            g_object_get(faceinfer, "backend-device-id", &applied, nullptr);
+            if (applied != configured)
+              return {Status::Error("FACE_HTP_DEVICE_BIND_FAILED", grp), GstPipelineBuildResult{}};
+          }
           // pool-size = cameras-in-group + 2 (1 in-flight + 1 copying headroom)
           const guint cam_count =
               static_cast<guint>(tmux.stream_inputs.size());
@@ -2395,6 +2511,13 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
             gst_bin_add(GST_BIN(result.pipeline), q_face_in);
           gst_bin_add_many(GST_BIN(result.pipeline),
                            faceinfer, q_face_out, nullptr);
+          if (const char* model = g_getenv("AIBOX_ADAFACE_INLINE_MODEL"); model && *model) {
+            Status metadata = AttachAdaFaceMetadata(result.pipeline, faceinfer, grp);
+            if (!metadata.ok) {
+              gst_object_unref(result.pipeline);
+              return {metadata, GstPipelineBuildResult{}};
+            }
+          }
           if (opts_.face_crop_writer) {
             if (!g_signal_lookup("detected-frame", G_OBJECT_TYPE(faceinfer))) {
               return {Status::Error("FACE_CROP_SIGNAL_MISSING",
@@ -2892,28 +3015,32 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
   if (!arr_status.ok)
     return arr_status;
   arr_status = set_gdouble_array_prop("sigma", stage.converter_sigma);
-  if (!arr_status.ok || !UsesYolox1121(stage)) return arr_status;
+  if (!arr_status.ok || !UsesYoloxByteBgr(stage)) return arr_status;
 
   const auto& input = stage.model_input;
+  const bool centered = stage.postprocess_module == kPpeHeadModule;
+  const char* disposition = centered ? "centre" : "top-left";
   if (roi_input || input.name != "images" || input.layout != "NHWC" ||
       input.width != kYoloxSide || input.height != kYoloxSide ||
       input.channels != kYoloxChannels || input.dtype != TensorDataType::kUInt16 ||
       stage.converter_output_tensor_type != TensorDataType::kUInt16 ||
-      stage.image_disposition != "top-left" || stage.subpixel_layout != "reverse" ||
+      stage.image_disposition != disposition || stage.subpixel_layout != "reverse" ||
       stage.converter_engine != "gles" || !stage.converter_mean.empty() ||
       !stage.converter_sigma.empty() || !std::isfinite(input.quant_scale) ||
       input.quant_scale <= 0.0 || input.quant_offset != 0) {
-    return Status::Error("YOLOX1121_INPUT_CONFIG",
-        "requires full-frame top-left BGR U16 GLES and positive input scale with zero offset");
+    return Status::Error("YOLOX_INPUT_CONFIG",
+        std::string("requires full-frame BGR U16 GLES, positive input scale with zero offset and disposition ") +
+        disposition);
   }
   GstPad* src = gst_element_get_static_pad(conv, "src");
   if (!src) return Status::Error("YOLOX1121_INPUT_PAD", "missing converter src pad");
   auto encoding = std::make_unique<YoloxInputEncoding>();
+  encoding->centered = centered;
   for (size_t pixel = 0; pixel < encoding->codes.size(); ++pixel) {
     const double code = std::round(static_cast<double>(pixel) / input.quant_scale);
     encoding->codes[pixel] = static_cast<std::uint16_t>(std::clamp(code, 0.0, 65535.0));
   }
-  gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, EncodeYolox1121Tensor,
+  gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, EncodeYoloxByteBgrTensor,
       encoding.release(), [](gpointer context) { delete static_cast<YoloxInputEncoding*>(context); });
   gst_object_unref(src);
   return Status::Ok();
@@ -2979,7 +3106,13 @@ GstPadProbeReturn EncodeColorTensor(GstPad* pad, GstPadProbeInfo* info, gpointer
 
 Status GstPipelineBuilder::ConfigQtimlQnn(GstElement* qnn,
                                            const StagePlan& stage) const {
-  int htp_id = ResolveHtpDeviceId(stage.stage_index);
+  const int requested = stage.htp_device_id;
+  if (requested >= DetectHtpCount() ||
+      (requested >= 0 && !g_object_class_find_property(
+                            G_OBJECT_GET_CLASS(qnn), "backend-device-id")))
+    return Status::Error("QNN_HTP_DEVICE_UNAVAILABLE", stage.stage_id + ": requested device " +
+                         std::to_string(requested));
+  const auto htp_id = static_cast<guint>(requested >= 0 ? requested : ResolveHtpDeviceId(stage.stage_index));
   if (stage.preprocess_type == "color_rgb_imagenet_quantized" ||
       stage.preprocess_type == "rgb_imagenet_quantized") {
     const auto& input = stage.model_input;
@@ -2996,7 +3129,7 @@ Status GstPipelineBuilder::ConfigQtimlQnn(GstElement* qnn,
         [](gpointer p) { delete static_cast<ColorEncodingContext*>(p); });
     gst_object_unref(sink);
   }
-  fprintf(stderr, "[HTP] stage=%s stage_index=%d -> backend-device-id=%d (n_htp=%d)\n",
+  fprintf(stderr, "[HTP] stage=%s stage_index=%d -> backend-device-id=%u (n_htp=%d)\n",
           stage.stage_id.c_str(), stage.stage_index, htp_id, DetectHtpCount());
 
   g_object_set(G_OBJECT(qnn),
@@ -3005,6 +3138,12 @@ Status GstPipelineBuilder::ConfigQtimlQnn(GstElement* qnn,
       "system",  "/usr/lib/libQnnSystem.so",
       "backend-device-id", htp_id,
       nullptr);
+  if (requested >= 0) {
+    guint applied = G_MAXUINT;
+    g_object_get(qnn, "backend-device-id", &applied, nullptr);
+    if (applied != htp_id)
+      return Status::Error("QNN_HTP_DEVICE_BIND_FAILED", stage.stage_id);
+  }
 
   // The system qtimlqnn plug-in does not expose this optional property.  The
   // environment switch therefore keeps the baseline byte-for-byte unchanged,
@@ -3121,7 +3260,7 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
   if (conf <= 1.0) conf *= 100.0;  // 0-1 小数 -> 百分制
   char settings[128];
   if (stage.postprocess_module == "yolox-ppe" ||
-      stage.postprocess_module == "yolox-color8" || UsesYolox1121(stage)) {
+      stage.postprocess_module == "yolox-color8" || UsesYoloxByteBgr(stage)) {
     const float nms = stage.model_postprocess.nms_iou_thresh;
     if (!std::isfinite(nms) || nms <= 0.0f || nms > 1.0f)
       return Status::Error("PPE_NMS_RANGE", "nms_iou_thresh must be in (0,1]");
@@ -3821,7 +3960,7 @@ Status GstPipelineBuilder::BuildBatchStage(
           "split=none bypass=pre-batch-tee leaky=downstream credit=none\n",
           group.batch_group_id.c_str(), stage.stage_id.c_str(),
           stage.stage_index, stage.model_batch,
-          ResolveHtpDeviceId(stage.stage_index));
+          stage.htp_device_id >= 0 ? stage.htp_device_id : ResolveHtpDeviceId(stage.stage_index));
 
   GstElement* batch = MakeElement(group.batch_factory, "qtibatch_" + gsfx, &err);
   GstElement* q_lk  = MakeElement("queue", "q_batch_leaky_" + gsfx, &err);
@@ -4105,7 +4244,7 @@ Status GstPipelineBuilder::BuildBatchCascadeStage(
           "lockstep=1 qtibatch_s2=1 split=aiboxbatchsplit credit=none\n",
           group.batch_group_id.c_str(), stage.stage_id.c_str(),
           stage.stage_index, stage.model_batch,
-          ResolveHtpDeviceId(stage.stage_index));
+          stage.htp_device_id >= 0 ? stage.htp_device_id : ResolveHtpDeviceId(stage.stage_index));
 
   GstElement* batch = MakeElement(group.batch_factory, "qtibatch_" + gsfx, &err);
   GstElement* q_lk  = MakeElement("queue", "q_batch_leaky_" + gsfx, &err);

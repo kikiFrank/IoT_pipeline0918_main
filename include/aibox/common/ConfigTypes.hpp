@@ -287,6 +287,7 @@ struct ModelConfig {
   FilePath    config_path;   // for monolithic elements (e.g. qtifaceinfer)
   std::string element;       // factory name override; empty = use stage pipeline triplet
   int         batch     = 1;
+  int         htp_device_id = -1;  // -1 uses automatic placement
 
   ModelInputConfig        input;
   ModelPreprocessConfig   preprocess;

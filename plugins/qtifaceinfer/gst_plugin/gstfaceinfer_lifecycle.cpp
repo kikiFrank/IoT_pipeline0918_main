@@ -175,6 +175,16 @@ gst_face_infer_start_impl (GstBaseTransform *base)
     GstFaceInfer *self = GST_FACE_INFER (base);
     GstFaceInferPrivate *priv = self->priv;
 
+    if (const char* model = g_getenv ("AIBOX_ADAFACE_INLINE_MODEL"); model && *model) {
+        const auto* device = g_getenv ("AIBOX_ADAFACE_INLINE_DEVICE");
+        const auto* sample = g_getenv ("AIBOX_ADAFACE_INLINE_SAMPLE_MS");
+        priv->adaface_inline = aibox::adaface::InlineAdaFace::Open (
+            model, device ? static_cast<uint32_t> (g_ascii_strtoull (device, nullptr, 10)) : 1,
+            sample ? static_cast<int> (g_ascii_strtoll (sample, nullptr, 10)) : 200);
+        if (!priv->adaface_inline)
+            GST_WARNING_OBJECT (self, "In-process AdaFace unavailable; continuing face detection");
+    }
+
 #ifdef FACE_ASYNC_TEST_HOOKS
     /* TEST BUILD ONLY: env overrides activate the debug hooks for the C/D/E
      * board scenarios (the pipeline builder does not set these properties). */
@@ -245,6 +255,7 @@ gst_face_infer_stop_impl (GstBaseTransform *base)
      *    (evict) under the state lock — nothing queued survives the stop */
     if (priv->worker)
         priv->worker->stop ();
+    priv->result_store->reset_epoch (0, 0);
 
     /* ② stop the task. KNOWN LIMITATION: see file header. */
     if (priv->task) {
@@ -265,6 +276,7 @@ gst_face_infer_stop_impl (GstBaseTransform *base)
 
     /* ⑤ release the AdaFace imports while the shared OpenCL context is live */
     priv->adaface_producer.Reset ();
+    priv->adaface_inline.reset ();
 
     /* Destroy processor (ArcFace → SCRFD QNN → OpenCL last). */
     if (priv->processor) {

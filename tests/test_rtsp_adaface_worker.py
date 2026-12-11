@@ -19,6 +19,22 @@ from rtsp_supervisor import render, validate
 
 
 class AdaFaceConfigTest(unittest.TestCase):
+    def test_in_process_adaface_configures_cnn_without_a_side_process(self):
+        config = load_split_config(ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt")
+        config["adaface"] = {"enabled": True, "mode": "in_process", "device_id": 1,
+                             "slots": "unused"}
+        config["osnet"] = {"enabled": False}
+        validate(config)
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
+            workers = {spec["name"]: spec for spec in render(config, Path(path))}
+        self.assertNotIn("adaface", workers)
+        self.assertNotIn("osnet", workers)
+        self.assertEqual(workers["cnn"]["adaface_inline"], {
+            "AIBOX_ADAFACE_INLINE_MODEL": str(ROOT / "data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin"),
+            "AIBOX_ADAFACE_INLINE_DEVICE": "1",
+            "AIBOX_ADAFACE_INLINE_SAMPLE_MS": "200",
+        })
+
     def test_enabled_snapshot_renders_worker_with_the_14_slot_model(self):
         with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
             workspace = Path(path)
@@ -52,6 +68,21 @@ class AdaFaceConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sample_interval_ms"):
             validate(config)
 
+    def test_osnet_defaults_render_independently_of_adaface(self):
+        config = load_split_config(ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt")
+        config["adaface"] = {"enabled": False}
+        config["osnet"] = {"enabled": True, "device_id": 1, "gallery_ttl_seconds": 300}
+        validate(config)
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
+            workers = {spec["name"]: spec for spec in render(config, Path(path))}
+        self.assertNotIn("adaface", workers)
+        self.assertEqual(workers["osnet"]["argv"], [
+            str(ROOT / "build_unified/aibox_osnet_worker"),
+            "--model", str(ROOT / "data/models/reid/osnet_w8a16_qcs9075_nhwc.bin"),
+            "--slots", "14", "--device", "1",
+        ])
+        self.assertEqual(workers["osnet"]["policy"]["gallery_ttl_seconds"], 300)
+
 
 CNN = """
 import json, os, time
@@ -82,11 +113,11 @@ with socket.socket(socket.AF_UNIX) as connection:
 @unittest.skipUnless(sys.platform == "linux", "Run Linux supervisor tests on Linux")
 class AdaFaceLifecycleTest(unittest.TestCase):
     @contextmanager
-    def run_supervisor(self, run, optional_worker=None):
+    def run_supervisor(self, run, optional_worker=None, name="adaface"):
         workers = [{"name": "cnn", "expected": ["cam-001"],
                     "argv": [sys.executable, "-c", CNN]}]
         if optional_worker is not None:
-            workers.append({"name": "adaface", "expected": [], "argv": optional_worker,
+            workers.append({"name": name, "expected": [], "argv": optional_worker,
                             "sample_interval_ms": 750})
         (run / "workers.json").write_text(json.dumps(workers), encoding="utf-8")
         (run / "policy.json").write_text(json.dumps({
@@ -164,6 +195,26 @@ class AdaFaceLifecycleTest(unittest.TestCase):
                 state = self.wait_for_state(run, lambda current: current["status"] == "ready")
                 self.assertEqual(state["adaface"]["status"], "retrying")
                 self.assertEqual(len(state["workers"]), 1)
+
+    def test_osnet_restart_keeps_the_cnn_pid(self):
+        with tempfile.TemporaryDirectory() as path:
+            run = Path(path)
+            executable = run / "fake_osnet.py"
+            executable.write_text(f"#!{sys.executable}\n" + ADAFACE.replace("ADAFACE", "OSNET"),
+                                  encoding="utf-8")
+            executable.chmod(0o700)
+            argv = [str(executable), "--model", "model.bin", "--slots", "14", "--device", "0"]
+            with self.run_supervisor(run, argv, name="osnet"):
+                first = self.wait_for_state(run, lambda current: current["status"] == "ready"
+                                            and current.get("osnet", {}).get("status") == "ready")
+                owner = first["osnet"]["owner"]
+                cnn = next(worker for worker in first["workers"] if worker != owner)
+                os.kill(owner["pid"], signal.SIGKILL)
+                restarted = self.wait_for_state(run, lambda current:
+                    current.get("osnet", {}).get("status") == "ready" and current["osnet"]["owner"] != owner)
+                self.assertIn(cnn, restarted["workers"])
+                self.assertEqual(restarted["status"], "ready")
+                self.assertEqual(first["osnet"]["socket"], restarted["osnet"]["socket"])
 
 
 if __name__ == "__main__":

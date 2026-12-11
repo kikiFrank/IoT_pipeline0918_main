@@ -12,10 +12,28 @@ from rtsp_config import load_committed_config, load_split_config, read_sections
 from rtsp_supervisor import (
     Worker, disabled_cameras, render, rule_fragment, runtime_config, worker_inputs, worker_ready,
 )
+from sync_cameras_to_unified_rtsp import plan_updates
 
 
 class CameraStateTest(unittest.TestCase):
-    def test_unified_face_is_rendered_for_all_cnn_cameras(self):
+    def test_unified_camera_sync_keeps_all_twelve_on_ppe_and_four_scenes(self):
+        entry = ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt"
+        config = load_split_config(entry)
+        cameras = [{"camera_id": key, "name": key, "rtsp_url": row["source"], "enabled": True}
+                   for key, row in config["cameras"].items()]
+        scene_cameras = [key for key, row in config["cameras"].items() if row.get("scenes")]
+        for mapping in (None, {key: key for key in config["cameras"]}):
+            with self.subTest(mapping=mapping):
+                _, groups, changes = plan_updates(entry, config, cameras, {}, mapping)
+                self.assertEqual(sorted(groups["scene"]), sorted(scene_cameras))
+                self.assertEqual(len(groups["ppe"]), 8)
+                self.assertEqual(groups["light"], [])
+                for camera in cameras:
+                    record = changes[Path("streams") / f"{camera['camera_id']}.txt"]
+                    self.assertIn("algorithm=ppe_gesture1121", record)
+                    self.assertIn(f"rtsp_url={camera['rtsp_url']}", record)
+
+    def test_unified_txt_renders_twelve_cnn_cameras_and_fixed_htp_devices(self):
         import json
 
         entry = ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt"
@@ -28,22 +46,33 @@ class CameraStateTest(unittest.TestCase):
             snapshot = read_sections(native / "pipeline.txt")
             self.assertEqual(snapshot["face"]["enabled"], "1")
             self.assertEqual(snapshot["face"]["draw"], "blur")
+            self.assertEqual(snapshot["timemux"]["max_group_size"], "6")
             self.assertEqual(len(workers["cnn"]["expected"]), 12)
             self.assertEqual([worker["name"] for worker in specs], ["cnn", "siglip2"])
+            self.assertEqual(workers["cnn"]["adaface_inline"]["AIBOX_ADAFACE_INLINE_DEVICE"], "1")
+            for camera_id in workers["cnn"]["expected"]:
+                stream = read_sections(native / f"{camera_id}.txt")
+                self.assertEqual(stream["inference"]["algorithm"], "ppe_gesture1121")
+                self.assertEqual(config["slot_profiles"][camera_id]["cnn"], "ppe")
+            for name in ("ppe", "light"):
+                self.assertEqual(read_sections(native / f"{name}-model.txt")["model"]["htp_device_id"], "0")
             cnn_args = workers["cnn"]["argv"]
             self.assertNotIn("--siglip2-scenes", cnn_args)
             scene_worker = workers["siglip2"]
             self.assertEqual(Path(scene_worker["argv"][0]).name, "aibox_siglip_scene")
             self.assertEqual(len(scene_worker["expected"]), 5)
             scenes = json.loads(Path(scene_worker["argv"][1]).read_text(encoding="utf-8"))
+            self.assertEqual(len(scenes["camera_configs"]), 4)
             for name in scenes["camera_configs"]:
                 camera = json.loads((native / name).read_text(encoding="utf-8"))
+                self.assertEqual(camera["htp_device_id"], 1)
                 socket = (native / camera["frame_socket"]).resolve()
                 self.assertEqual(socket, run / f"{camera['camera_id']}.shm")
                 self.assertIn(str(socket), cnn_args)
             model = read_sections(native / "face-model.txt")["model"]
             self.assertIn("face-model.txt", snapshot["models"]["include"])
             self.assertEqual(model["model_id"], snapshot["face"]["model_id"])
+            self.assertEqual(model["htp_device_id"], "1")
             exe_dir = (ROOT / config["runtime"]["cnn_binary"]).parent
             face_config = (exe_dir / model["config_path"]).resolve()
             face = json.loads(face_config.read_text(encoding="utf-8"))

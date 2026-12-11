@@ -1,4 +1,6 @@
 #include "QnnInferencer.hpp"
+#include "aibox/face/EmbeddingTensor.hpp"
+#include "aibox/face/RpcMemory.hpp"
 #include "aibox/face/AdaFaceProtocol.hpp"
 
 #include <algorithm>
@@ -31,7 +33,15 @@ using aibox::adaface::Hello;
 using aibox::adaface::Request;
 using aibox::adaface::Result;
 using aibox::adaface::kSlotCount;
-using aibox::adaface::kTensorBytes;
+#ifdef AIBOX_OSNET_WORKER
+constexpr auto kTensorBytes = aibox::adaface::kOsNetTensorBytes;
+constexpr auto kProtocolMagic = aibox::adaface::kOsNetMagic;
+constexpr auto kTag = "OSNET";
+#else
+constexpr auto kTensorBytes = aibox::adaface::kTensorBytes;
+constexpr auto kProtocolMagic = aibox::adaface::kMagic;
+constexpr auto kTag = "ADAFACE";
+#endif
 using arcface_infer::QnnInferencer;
 using Clock = std::chrono::steady_clock;
 using SlotFds = std::array<int, kSlotCount>;
@@ -143,43 +153,7 @@ private:
     struct stat identity_{};
 };
 
-class RpcMemory {
-public:
-    RpcMemory() {
-        library_ = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
-        if (!library_) throw std::runtime_error(dlerror());
-        alloc_ = reinterpret_cast<AllocFn>(dlsym(library_, "rpcmem_alloc"));
-        to_fd_ = reinterpret_cast<ToFdFn>(dlsym(library_, "rpcmem_to_fd"));
-        free_ = reinterpret_cast<FreeFn>(dlsym(library_, "rpcmem_free"));
-        if (!alloc_ || !to_fd_ || !free_) {
-            dlclose(library_);
-            throw std::runtime_error("libcdsprpc.so lacks required rpcmem functions");
-        }
-    }
-
-    ~RpcMemory() { dlclose(library_); }
-    RpcMemory(const RpcMemory&) = delete;
-    RpcMemory& operator=(const RpcMemory&) = delete;
-
-    void* Allocate(int size) const {
-        // QAIRT's rpcmem system heap with default allocation flags.
-        constexpr int kSystemHeap = 25;
-        constexpr unsigned kDefaultFlags = 1;
-        return alloc_(kSystemHeap, kDefaultFlags, size);
-    }
-    int Fd(void* buffer) const { return to_fd_(buffer); }
-    void Free(void* buffer) const { free_(buffer); }
-
-private:
-    using AllocFn = void* (*)(int, unsigned, int);
-    using ToFdFn = int (*)(void*);
-    using FreeFn = void (*)(void*);
-
-    void* library_ = nullptr;
-    AllocFn alloc_ = nullptr;
-    ToFdFn to_fd_ = nullptr;
-    FreeFn free_ = nullptr;
-};
+using aibox::adaface::RpcMemory;
 
 uint64_t NewSessionId() {
     uint64_t id = 0;
@@ -205,6 +179,8 @@ class Session {
 public:
     Session(const RpcMemory& rpc, QnnInferencer& qnn, uint32_t allocation_bytes)
         : rpc_(rpc), qnn_(qnn) {
+        hello_.magic = kProtocolMagic;
+        hello_.tensor_bytes = kTensorBytes;
         hello_.session_id = NewSessionId();
         hello_.allocation_bytes = allocation_bytes;
     }
@@ -279,9 +255,9 @@ struct Stats {
     void Report(bool force = false) {
         const auto now = Clock::now();
         if (!force && now < next_report) return;
-        std::printf("[ADAFACE_STATS] sessions=%llu requests=%llu completed=%llu "
+        std::printf("[%s_STATS] sessions=%llu requests=%llu completed=%llu "
                     "invalid_features=%llu protocol_errors=%llu execute_failures=%llu\n",
-                    sessions, requests, completed, invalid_features, protocol_errors,
+                    kTag, sessions, requests, completed, invalid_features, protocol_errors,
                     execute_failures);
         std::fflush(stdout);
         next_report = now + kStatsInterval;
@@ -297,21 +273,6 @@ bool WaitReadable(int socket, Stats& stats) {
         if (ready < 0 && errno != EINTR) ThrowErrno("poll worker socket");
     }
     return false;
-}
-
-bool ReadEmbedding(const QnnInferencer& qnn, Result& result) {
-    const auto* data = qnn.GetOutputData(0);
-    double norm_squared = 0.0;
-    for (std::size_t i = 0; i < result.embedding.size(); ++i) {
-        const double value = data[i];
-        if (!std::isfinite(value)) return false;
-        norm_squared += value * value;
-    }
-    if (norm_squared <= 0.0) return false;
-    const double inverse_norm = 1.0 / std::sqrt(norm_squared);
-    std::transform(data, data + result.embedding.size(), result.embedding.begin(),
-                   [inverse_norm](float value) { return static_cast<float>(value * inverse_norm); });
-    return true;
 }
 
 void ServeRequests(int client, Session& session, QnnInferencer& qnn, Stats& stats) {
@@ -334,7 +295,7 @@ void ServeRequests(int client, Session& session, QnnInferencer& qnn, Stats& stat
 
         Result result{};
         result.request = request;
-        if (!ReadEmbedding(qnn, result)) {
+        if (!aibox::adaface::NormalizeEmbedding(qnn.GetOutputData(0), result)) {
             result.status = 1;
             ++stats.invalid_features;
         }
@@ -376,7 +337,7 @@ Options ParseOptions(int argc, char** argv) {
         else throw std::runtime_error("unknown option " + std::string(key));
     }
     if (options.socket_path.empty() || options.model_path.empty() || options.slots != kSlotCount) {
-        throw std::runtime_error("usage: aibox_adaface_worker --socket PATH --model PATH --slots 14 --device ID");
+        throw std::runtime_error("expected --socket PATH --model PATH --slots 14 --device ID");
     }
     return options;
 }
@@ -388,12 +349,12 @@ void Run(const Options& options) {
     QnnInferencer qnn;
     if (!qnn.Init("/usr/lib/libQnnHtp.so", "/usr/lib/libQnnSystem.so",
                   options.model_path, options.device, true)) {
-        throw std::runtime_error("could not initialize AdaFace on HTP");
+        throw std::runtime_error(std::string("could not initialize on HTP: ") + kTag);
     }
     const Listener listener(options.socket_path);
-    std::printf("[ADAFACE_READY] socket=%s device=%u slots=%u tensor_bytes=%u allocation_bytes=%u "
+    std::printf("[%s_READY] socket=%s device=%u slots=%u tensor_bytes=%u allocation_bytes=%u "
                 "input_memory=htp_shared_memhandle\n",
-                options.socket_path.c_str(), options.device, kSlotCount, kTensorBytes,
+                kTag, options.socket_path.c_str(), options.device, kSlotCount, kTensorBytes,
                 allocation_bytes);
     std::fflush(stdout);
 
@@ -425,7 +386,7 @@ int main(int argc, char** argv) {
         Run(ParseOptions(argc, argv));
         return 0;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "[ADAFACE_ERROR] %s\n", error.what());
+        std::fprintf(stderr, "[%s_ERROR] %s\n", kTag, error.what());
         return 1;
     }
 }

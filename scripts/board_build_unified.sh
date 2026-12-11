@@ -61,6 +61,15 @@ if [ "${PIPESTATUS[0]}" -ne 0 ]; then
 fi
 [ -x "$AIBOX_ROOT/build_unified/aibox_adaface_worker" ] || { echo MISSING_ADAFACE_WORKER; exit 21; }
 
+echo "== build aibox_osnet_worker =="
+cmake --build "$AIBOX_ROOT/build_unified" -j"$NPROC" --target aibox_osnet_worker \
+  2>&1 | tee "$OUT/make_osnet_worker.log"
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+  echo MAKE_OSNET_WORKER_FAIL
+  exit 21
+fi
+[ -x "$AIBOX_ROOT/build_unified/aibox_osnet_worker" ] || { echo MISSING_OSNET_WORKER; exit 21; }
+
 echo "== build aibox_siglip_scene =="
 cmake --build "$AIBOX_ROOT/build_unified" -j"$NPROC" --target aibox_siglip_scene \
   2>&1 | tee "$OUT/make_siglip_scene.log"

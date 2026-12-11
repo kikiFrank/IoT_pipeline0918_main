@@ -28,21 +28,27 @@ SCORE = "[SIGLIP_SCENE_SCORE] "
 TERMINAL = {"passed", "stopped", "failed"}
 STOP_SECONDS = 25
 READY_MARKERS = {"cnn": "[PIPELINE_READY] state=PLAYING",
-                 "siglip2": "[SIGLIP_SCENE_TEXT_READY]", "adaface": "[ADAFACE_READY]"}
-ADAFACE_DEFAULTS = {
-    "model": "data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin",
-    "binary": "build_unified/aibox_adaface_worker",
-    "slots": 14,
-    "sample_interval_ms": 200,
-    "device_id": 0,
+                 "siglip2": "[SIGLIP_SCENE_TEXT_READY]", "adaface": "[ADAFACE_READY]",
+                 "osnet": "[OSNET_READY]"}
+EMBEDDING_DEFAULTS = {
+    "adaface": {
+        "model": "data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin",
+        "binary": "build_unified/aibox_adaface_worker",
+    },
+    "osnet": {
+        "model": "data/models/reid/osnet_w8a16_qcs9075_nhwc.bin",
+        "binary": "build_unified/aibox_osnet_worker",
+    },
 }
-ADAFACE_SOCKET_ENV = "AIBOX_ADAFACE_SOCKET"
-ADAFACE_SAMPLE_ENV = "AIBOX_ADAFACE_SAMPLE_MS"
-ADAFACE_TRACE_ENV = "AIBOX_ADAFACE_TRACE_RESULTS"
-ADAFACE_SOCKET_DIRECTORY_PREFIX = "aibox-adaface-"
-ADAFACE_SOCKET_NAME = "worker.sock"
-ADAFACE_MAX_RETRY_SECONDS = 30
-
+EMBEDDING_SOCKET_NAME = "worker.sock"
+MAX_EMBEDDING_RETRY_SECONDS = 30
+OSNET_POLICY = {
+    "similarity": (float, 0.80, 0, 1),
+    "new_person_ceiling": (float, 0.70, 0, 1),
+    "margin": (float, 0.06, 0, 1),
+    "gallery_ttl_seconds": (int, 120, 1, 86400),
+    "gallery_capacity": (int, 256, 1, 4096),
+}
 
 def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
@@ -54,38 +60,62 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def adaface_config(config):
-    settings = config.get("adaface", {})
+def embedding_config(config, name):
+    settings = config.get(name, {})
     if not isinstance(settings, dict):
-        raise ValueError("AdaFace configuration must be a mapping")
+        raise ValueError(f"{name} configuration must be a mapping")
     enabled = str(settings.get("enabled", "0")).lower()
     if enabled in ("0", "false"):
         return None
     if enabled not in ("1", "true"):
-        raise ValueError("AdaFace enabled must be 0 or 1")
-    settings = {**ADAFACE_DEFAULTS, **settings}
-    for key in ("slots", "sample_interval_ms", "device_id"):
+        raise ValueError(f"{name} enabled must be 0 or 1")
+    defaults = {**EMBEDDING_DEFAULTS[name], "slots": 14, "sample_interval_ms": 200, "device_id": 0}
+    mode = settings.get("mode", "worker") if name == "adaface" else "worker"
+    if mode not in ("worker", "in_process"):
+        raise ValueError("AdaFace mode must be worker or in_process")
+    if mode == "in_process":
+        del defaults["slots"]
+        del defaults["binary"]
+    settings = {**defaults, **settings}
+    for key in ("slots", "sample_interval_ms", "device_id") if mode == "worker" else ("sample_interval_ms", "device_id"):
         try:
             settings[key] = int(str(settings[key]))
         except ValueError:
-            raise ValueError(f"AdaFace {key} must be an integer") from None
-    if settings["slots"] != 14:
-        raise ValueError("AdaFace requires 14 slots")
+            raise ValueError(f"{name} {key} must be an integer") from None
+    if mode == "worker" and settings["slots"] != 14:
+        raise ValueError(f"{name} requires 14 slots")
     if not 1 <= settings["sample_interval_ms"] <= 60_000:
-        raise ValueError("AdaFace sample_interval_ms must be between 1 and 60000")
+        raise ValueError(f"{name} sample_interval_ms must be between 1 and 60000")
     if not 0 <= settings["device_id"] <= 0xFFFFFFFF:
-        raise ValueError("AdaFace device_id must be an unsigned 32-bit integer")
-    for key in ("model", "binary"):
+        raise ValueError(f"{name} device_id must be an unsigned 32-bit integer")
+    for key in ("model", "binary") if mode == "worker" else ("model",):
         if not isinstance(settings[key], str) or not settings[key].strip():
-            raise ValueError(f"AdaFace {key} must be a path")
-    return {key: settings[key] for key in ADAFACE_DEFAULTS}
+            raise ValueError(f"{name} {key} must be a path")
+    result = {key: settings[key] for key in defaults}
+    if name == "adaface":
+        result["mode"] = mode
+    if name == "osnet":
+        for key, (kind, default, low, high) in OSNET_POLICY.items():
+            try:
+                value = kind(str(settings.get(key, default)))
+            except ValueError:
+                raise ValueError(f"osnet {key} must be a number") from None
+            if not low <= value <= high:
+                raise ValueError(f"osnet {key} must be between {low} and {high}")
+            result[key] = value
+        if result["new_person_ceiling"] > result["similarity"]:
+            raise ValueError("osnet new_person_ceiling must not exceed similarity")
+    return result
 
 
 def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
     cnn = config["cnn"]
-    if adaface_config(config) and "face" not in cnn:
+    if "htp_device_id" in config["siglip2"] and str(config["siglip2"]["htp_device_id"]) not in ("0", "1"):
+        raise ValueError("SigLIP2 htp_device_id must be 0 or 1")
+    if embedding_config(config, "adaface") and "face" not in cnn:
         raise ValueError("AdaFace requires face detection")
+    embedding_config(config, "osnet")
     if "face" in cnn:
         face = cnn["settings"]["face"]
         model = cnn["face"]["model"]
@@ -230,6 +260,7 @@ def render(config, run):
                if camera_id in frame_sockets else {"rtsp_url": row["source"]}),
             "nats_url": runtime["nats_url"],
             "media_dir": str(ROOT / runtime["media_dir"] / "siglip2"),
+            **({"htp_device_id": int(siglip["htp_device_id"])} if "htp_device_id" in siglip else {}),
             "roi_xyxy": pairs[0]["roi_xyxy"],
             **{key: os.path.relpath(ROOT / siglip[key], native) for key in ("image_encoder", "text_encoder")},
             "scenes": [
@@ -335,11 +366,21 @@ def render(config, run):
             workers.insert(0, cnn_worker)
         else:
             workers.append(cnn_worker)
-        if settings := adaface_config(config):
-            workers.append({"name": "adaface", "expected": [],
+        for name in EMBEDDING_DEFAULTS:
+            if not (settings := embedding_config(config, name)):
+                continue
+            if name == "adaface" and settings["mode"] == "in_process":
+                cnn_worker["adaface_inline"] = {
+                    "AIBOX_ADAFACE_INLINE_MODEL": str(ROOT / settings["model"]),
+                    "AIBOX_ADAFACE_INLINE_DEVICE": str(settings["device_id"]),
+                    "AIBOX_ADAFACE_INLINE_SAMPLE_MS": str(settings["sample_interval_ms"]),
+                }
+                continue
+            workers.append({"name": name, "expected": [],
                             "argv": [str(ROOT / settings["binary"]), "--model", str(ROOT / settings["model"]),
                                      "--slots", str(settings["slots"]), "--device", str(settings["device_id"])],
-                            "sample_interval_ms": settings["sample_interval_ms"]})
+                            "sample_interval_ms": settings["sample_interval_ms"],
+                            "policy": {key: settings[key] for key in OSNET_POLICY} if name == "osnet" else {}})
     (native / "rule_engine.fragment.toml").write_text(rule_fragment(config), encoding="utf-8")
     return workers
 
@@ -416,7 +457,7 @@ class Worker:
         self.reconnects = 0
         self.disabled = set()
         self.log = run / f"{self.name}.log"
-        with self.log.open("ab" if self.name == "adaface" else "wb") as output:
+        with self.log.open("ab" if self.name in EMBEDDING_DEFAULTS else "wb") as output:
             self.offset = output.tell()
             self.process = subprocess.Popen(spec["argv"], stdin=subprocess.DEVNULL,
                                             stdout=output, stderr=subprocess.STDOUT,
@@ -430,7 +471,7 @@ class Worker:
     def poll(self):
         if self.process.poll() is not None:
             raise RuntimeError(f"{self.name} exited with {self.process.returncode}; see {self.log}")
-        if self.name == "adaface" and self.ready:
+        if self.name in EMBEDDING_DEFAULTS and self.ready:
             return
         ready_marker = READY_MARKERS[self.name]
         with self.log.open("rb") as reader:
@@ -442,7 +483,7 @@ class Worker:
                 line = raw_line.decode(errors="replace")
                 if ready_marker in line:
                     self.ready = True
-                if self.name == "adaface":
+                if self.name in EMBEDDING_DEFAULTS:
                     continue
                 if match := re.search(r"\[(RTSP_INPUT_DISABLED|SIGLIP_SCENE_DISABLED)\] camera=(\S+)", line):
                     self.disabled.add(match[2])
@@ -484,27 +525,101 @@ def stop_workers(workers):
     return [owner["pid"] for owner in forced]
 
 
-def cleanup_adaface(state):
-    adaface = state.get("adaface")
-    if not adaface or alive(adaface.get("owner")):
-        return
-    adaface["status"] = "stopped"
-    if not adaface.get("socket"):
-        return
-    path = Path(adaface["socket"])
-    directory = path.parent
-    if (directory.parent != Path("/tmp") or not directory.name.startswith(ADAFACE_SOCKET_DIRECTORY_PREFIX)
-            or path.name != ADAFACE_SOCKET_NAME):
-        return
-    try:
-        info = directory.lstat()
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
-            path.unlink(missing_ok=True)
-            directory.rmdir()
-    except FileNotFoundError:
-        pass
-    except OSError as error:
-        print(f"AdaFace socket cleanup failed: {error}", file=sys.stderr, flush=True)
+def cleanup_embeddings(state):
+    for name in EMBEDDING_DEFAULTS:
+        record = state.get(name)
+        if not record or alive(record.get("owner")):
+            continue
+        record["status"] = "stopped"
+        if not record.get("socket"):
+            continue
+        path = Path(record["socket"])
+        directory = path.parent
+        if (directory.parent != Path("/tmp") or not directory.name.startswith(f"aibox-{name}-")
+                or path.name != EMBEDDING_SOCKET_NAME):
+            continue
+        try:
+            info = directory.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
+                path.unlink(missing_ok=True)
+                directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            print(f"{name} socket cleanup failed: {error}", file=sys.stderr, flush=True)
+
+
+class OptionalEmbedding:
+    def __init__(self, run, spec, state, environment, state_file):
+        self.name = spec["name"]
+        self.run = run
+        self.spec = spec
+        self.state = state
+        self.environment = environment
+        self.state_file = state_file
+        self.record = state[self.name] = {"status": "starting", "restarts": 0}
+        self.worker = None
+        self.socket = None
+        self.retry_at = 0.0
+        self.retry_delay = 1.0
+        self.ready_since = None
+        try:
+            directory = Path(tempfile.mkdtemp(prefix=f"aibox-{self.name}-", dir="/tmp"))
+        except OSError as error:
+            self.record.update(status="unavailable", error=str(error))
+        else:
+            self.socket = directory / EMBEDDING_SOCKET_NAME
+            self.record["socket"] = str(self.socket)
+
+    def retry(self, error, now):
+        if self.ready_since is not None and now - self.ready_since >= MAX_EMBEDDING_RETRY_SECONDS:
+            self.retry_delay = 1.0
+        self.ready_since = None
+        self.retry_at = now + self.retry_delay
+        self.retry_delay = min(self.retry_delay * 2, MAX_EMBEDDING_RETRY_SECONDS)
+        self.record.update(status="retrying", error=str(error))
+        write_json(self.state_file, self.state)
+
+    def poll(self):
+        if self.socket is None:
+            return
+        now = time.monotonic()
+        if self.worker is None:
+            if now < self.retry_at:
+                return
+            if self.retry_at:
+                self.record["restarts"] += 1
+            argv = self.spec["argv"]
+            spec = {**self.spec, "argv": [argv[0], "--socket", str(self.socket), *argv[1:]]}
+            try:
+                self.socket.unlink(missing_ok=True)
+                self.worker = Worker(self.run, spec, self.environment)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.retry(error, now)
+            else:
+                self.state["workers"].append(self.worker.owner)
+                self.record.update(status="starting", owner=self.worker.owner)
+                self.record.pop("error", None)
+                write_json(self.state_file, self.state)
+            return
+
+        try:
+            self.worker.poll()
+        except RuntimeError as error:
+            self.state["workers"].remove(self.worker.owner)
+            self.record.pop("owner", None)
+            self.worker = None
+            self.retry(error, now)
+        except OSError as error:
+            if self.record.get("error") != str(error):
+                self.record["error"] = str(error)
+                write_json(self.state_file, self.state)
+        else:
+            if self.worker.ready and self.record["status"] != "ready":
+                self.ready_since = now
+                self.record["status"] = "ready"
+                self.record.pop("error", None)
+                write_json(self.state_file, self.state)
 
 
 def worker_ready(worker, policy, disabled):
@@ -523,16 +638,18 @@ def serve(run, interrupt=None, environment=None):
     state = {"status": "starting", "owner": identity(os.getpid()), "workers": []}
     workers = []
     stopping = False
-    adaface_spec = next((spec for spec in specs if spec["name"] == "adaface"), None)
-    adaface_worker = None
-    adaface_socket = None
-    adaface_retry_at = 0.0
-    adaface_retry_delay = 1.0
-    adaface_ready_since = None
+    embeddings = []
     environment = dict(os.environ if environment is None else environment)
-    environment.pop(ADAFACE_SOCKET_ENV, None)
-    environment.pop(ADAFACE_SAMPLE_ENV, None)
-    adaface_trace = environment.pop(ADAFACE_TRACE_ENV, None)
+    for key in ("MODEL", "DEVICE", "SAMPLE_MS"):
+        environment.pop(f"AIBOX_ADAFACE_INLINE_{key}", None)
+    cnn_trace = {}
+    for name in EMBEDDING_DEFAULTS:
+        prefix = f"AIBOX_{name.upper()}"
+        environment.pop(f"{prefix}_SOCKET", None)
+        environment.pop(f"{prefix}_SAMPLE_MS", None)
+        key = f"{prefix}_TRACE_RESULTS"
+        if key in environment:
+            cnn_trace[key] = environment.pop(key)
     disabled_file = policy.get("disabled_file")
     disabled_path = Path(disabled_file) if disabled_file else None
     disabled = disabled_cameras(disabled_path)
@@ -545,59 +662,6 @@ def serve(run, interrupt=None, environment=None):
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
     write_json(state_file, state)
-
-    def retry_adaface(error, now):
-        nonlocal adaface_retry_at, adaface_retry_delay, adaface_ready_since
-        if adaface_ready_since is not None and now - adaface_ready_since >= ADAFACE_MAX_RETRY_SECONDS:
-            adaface_retry_delay = 1.0
-        adaface_ready_since = None
-        adaface_retry_at = now + adaface_retry_delay
-        adaface_retry_delay = min(adaface_retry_delay * 2, ADAFACE_MAX_RETRY_SECONDS)
-        state["adaface"].update(status="retrying", error=str(error))
-        write_json(state_file, state)
-
-    def poll_adaface():
-        nonlocal adaface_worker, adaface_ready_since
-        if adaface_socket is None:
-            return
-        now = time.monotonic()
-        status = state["adaface"]
-        if adaface_worker is None:
-            if now < adaface_retry_at:
-                return
-            if adaface_retry_at:
-                status["restarts"] += 1
-            argv = adaface_spec["argv"]
-            spec = {**adaface_spec, "argv": [argv[0], "--socket", str(adaface_socket), *argv[1:]]}
-            try:
-                adaface_socket.unlink(missing_ok=True)
-                adaface_worker = Worker(run, spec, environment)
-            except (OSError, RuntimeError, ValueError) as error:
-                retry_adaface(error, now)
-            else:
-                state["workers"].append(adaface_worker.owner)
-                status.update(status="starting", owner=adaface_worker.owner)
-                status.pop("error", None)
-                write_json(state_file, state)
-            return
-
-        try:
-            adaface_worker.poll()
-        except RuntimeError as error:
-            state["workers"].remove(adaface_worker.owner)
-            status.pop("owner", None)
-            adaface_worker = None
-            retry_adaface(error, now)
-        except OSError as error:
-            if status.get("error") != str(error):
-                status["error"] = str(error)
-                write_json(state_file, state)
-        else:
-            if adaface_worker.ready and status["status"] != "ready":
-                adaface_ready_since = now
-                status.update(status="ready")
-                status.pop("error", None)
-                write_json(state_file, state)
 
     def poll_all():
         nonlocal disabled
@@ -613,7 +677,8 @@ def serve(run, interrupt=None, environment=None):
             worker.poll()
         if interrupt is not None and interrupt():
             raise InterruptedError
-        poll_adaface()
+        for embedding in embeddings:
+            embedding.poll()
 
     def stale():
         return [key for worker in workers for key in worker.missing(
@@ -629,26 +694,27 @@ def serve(run, interrupt=None, environment=None):
         return worker_ready(worker, policy, disabled)
 
     try:
-        if adaface_spec is not None:
-            state["adaface"] = {"status": "starting", "restarts": 0}
-            try:
-                directory = Path(tempfile.mkdtemp(prefix=ADAFACE_SOCKET_DIRECTORY_PREFIX, dir="/tmp"))
-            except OSError as error:
-                state["adaface"].update(status="unavailable", error=str(error))
-            else:
-                adaface_socket = directory / ADAFACE_SOCKET_NAME
-                state["adaface"]["socket"] = str(adaface_socket)
-            write_json(state_file, state)
         for spec in specs:
-            if spec["name"] == "adaface":
+            if spec["name"] in EMBEDDING_DEFAULTS:
+                embeddings.append(OptionalEmbedding(run, spec, state, environment, state_file))
+        cnn_environment = environment.copy()
+        for embedding in embeddings:
+            if embedding.socket is not None:
+                prefix = f"AIBOX_{embedding.name.upper()}"
+                cnn_environment[f"{prefix}_SOCKET"] = str(embedding.socket)
+                cnn_environment[f"{prefix}_SAMPLE_MS"] = str(embedding.spec["sample_interval_ms"])
+                for key, value in embedding.spec.get("policy", {}).items():
+                    cnn_environment[f"{prefix}_{key.upper()}"] = str(value)
+                key = f"{prefix}_TRACE_RESULTS"
+                if key in cnn_trace:
+                    cnn_environment[key] = cnn_trace[key]
+        write_json(state_file, state)
+        for spec in specs:
+            if spec["name"] in EMBEDDING_DEFAULTS:
                 continue
             poll_all()
-            worker_environment = environment
-            if spec["name"] == "cnn" and adaface_socket is not None:
-                worker_environment = {**environment, ADAFACE_SOCKET_ENV: str(adaface_socket),
-                                      ADAFACE_SAMPLE_ENV: str(adaface_spec["sample_interval_ms"])}
-                if adaface_trace is not None:
-                    worker_environment[ADAFACE_TRACE_ENV] = adaface_trace
+            worker_environment = ({**cnn_environment, **spec.get("adaface_inline", {})}
+                                  if spec["name"] == "cnn" else environment)
             worker = Worker(run, spec, worker_environment)
             workers.append(worker)
             state["workers"].append(worker.owner)
@@ -702,9 +768,10 @@ def serve(run, interrupt=None, environment=None):
             state.update(status="failed", error=str(error))
         for worker in workers:
             worker.process.poll()
-        if adaface_worker is not None:
-            adaface_worker.process.poll()
-        cleanup_adaface(state)
+        for embedding in embeddings:
+            if embedding.worker is not None:
+                embedding.worker.process.poll()
+        cleanup_embeddings(state)
         write_json(state_file, state)
     return state["status"]
 
@@ -772,7 +839,7 @@ def ensure_available(directory):
         state = snapshot(previous)
         if alive(state.get("owner")) or any(alive(item) for item in state.get("workers", [])):
             raise RuntimeError(f"Existing owned run: {previous}")
-        cleanup_adaface(state)
+        cleanup_embeddings(state)
 
 
 def prepare_run(config, verification=0, foreground=False):
@@ -788,10 +855,6 @@ def prepare_run(config, verification=0, foreground=False):
     environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
                    "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
                    "GST_REGISTRY": str(run / "gst-registry.bin")}
-    environment.pop(ADAFACE_SOCKET_ENV, None)
-    environment.pop(ADAFACE_SAMPLE_ENV, None)
-    if not any(spec["name"] == "adaface" for spec in specs):
-        environment.pop(ADAFACE_TRACE_ENV, None)
     if disabled_file:
         environment["AIBOX_PIPELINE_DISABLED_CAMERAS"] = disabled_file
     vendor = ROOT / "runtime_vendor_plugins"
@@ -822,7 +885,7 @@ def start_foreground(path):
     version = None
     pending = None
     inputs = []
-    adaface = None
+    embedding_settings = {}
     checked_at = 0
 
     def interrupted():
@@ -850,7 +913,9 @@ def start_foreground(path):
             version = observed
             return False
         version = observed
-        if worker_inputs(desired) == inputs and adaface_config(desired) == adaface:
+        if worker_inputs(desired) == inputs and {
+                name: embedding_config(desired, name) for name in EMBEDDING_DEFAULTS
+        } == embedding_settings:
             return False
         pending = desired
         return True
@@ -867,7 +932,7 @@ def start_foreground(path):
                 break
             config, pending = pending, None
             inputs = worker_inputs(config)
-            adaface = adaface_config(config)
+            embedding_settings = {name: embedding_config(config, name) for name in EMBEDDING_DEFAULTS}
             if not inputs:
                 write_json(state_file, {"owner": owner, "status": "waiting_config"})
                 print("Pipeline waiting for committed camera configuration", flush=True)
@@ -937,7 +1002,7 @@ def stop(config):
             wait_until(lambda: not alive(owner), STOP_SECONDS + 8, "Supervisor did not exit")
         state = snapshot(run)
         forced = stop_workers(state.get("workers", []))
-        cleanup_adaface(state)
+        cleanup_embeddings(state)
         if forced:
             state.update(status="failed", forced_pids=forced)
             write_json(run / "state.json", state)

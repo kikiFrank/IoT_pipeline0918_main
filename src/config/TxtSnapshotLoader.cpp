@@ -430,6 +430,11 @@ Status TxtSnapshotLoader::ParseModel(const IniSection& sec, ModelConfig* cfg) co
   cfg->config_path     = GetEntryVal(sec, "config_path");
   cfg->element         = GetEntryVal(sec, "element");
   cfg->batch           = ParseInt(GetEntryVal(sec, "batch"), 1);
+  if (const auto* device = GetEntryPtr(sec, "htp_device_id")) {
+    if (!ParseIntStrict(*device, &cfg->htp_device_id) ||
+        cfg->htp_device_id < 0 || cfg->htp_device_id > 1)
+      return Status::Error("INVALID_HTP_DEVICE", cfg->model_id + ": htp_device_id must be 0 or 1");
+  }
   return Status::Ok();
 }
 
@@ -667,7 +672,8 @@ Result<SnapshotConfig> TxtSnapshotLoader::Load(const FilePath& snapshot_path) co
   for (auto& s : ini.sections) {
     if (s.name == "model") {
       ModelConfig mc;
-      ParseModel(s, &mc);
+      const auto result = ParseModel(s, &mc);
+      if (!result.ok) return {result, SnapshotConfig{}};
       config.models.push_back(std::move(mc));
       cur_model = &config.models.back();
     } else if (s.name == "input" && cur_model) {

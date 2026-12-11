@@ -85,6 +85,11 @@ class ResultStore {
     entries_.clear();
   }
 
+  bool current_epoch(std::uint64_t caps_gen, std::uint64_t stream_gen) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return caps_gen == epoch_caps_gen_ && stream_gen == epoch_stream_gen_;
+  }
+
   std::uint64_t epoch_caps_gen() const {
     std::lock_guard<std::mutex> lk(mtx_);
     return epoch_caps_gen_;

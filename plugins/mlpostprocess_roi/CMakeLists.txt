@@ -246,6 +246,7 @@ function(add_yolox1121_module name definition)
   install(TARGETS ${name} LIBRARY DESTINATION ${GST_ML_MODULES_DIR_LOCAL})
 endfunction()
 add_yolox1121_module(ml-postprocess-yolox-ppe-gesture1121 AIBOX_YOLOX_PPE_GESTURE1121)
+add_yolox1121_module(ml-postprocess-yolox-ppe-head1210 AIBOX_YOLOX_PPE_HEAD1210)
 add_yolox1121_module(ml-postprocess-yolox-light1121 AIBOX_YOLOX_LIGHT1121)
 
 add_library(${YOLO26_MODULE} SHARED

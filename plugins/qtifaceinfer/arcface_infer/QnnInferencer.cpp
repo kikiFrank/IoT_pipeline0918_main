@@ -153,7 +153,7 @@ static bool load_symbol(void** method, void* handle, const char* name) {
     return true;
 }
 
-static uint32_t tensor_element_count(Qnn_Tensor_t* tensor) {
+static uint32_t tensor_element_count(const Qnn_Tensor_t* tensor) {
     uint32_t count = 1;
     for (uint32_t d = 0; d < QNN_TENSOR_RANK(tensor); d++)
         count *= QNN_TENSOR_DIMENSION(tensor, d);
@@ -399,6 +399,8 @@ struct QnnInferencer::Impl {
                             device_id, static_cast<unsigned long>(QNN_GET_ERROR_CODE(create_status)));
                     return false;
                 }
+                if (create_status == QNN_SUCCESS && device)
+                    fprintf(stderr, LOG_TAG "deviceCreate OK deviceId=%u\n", device_id);
             }
         } else if (dev_status != QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE) {
             fprintf(stderr, LOG_TAG "deviceGetPlatformInfo failed (non-fatal)\n");
@@ -566,10 +568,9 @@ struct QnnInferencer::Impl {
     }
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
-    bool IsAdaFaceSharedInputCompatible() const {
+    bool IsNativeFaceInputCompatible() const {
         const auto& graph = *graph_infos[0];
-        if (!interface.memRegister || !interface.memDeRegister ||
-            graph.numInputTensors != 1 || graph.numOutputTensors != 1 ||
+        if (graph.numInputTensors != 1 || graph.numOutputTensors != 1 ||
             !graph.inputTensors || !graph.outputTensors ||
             !QNN_TENSOR_VERSION_SUPPORTED(graph.inputTensors) ||
             !QNN_TENSOR_VERSION_SUPPORTED(graph.outputTensors)) {
@@ -578,12 +579,22 @@ struct QnnInferencer::Impl {
         const auto& input = QNN_GET_TENSOR(graph.inputTensors);
         const auto& quant = input.quantizeParams;
         const auto& output = QNN_GET_TENSOR(graph.outputTensors);
-        // The OpenCL kernel writes this cached model's BGR NHWC U16 encoding.
+#ifdef AIBOX_OSNET_WORKER
+        constexpr uint32_t kHeight = 256;
+        constexpr uint32_t kWidth = 128;
+        constexpr float kInputQuantScale = 1.5259021893143654e-05f;
+        constexpr int32_t kInputQuantOffset = 0;
+        if (output.rank != 2 || !output.dimensions || output.dimensions[0] != 1 ||
+            output.dimensions[1] != 512) return false;
+#else
+        constexpr uint32_t kHeight = 112;
+        constexpr uint32_t kWidth = 112;
         constexpr float kInputQuantScale = 3.051804378628731e-05f;
         constexpr int32_t kInputQuantOffset = -32768;
+#endif
         return input.rank == 4 && input.dimensions &&
-               input.dimensions[0] == 1 && input.dimensions[1] == 112 &&
-               input.dimensions[2] == 112 && input.dimensions[3] == 3 &&
+               input.dimensions[0] == 1 && input.dimensions[1] == kHeight &&
+               input.dimensions[2] == kWidth && input.dimensions[3] == 3 &&
                input.dataType == QNN_DATATYPE_UFIXED_POINT_16 &&
                quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
                quant.scaleOffsetEncoding.scale == kInputQuantScale &&
@@ -658,8 +669,9 @@ bool QnnInferencer::Init(const std::string& backend_path,
     fprintf(stderr, LOG_TAG "Phase C (LoadCachedGraphs) OK\n");
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
-    if (adaface_shared_input && !impl_->IsAdaFaceSharedInputCompatible()) {
-        fprintf(stderr, LOG_TAG "Model or backend is incompatible with AdaFace shared input\n");
+    if (adaface_shared_input && (!impl_->interface.memRegister || !impl_->interface.memDeRegister ||
+                                !impl_->IsNativeFaceInputCompatible())) {
+        fprintf(stderr, LOG_TAG "Model or backend is incompatible with the configured shared input\n");
         Destroy(); return false;
     }
 #endif
@@ -690,13 +702,28 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
 }
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+bool QnnInferencer::IsNativeFaceInputCompatible() const {
+    return initialized_ && impl_ && impl_->IsNativeFaceInputCompatible();
+}
+
+bool QnnInferencer::ExecuteNativeInput(void* data, size_t bytes) {
+    if (!initialized_ || !impl_ || !data || bytes != impl_->input_buf.size()) return false;
+    auto input = impl_->graph_infos[0]->inputTensors[0];
+    QNN_GET_TENSOR(&input).memType = QNN_TENSORMEMTYPE_RAW;
+    QNN_TENSOR_CLIENTBUF(&input).data = data;
+    QNN_TENSOR_CLIENTBUF(&input).dataSize = static_cast<uint32_t>(bytes);
+    return impl_->ExecuteGraph(&input, stage_cb_);
+}
+
 bool QnnInferencer::RegisterSharedInputs(const int* fds, std::size_t count,
                                          uint32_t allocation_bytes) {
     if (!initialized_ || !impl_->input_buf.empty() || !impl_->shared_inputs.empty() ||
-        !fds || count != aibox::adaface::kSlotCount ||
-        allocation_bytes < aibox::adaface::kTensorBytes) {
+        !fds || count != aibox::adaface::kSlotCount) {
         return false;
     }
+    const auto* tensor = impl_->graph_infos[0]->inputTensors;
+    if (allocation_bytes < tensor_element_count(tensor) *
+                           qnn_datatype_size(QNN_TENSOR_DATA_TYPE(tensor))) return false;
 
     impl_->shared_inputs.reserve(count);
     const auto& input = QNN_GET_TENSOR(impl_->graph_infos[0]->inputTensors);

@@ -76,6 +76,7 @@ class ResultAggregator {
   struct CameraQueue {
     std::deque<AggregatedResult> q;
     CameraStats                  stats;
+    std::chrono::steady_clock::time_point last_progress_log;
     bool                         enabled = true;
   };
 

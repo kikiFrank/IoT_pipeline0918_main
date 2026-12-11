@@ -1,0 +1,5 @@
+#pragma once
+
+static constexpr char kOsNetKernelSource[] = R"OSNET(
+@OSNET_KERNEL_SOURCE@
+)OSNET";

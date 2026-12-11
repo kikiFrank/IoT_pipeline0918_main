@@ -1,6 +1,6 @@
 [algorithm]
 code=ppe_gesture1121
-name=YOLOX-S ppe_gesture1121 W8A16
+name=YOLOX-S PPE Head 1210 W8A16
 type=single
 output_type=detection
 stage_count=1
@@ -9,7 +9,7 @@ then=light1121
 [grouping]
 group_by=algorithm_signature
 time_mux_enabled=1
-max_mux_group_size=4
+max_mux_group_size=12
 batch=1
 
 [stage.1]
@@ -19,8 +19,8 @@ role=detector
 model_id=yolox_s_ppe_w8a16
 input_source=frame
 input_crop=full
-preprocess=yolox1121_letterbox_top_left
-postprocess=yolox1121_decoded
+preprocess=yolox1210_letterbox_center
+postprocess=yolox1210_decoded
 class_filter=
 attach_metadata=1
 metadata_key=ppe_detect
@@ -29,7 +29,7 @@ metadata_key=ppe_detect
 converter=qtimlvconverter
 inference=qtimlqnn
 postprocess=qtimlpostprocess_roi
-postprocess_module=yolox-ppe-gesture1121
+postprocess_module=yolox-ppe-head1210
 output_caps=text/x-raw,format=utf8
 
 [sink]

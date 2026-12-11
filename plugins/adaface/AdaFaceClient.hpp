@@ -15,14 +15,14 @@ public:
     // finish reading the frame and writing the tensor.
     using Writer = std::function<TensorWrite(uint64_t session, uint32_t slot, int fd, uint32_t bytes)>;
 
-    static AdaFaceClient* Get();
+    static AdaFaceClient* Get(Model model = Model::AdaFace);
     ~AdaFaceClient();
 
     void Submit(std::string_view camera, uint64_t frame, uint64_t pts,
                 int64_t sample_us, uint32_t face, Writer writer, ResultCallback result);
 
 private:
-    AdaFaceClient(const char* socket, int interval_ms);
+    AdaFaceClient(const char* socket, int interval_ms, Model model);
     struct State;
     std::unique_ptr<State> state_;
 };

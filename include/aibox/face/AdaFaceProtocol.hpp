@@ -9,6 +9,9 @@ namespace aibox::adaface {
 inline constexpr uint32_t kMagic = 0x41444131;
 inline constexpr uint32_t kSlotCount = 14;
 inline constexpr uint32_t kTensorBytes = 112 * 112 * 3 * sizeof(uint16_t);
+inline constexpr uint32_t kOsNetMagic = 0x4f534e31;
+inline constexpr uint32_t kOsNetTensorBytes = 256 * 128 * 3 * sizeof(uint16_t);
+enum class Model { AdaFace, OsNet };
 inline constexpr uint32_t kFeatureSize = 512;
 inline constexpr uint32_t kCameraIdSize = 64;
 inline constexpr int kSampleIntervalMs = 200;
@@ -31,7 +34,7 @@ struct Request {
     uint64_t pts_ns = 0;
     int64_t sample_mono_us = 0;
     uint32_t slot_id = 0;
-    uint32_t face_index = 0;
+    uint32_t face_index = 0;  // Face index for AdaFace, local track ID for OSNet.
     char camera_id[kCameraIdSize]{};
 };
 

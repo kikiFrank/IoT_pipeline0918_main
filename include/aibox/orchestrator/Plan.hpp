@@ -180,6 +180,7 @@ struct StagePlan {
   FilePath    model_path;
   FilePath    labels_path;
   int         model_batch = 1;
+  int         htp_device_id = -1;
 
   InputSourceType input_source_type = InputSourceType::kFrame;
   StageId         input_source_stage_id;
@@ -315,6 +316,7 @@ struct FacePlan {
   std::string element          = "qtifaceinfer";   // GStreamer factory name
   FilePath    model_path;        // resolved absolute path to .bin
   FilePath    config_path;       // resolved absolute path to face_config.json
+  int         htp_device_id    = -1;
   float       conf_threshold   = 0.5f;
   float       nms_threshold    = 0.4f;
   std::string draw             = "mask_white";

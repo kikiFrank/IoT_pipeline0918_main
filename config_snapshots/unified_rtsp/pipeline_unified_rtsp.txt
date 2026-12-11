@@ -28,7 +28,7 @@ caps_mode=canonical_raw
 group_caps=video/x-raw,format=NV12,width=1920,height=1080,interlace-mode=progressive
 enabled=1
 plugin=aiboxtimemux
-max_group_size=4
+max_group_size=6
 wait_timeout_ms=200
 drop_policy=latest
 pad_mode=request
@@ -58,8 +58,7 @@ decoder=v4l2h265dec
 output_caps=video/x-raw,format=NV12
 
 [streams]
-# TimeMux groups each algorithm in include order. For Light, list the four
-# Light-only cameras before the four with SigLIP2 scenes.
+# All camera slots share the PPE and Light chain. SigLIP2 scenes are set per stream.
 include=streams/cam-005.txt
 include=streams/cam-006.txt
 include=streams/cam-010.txt
@@ -88,12 +87,24 @@ draw=blur
 include=models/scrfd_m_w16a16.txt
 
 [adaface]
-enabled=0
+enabled=1
+mode=in_process
 model=data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin
-binary=build_unified/aibox_adaface_worker
+sample_interval_ms=200
+device_id=1
+
+[osnet]
+enabled=0
+model=data/models/reid/osnet_w8a16_qcs9075_nhwc.bin
+binary=build_unified/aibox_osnet_worker
 slots=14
 sample_interval_ms=200
-device_id=0
+device_id=1
+similarity=0.80
+new_person_ceiling=0.70
+margin=0.06
+gallery_ttl_seconds=120
+gallery_capacity=256
 
 [siglip2]
 include=models/siglip2.txt

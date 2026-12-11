@@ -158,16 +158,18 @@ SceneConfig LoadScene(const std::filesystem::path& path, const std::string& cont
   }
 
   // Text encoding finishes before the image pipeline starts on the same HTP.
-  const bool has_secondary_htp = std::filesystem::exists("/dev/fastrpc-cdsp1");
-  if (!has_secondary_htp && !std::filesystem::exists("/dev/fastrpc-cdsp"))
-    throw std::runtime_error("scene requires an HTP device");
-  const int htp_device_id = has_secondary_htp ? 1 : 0;
+  const auto htp_device_id = json_object_has_member(root, "htp_device_id")
+      ? siglip::Integer(root, "htp_device_id")
+      : (std::filesystem::exists("/dev/fastrpc-cdsp1") ? 1 : 0);
+  if (htp_device_id < 0 || htp_device_id > 1 ||
+      !std::filesystem::exists(htp_device_id == 1 ? "/dev/fastrpc-cdsp1" : "/dev/fastrpc-cdsp"))
+    throw std::runtime_error("SigLIP2 HTP device unavailable: " + std::to_string(htp_device_id));
   const std::array<WorkerConfig*, 2> encoders{&config.image, &config.text};
   const std::array<const char*, 2> models{"image_encoder", "text_encoder"};
   const std::array<const char*, 2> modules{"siglip2-image", "siglip2-text"};
   for (std::size_t stage = 0; stage < encoders.size(); ++stage) {
     auto& encoder = *encoders[stage];
-    encoder.htp_device_id = htp_device_id;
+    encoder.htp_device_id = static_cast<int>(htp_device_id);
     encoder.backend_library = "/usr/lib/libQnnHtp.so";
     encoder.system_library = "/usr/lib/libQnnSystem.so";
     encoder.postprocess_module = modules[stage];
@@ -203,6 +205,7 @@ std::vector<SceneConfig> LoadScenes(const std::filesystem::path& path) {
       const auto& first = configs.front();
       if (camera.image.model_path != first.image.model_path ||
           camera.text.model_path != first.text.model_path ||
+          camera.image.htp_device_id != first.image.htp_device_id ||
           camera.nats_url != first.nats_url || camera.media_dir != first.media_dir)
         throw std::runtime_error("scene cameras must share encoders, NATS and media directory");
     }

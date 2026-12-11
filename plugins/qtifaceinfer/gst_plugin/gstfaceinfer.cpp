@@ -83,6 +83,12 @@ gst_face_infer_class_init (GstFaceInferClass *klass)
         G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
         G_TYPE_NONE, 1, G_TYPE_POINTER);
 
+    // A metadata-only GstBuffer carrying the detection frame and embedding.
+    // Consumers retain a reference if they use it after this callback.
+    g_signal_new ("adaface-metadata", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__BOXED,
+        G_TYPE_NONE, 1, GST_TYPE_BUFFER);
+
     g_object_class_install_property (gobject_class, PROP_CONFIG_PATH,
         g_param_spec_string ("config-path", "Config Path",
             "Path to face_config.json",

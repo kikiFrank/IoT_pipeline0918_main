@@ -147,13 +147,13 @@ def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
             or any(not row["enabled"] for row in rows)):
         raise ValueError("Expected cam-001 through cam-012, all enabled")
 
+    slots = read_profile_slots(snapshot)
     if mapping is not None:
         if set(mapping) != CAMERA_IDS or set(mapping.values()) != CAMERA_IDS:
             raise ValueError("The camera table must map cam-001..cam-012 onto "
                              "cam-001..cam-012 one-to-one")
         # Camera files already contain the last applied mapping. Resolve the
         # right-hand side against the packaged profiles every time.
-        slots = read_profile_slots(snapshot)
         profiles = {cid: slots[slot] for cid, slot in mapping.items()}
     else:
         by_source = {canonical(row["source"], bridge_map): row for row in config["cameras"].values()}
@@ -198,8 +198,13 @@ def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
         if scenes:
             text = text.rstrip("\n") + "\nscenes=" + ",".join(scenes) + "\n"
         changes[file] = text
-    if any(len(ids) != 4 for ids in groups.values()):
-        raise ValueError(f"Expected three groups of four cameras: {groups}")
+    expected = dict.fromkeys(groups, 0)
+    for profile in slots.values():
+        kind = "scene" if profile.get("scenes") else profile["cnn"]
+        expected[kind] += 1
+    actual = {kind: len(ids) for kind, ids in groups.items()}
+    if actual != expected:
+        raise ValueError(f"Camera profiles do not match the configured slots: expected {expected}, got {actual}")
     order = [*groups["ppe"], *groups["light"], *groups["scene"]]
     includes = "".join(f"include=streams/{cid}.txt\n" for cid in order)
     content = snapshot.read_text(encoding="utf-8")

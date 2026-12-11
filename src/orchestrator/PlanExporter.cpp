@@ -197,6 +197,8 @@ std::string PlanExporter::BuildJson(const ExecutionPlan& plan) const {
     j << "      " << JsonStr("model_batch") << ": " << st.model_batch << ",\n";
     j << "      " << JsonStr("batch_group_id") << ": " << JsonStr(st.batch_group_id) << ",\n";
     j << "      " << JsonStr("model_path") << ": " << JsonStr(st.model_path) << ",\n";
+    if (st.htp_device_id >= 0)
+      j << "      " << JsonStr("htp_device_id") << ": " << st.htp_device_id << ",\n";
 
     j << "      " << JsonStr("roi_expand_ratio") << ": " << st.roi_expand_ratio << ",\n";
     j << "      " << JsonStr("class_filter") << ": [";

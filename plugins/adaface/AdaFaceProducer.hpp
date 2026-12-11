@@ -36,6 +36,11 @@ public:
     // callback, if invoked, runs later on the IPC receiver thread.
     void Submit(cl_command_queue queue, const FrameView& frame,
                 const float (&landmarks)[5][2], uint32_t face_index, ResultCallback callback);
+    TensorWrite WriteTensor(cl_command_queue queue, const FrameView& frame,
+                            const float (&landmarks)[5][2], uint64_t session,
+                            uint32_t slot, int fd, uint32_t bytes);
+    TensorWrite ReadNativeTensor(cl_command_queue queue, const FrameView& frame,
+                                 const float (&landmarks)[5][2], uint16_t* destination);
 
     // Release the GPU context's resources after its detection thread stops.
     void Reset();

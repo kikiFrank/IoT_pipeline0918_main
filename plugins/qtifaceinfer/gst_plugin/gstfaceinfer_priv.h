@@ -10,6 +10,7 @@
 
 #include "gstfaceinfer.h"
 #include "AdaFaceProducer.hpp"
+#include "InlineAdaFace.hpp"
 
 #include "../FaceProcessor.hpp"
 #include "../async/face_worker.hpp"
@@ -57,6 +58,7 @@ struct _GstFaceInferPrivate {
     gint backend_device_id = -1;
     std::unique_ptr<face_infer::FaceProcessor> processor;
     aibox::adaface::Producer adaface_producer;
+    std::shared_ptr<aibox::adaface::InlineAdaFace> adaface_inline;
     std::shared_ptr<GWeakRef> adaface_result_source;
     GstVideoInfo vinfo {};
     gboolean processor_initialized = FALSE;

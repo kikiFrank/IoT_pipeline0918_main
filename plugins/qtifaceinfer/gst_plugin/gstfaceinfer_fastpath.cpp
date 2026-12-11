@@ -60,6 +60,40 @@ gst_face_infer_fail_closed (GstFaceInfer *self, const char *why)
 /* ------------------------------------------------------------------ */
 /* Worker: the ONLY place blocking vendor calls run                    */
 /* ------------------------------------------------------------------ */
+static void
+emit_adaface_metadata (GObject* source, const face_async::TaskRecord& task,
+    GstFaceDetectionEntry face, const aibox::adaface::Result& result)
+{
+    const std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> buffer(
+        gst_buffer_new (), gst_buffer_unref);
+    if (!buffer) return;
+    GST_BUFFER_PTS (buffer.get ()) = task.pts_ns;
+    // The payload carries one face. Its index in SCRFD's original face list
+    // travels in OFFSET so it stays available even when no video is retained.
+    GST_BUFFER_OFFSET (buffer.get ()) = result.request.face_index;
+    if (!gst_buffer_add_aibox_frame_meta (buffer.get (), task.camera_id.c_str (),
+        task.det_frame_id, "", "", 0, task.pts_ns)) return;
+    auto* state = gst_buffer_add_face_result_state_meta (buffer.get ());
+    auto* detections = gst_buffer_add_face_detection_meta (buffer.get ());
+    if (!state || !detections) return;
+    state->abi_version = FACE_RESULT_STATE_META_ABI_VERSION;
+    state->struct_size = sizeof (*state);
+    state->result_status = FACE_RESULT_STATE_VALID_FACES;
+    state->detection_frame_id = task.det_frame_id;
+    state->applied_video_frame_id = task.det_frame_id;
+    state->caps_gen = task.caps_gen;
+    state->stream_gen = task.stream_gen;
+    state->frame_width = task.width;
+    state->frame_height = task.height;
+    state->result_age_ms = static_cast<guint32> (
+        std::max<gint64> (0, g_get_monotonic_time () - task.sample_mono_us) / 1000);
+    face.has_embedding = TRUE;
+    std::copy (result.embedding.begin (), result.embedding.end (), face.embedding);
+    detections->n_faces = 1;
+    detections->faces[0] = face;
+    g_signal_emit_by_name (source, "adaface-metadata", buffer.get ());
+}
+
 static std::vector<face_async::FaceBox>
 face_infer_fn (const face_async::TaskRecord &task, void *user_data)
 {
@@ -87,20 +121,58 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         priv->n_iframes++;
     }
 
-    if (!faces.empty () && aibox::adaface::Producer::Enabled()) {
-        const auto highest = std::max_element(faces.begin(), faces.end(),
-            [](const auto& a, const auto& b) { return a.det.score < b.det.score; });
+    if (!faces.empty () && (priv->adaface_inline || aibox::adaface::Producer::Enabled ())) {
         const aibox::adaface::FrameView frame{
             nv12_cl, plane.y_offset, plane.uv_offset, plane.y_stride, plane.uv_stride,
             plane.width, plane.height, task.camera_id, task.det_frame_id, task.pts_ns, task.sample_mono_us};
-        priv->adaface_producer.Submit(priv->processor->GetCommandQueue(), frame, highest->det.landmarks,
-            static_cast<uint32_t>(highest - faces.begin()),
-            [weak = priv->adaface_result_source](const aibox::adaface::Result& result) {
+        const auto queue = priv->processor->GetCommandQueue ();
+        if (priv->adaface_inline) {
+            std::vector<aibox::adaface::InlineAdaFace::Candidate> candidates;
+            std::vector<GstFaceDetectionEntry> entries;
+            candidates.reserve (faces.size ());
+            entries.reserve (faces.size ());
+            for (const auto& detection : faces) {
+                const auto& box = detection.det;
+                aibox::adaface::InlineAdaFace::Candidate candidate{
+                    box.x1, box.y1, box.x2, box.y2, {}, static_cast<uint32_t> (entries.size ())};
+                GstFaceDetectionEntry face{};
+                face.x1 = box.x1;
+                face.y1 = box.y1;
+                face.x2 = box.x2;
+                face.y2 = box.y2;
+                face.score = box.score;
+                std::memcpy (candidate.landmarks, box.landmarks, sizeof (candidate.landmarks));
+                std::memcpy (face.landmarks, box.landmarks, sizeof (face.landmarks));
+                candidates.push_back (candidate);
+                entries.push_back (face);
+            }
+            priv->adaface_inline->Submit (priv->adaface_producer, queue, frame, candidates,
+                [store = priv->result_store, caps = task.caps_gen, stream = task.stream_gen] {
+                    return store->current_epoch (caps, stream);
+                },
+                [weak = priv->adaface_result_source, store = priv->result_store, task,
+                 entries = std::move (entries)](
+                    const aibox::adaface::Result& result) {
+                    const auto index = result.request.face_index;
+                    if (index >= entries.size () ||
+                        !store->current_epoch (task.caps_gen, task.stream_gen)) return;
+                    auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
+                    if (!source) return;
+                    emit_adaface_metadata (source, task, entries[index], result);
+                    g_object_unref (source);
+                });
+        } else {
+            const auto highest = std::max_element (faces.begin (), faces.end (),
+                [](const auto& a, const auto& b) { return a.det.score < b.det.score; });
+            const auto index = static_cast<uint32_t> (highest - faces.begin ());
+            priv->adaface_producer.Submit (queue, frame, highest->det.landmarks, index,
+              [weak = priv->adaface_result_source](const aibox::adaface::Result& result) {
                 auto* source = g_weak_ref_get(weak.get());
                 if (!source) return;
                 g_signal_emit_by_name(source, "adaface-embedding", &result);
                 g_object_unref(source);
-            });
+              });
+        }
     }
 
     out.reserve (faces.size ());

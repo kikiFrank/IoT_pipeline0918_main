@@ -15,11 +15,18 @@
 
 namespace {
 constexpr uint32_t kPredictions = 8400;
-#if defined(AIBOX_YOLOX_PPE_GESTURE1121)
+#if defined(AIBOX_YOLOX_PPE_GESTURE1121) || defined(AIBOX_YOLOX_PPE_HEAD1210)
+#if defined(AIBOX_YOLOX_PPE_HEAD1210)
+constexpr uint32_t kClasses = 5;
+constexpr uint32_t kWhiteHat = 1;
+constexpr uint32_t kHead = 4;
+constexpr const char* kModuleName = "YOLOX-PPE-HEAD1210";
+#else
 constexpr uint32_t kClasses = 4;
+constexpr const char* kModuleName = "YOLOX-PPE-GESTURE1121";
+#endif
 constexpr uint32_t kHuman = 0;
 constexpr uint32_t kGesture = 3;
-constexpr const char* kModuleName = "YOLOX-PPE-GESTURE1121";
 
 bool IsPersonState(uint32_t id) { return id == kHuman || id == kGesture; }
 #elif defined(AIBOX_YOLOX_LIGHT1121)
@@ -95,14 +102,18 @@ float Module::ReadValue(const Tensor& tensor, uint32_t index) const {
   return (static_cast<float>(raw) + tensor.qoffset) * tensor.qscale;
 }
 
-float Module::IntersectionScore(const Candidate& a, const Candidate& b) {
+bool Module::Overlaps(const Candidate& a, const Candidate& b, float iou,
+                      bool same_head) {
   const float width = std::min(a.right, b.right) - std::max(a.left, b.left);
   const float height = std::min(a.bottom, b.bottom) - std::max(a.top, b.top);
-  if (width <= 0.0f || height <= 0.0f) return 0.0f;
+  if (width <= 0.0f || height <= 0.0f) return false;
   const float intersection = width * height;
   const float area_a = (a.right - a.left) * (a.bottom - a.top);
   const float area_b = (b.right - b.left) * (b.bottom - b.top);
-  return intersection / (area_a + area_b - intersection);
+  // A smaller hat box can sit entirely inside the head box with low IoU.
+  constexpr float kHeadContainment = 0.8f;
+  return intersection / (area_a + area_b - intersection) > iou ||
+         (same_head && intersection >= kHeadContainment * std::min(area_a, area_b));
 }
 
 void Module::TransformDimensions(ObjectDetection& box, const Region& region) {
@@ -121,7 +132,7 @@ bool Module::Process(const Tensors& tensors, Dictionary& mlparams,
   const Tensor& tensor = tensors.front();
   const uint32_t columns = 5 + kClasses;
   bool named_output = tensor.name == "output";
-#if defined(AIBOX_YOLOX_PPE_GESTURE1121) || defined(AIBOX_YOLOX_LIGHT1121)
+#if defined(AIBOX_YOLOX_PPE_GESTURE1121) || defined(AIBOX_YOLOX_PPE_HEAD1210) || defined(AIBOX_YOLOX_LIGHT1121)
   // The installed qtimlqnn dequantizes the single output to FLOAT32 and
   // can omit its name. Do not accept unnamed quantized tensors, which
   // would also be missing the metadata needed to dequantize them correctly.
@@ -199,13 +210,20 @@ bool Module::Process(const Tensors& tensors, Dictionary& mlparams,
     bool suppressed = false;
     for (const auto& selected : kept) {
       bool same_group = candidate.class_id == selected.class_id;
-#if defined(AIBOX_YOLOX_PPE_GESTURE1121)
+#if defined(AIBOX_YOLOX_PPE_GESTURE1121) || defined(AIBOX_YOLOX_PPE_HEAD1210)
       // Human and gesture describe the same object type. Ranking already uses
       // objectness * class probability, so the higher-confidence box wins.
       same_group |= IsPersonState(candidate.class_id) &&
                     IsPersonState(selected.class_id);
 #endif
-      if (same_group && IntersectionScore(candidate, selected) > nms_iou_) {
+#if defined(AIBOX_YOLOX_PPE_HEAD1210)
+      const bool same_head =
+          (candidate.class_id == kHead && selected.class_id == kWhiteHat) ||
+          (candidate.class_id == kWhiteHat && selected.class_id == kHead);
+#else
+      constexpr bool same_head = false;
+#endif
+      if ((same_group || same_head) && Overlaps(candidate, selected, nms_iou_, same_head)) {
         suppressed = true;
         break;
       }

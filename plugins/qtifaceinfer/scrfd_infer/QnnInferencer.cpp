@@ -489,6 +489,10 @@ struct QnnInferencer::Impl {
         } else if (dev_status != QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE) {
             fprintf(stderr, LOG_TAG "deviceGetPlatformInfo failed (non-fatal)\n");
         }
+        if (requested_device_id > 0 && !device) {
+            fprintf(stderr, LOG_TAG "required HTP deviceId=%d unavailable\n", requested_device_id);
+            return false;
+        }
         return true;
     }
 

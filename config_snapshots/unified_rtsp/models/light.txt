@@ -5,6 +5,7 @@ model_id=yolox_s_light_w8a16
 name=YOLOX-S light1121 W8A16 HTP
 framework=qnn
 backend=htp
+htp_device_id=0
 model_path=data/models/light1121/yolox_s_light_w8a16.bin
 batch=1
 labels_path=../labels/light.txt

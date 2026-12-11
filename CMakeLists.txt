@@ -87,6 +87,11 @@ find_path(QCOM_OPENCL_INCLUDE_DIR CL/cl_ext_qcom.h HINTS ${OpenCL_INCLUDE_DIRS})
 if(OpenCL_FOUND AND QCOM_OPENCL_INCLUDE_DIR)
     add_subdirectory(plugins/faceblur)
     add_subdirectory(plugins/trackidoverlay)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_subdirectory(plugins/osnet)
+        target_compile_definitions(aibox_stream_pipeline_demo PRIVATE AIBOX_OSNET_PRODUCER=1)
+        target_link_libraries(aibox_stream_pipeline_demo aibox_osnet_producer)
+    endif()
     add_dependencies(aibox_stream_pipeline_demo aibox_faceblur aibox_trackid_overlay)
 endif()
 
@@ -163,16 +168,18 @@ target_link_libraries(aibox_siglip_worker PRIVATE
 find_path(AIBOX_QNN_INCLUDE_DIR NAMES QnnInterface.h PATHS /usr/include /usr/include/QNN)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
    EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpMem.h")
-    add_executable(aibox_adaface_worker
-        src/adaface_worker/main.cpp
-        plugins/qtifaceinfer/arcface_infer/QnnInferencer.cpp)
-    target_compile_definitions(aibox_adaface_worker PRIVATE AIBOX_ADAFACE_HTP_SHARED_INPUT=1)
-    target_include_directories(aibox_adaface_worker PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/plugins/qtifaceinfer/arcface_infer
-        ${AIBOX_QNN_INCLUDE_DIR})
-    target_link_libraries(aibox_adaface_worker PRIVATE ${CMAKE_DL_LIBS})
-    install(TARGETS aibox_adaface_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    foreach(worker IN ITEMS aibox_adaface_worker aibox_osnet_worker)
+        add_executable(${worker} src/adaface_worker/main.cpp
+            plugins/qtifaceinfer/arcface_infer/QnnInferencer.cpp)
+        target_compile_definitions(${worker} PRIVATE AIBOX_ADAFACE_HTP_SHARED_INPUT=1)
+        target_include_directories(${worker} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/plugins/qtifaceinfer/arcface_infer
+            ${AIBOX_QNN_INCLUDE_DIR})
+        target_link_libraries(${worker} PRIVATE ${CMAKE_DL_LIBS})
+        install(TARGETS ${worker} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endforeach()
+    target_compile_definitions(aibox_osnet_worker PRIVATE AIBOX_OSNET_WORKER=1)
 endif()
 
 add_executable(aibox_siglip_scene
@@ -219,6 +226,14 @@ endif()
 
 # --- frame cache unit test ---
 if(BUILD_TESTING)
+    add_executable(adaface_precheck_test tests/unit/adaface_precheck_test.cpp)
+    target_include_directories(adaface_precheck_test PRIVATE plugins/adaface)
+    add_test(NAME adaface_precheck_test COMMAND adaface_precheck_test)
+    add_executable(person_association_test tests/unit/person_association_test.cpp
+        plugins/osnet/PersonAssociation.cpp)
+    target_include_directories(person_association_test PRIVATE include plugins/osnet)
+    target_link_libraries(person_association_test PRIVATE Threads::Threads)
+    add_test(NAME person_association_test COMMAND person_association_test)
     add_executable(frame_cache_policy_test tests/unit/frame_cache_policy_test.cpp)
     target_link_libraries(frame_cache_policy_test PRIVATE aibox_frame_cache)
     add_test(NAME frame_cache_policy_test COMMAND frame_cache_policy_test)
@@ -263,14 +278,18 @@ endif()
 if(BUILD_TESTING)
     add_executable(ppe_gesture_postprocess_test tests/postprocess/ppe_gesture_postprocess_test.cpp)
     target_compile_definitions(ppe_gesture_postprocess_test PRIVATE AIBOX_YOLOX_PPE_GESTURE1121=1)
+    add_executable(ppe_head_postprocess_test tests/postprocess/ppe_head_postprocess_test.cpp)
+    target_compile_definitions(ppe_head_postprocess_test PRIVATE AIBOX_YOLOX_PPE_HEAD1210=1)
     add_executable(light_postprocess_test tests/postprocess/light_postprocess_test.cpp)
     target_compile_definitions(light_postprocess_test PRIVATE AIBOX_YOLOX_LIGHT1121=1)
-    foreach(test_target ppe_gesture_postprocess_test light_postprocess_test)
+    foreach(test_target ppe_gesture_postprocess_test ppe_head_postprocess_test light_postprocess_test)
         target_include_directories(${test_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/plugins/mlpostprocess_roi/modules)
     endforeach()
     add_test(NAME ppe_gesture_postprocess_test COMMAND ppe_gesture_postprocess_test
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/ppe.txt)
+    add_test(NAME ppe_head_postprocess_test COMMAND ppe_head_postprocess_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/ppe_head1210.txt)
     add_test(NAME light_postprocess_test COMMAND light_postprocess_test
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/light1121/labels/classes.json)
 endif()

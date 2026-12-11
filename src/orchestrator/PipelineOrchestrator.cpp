@@ -562,6 +562,7 @@ std::vector<StagePlan> PipelineOrchestrator::BuildBatchStagePlans(
     if (mit != model_map.end()) {
       sp.model_name     = mit->second.name;
       sp.model_path     = mit->second.model_path;
+      sp.htp_device_id  = mit->second.htp_device_id;
       sp.labels_path    = mit->second.labels_path;
       sp.model_batch    = mit->second.batch;
       sp.model_input    = mit->second.input;
@@ -646,6 +647,7 @@ std::vector<StagePlan> PipelineOrchestrator::BuildStagePlans(
     if (mit != model_map.end()) {
       sp.model_name     = mit->second.name;
       sp.model_path     = mit->second.model_path;
+      sp.htp_device_id  = mit->second.htp_device_id;
       sp.labels_path    = mit->second.labels_path;
       sp.model_input    = mit->second.input;
       sp.model_output   = mit->second.output;
@@ -897,6 +899,7 @@ Result<ExecutionPlan> PipelineOrchestrator::BuildExecutionPlan(
       plan.face_plan.element      = face_mc->element.empty() ? "qtifaceinfer" : face_mc->element;
       plan.face_plan.model_path   = face_mc->model_path;
       plan.face_plan.config_path  = face_mc->config_path;
+      plan.face_plan.htp_device_id = face_mc->htp_device_id;
       plan.face_plan.draw         = config.face.draw;
     } else {
       fprintf(stderr, "[Orchestrator] [face] model_id='%s' not found in [models] – "

@@ -161,7 +161,7 @@ def load_split_config(path):
         with profiles_path.open("rb") as handle:
             slot_profiles = tomllib.load(handle)["profiles"]
     return {"runtime": runtime, "cnn": cnn,
-            **({"adaface": root["adaface"]} if "adaface" in root else {}),
+            **{name: root[name] for name in ("adaface", "osnet") if name in root},
             "siglip2": siglip, "cameras": cameras, "dormant_cameras": dormant_cameras,
             "camera_order": camera_order, "slot_profiles": slot_profiles,
             "disabled_file": str(disabled_file)}

@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
 
 pkg_check_modules(GST       REQUIRED gstreamer-1.0>=1.16)
 pkg_check_modules(GST_BASE  REQUIRED gstreamer-base-1.0>=1.16)
@@ -28,6 +29,7 @@ add_library(${PLUGIN_TARGET} SHARED
   gst_plugin/gstfaceinfer.cpp
   gst_plugin/gstfaceinfer_lifecycle.cpp
   gst_plugin/gstfaceinfer_fastpath.cpp
+  ../adaface/InlineAdaFace.cpp
 
   # FaceProcessor orchestrator
   FaceProcessor.cpp
@@ -65,6 +67,9 @@ target_include_directories(${PLUGIN_TARGET} PRIVATE
 find_path(AIBOX_QNN_INCLUDE_DIR NAMES QnnInterface.h PATHS /usr/include /usr/include/QNN)
 if(AIBOX_QNN_INCLUDE_DIR)
   target_include_directories(${PLUGIN_TARGET} PRIVATE ${AIBOX_QNN_INCLUDE_DIR})
+  if(EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpMem.h")
+    target_compile_definitions(${PLUGIN_TARGET} PRIVATE AIBOX_ADAFACE_HTP_SHARED_INPUT=1)
+  endif()
 endif()
 
 target_compile_definitions(${PLUGIN_TARGET} PRIVATE
@@ -89,6 +94,7 @@ target_link_libraries(${PLUGIN_TARGET} PRIVATE
   ${GST_JSON_LIBRARIES}
   gstaiboxframemeta
   aibox_adaface_producer
+  Threads::Threads
   dl
 )
 
