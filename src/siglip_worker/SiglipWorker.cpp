@@ -70,8 +70,20 @@ void SiglipWorker::Run() {
   std::map<std::string, Embedding> cache;
   std::deque<std::string> order;
   bool first_inference = true;
+  bool disk_paused = false;
   while (!stop_.load()) {
     pipeline.CheckBus();
+    const bool disk_available = outbox.HasDiskHeadroom();
+    if (!disk_available && !disk_paused) {
+      std::cerr << "[SIGLIP_DISK_PAUSED] embedding storage below 5 GiB reserve\n";
+    } else if (disk_available && disk_paused) {
+      std::cout << "[SIGLIP_DISK_RESUMED] embedding storage available" << std::endl;
+    }
+    disk_paused = !disk_available;
+    if (disk_paused) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      continue;
+    }
     Delivery delivery;
     if (!nats.Fetch(&delivery)) continue;
     std::unique_ptr<natsMsg, decltype(&natsMsg_Destroy)> message(delivery.message, &natsMsg_Destroy);

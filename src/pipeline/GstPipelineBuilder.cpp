@@ -1833,6 +1833,7 @@ Status GstPipelineBuilder::BuildDecodeBranch(
   GstElement* input_bin = pipeline;
   if (opts_.enable_rtsp_reconnect) {
     input_bin = gst_bin_new(("rtsp_input_" + input.camera_id).c_str());
+    if (!input_bin) return Status::Error("ELEMENT_CREATE_FAILED", "RTSP input bin");
     gst_element_set_locked_state(input_bin, TRUE);
     g_object_set(src, "tcp-timeout", static_cast<guint64>(5 * G_TIME_SPAN_SECOND), nullptr);
     gst_bin_add(GST_BIN(pipeline), input_bin);

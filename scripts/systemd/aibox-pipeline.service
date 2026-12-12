@@ -1,0 +1,30 @@
+[Unit]
+Description=AIBox Unified RTSP inference pipeline
+Requires=aibox-weston.service
+Wants=nats-server.service mediamtx.service aibox-rule_engine.service
+After=aibox-weston.service nats-server.service mediamtx.service aibox-rule_engine.service
+ConditionPathExists=/opt/aibox/pipeline/config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt
+ConditionPathExists=!/var/lib/aibox/pipeline-control/manual-off
+# Unmanaged installations retain their existing boot behavior. Managed ones
+# wait for Local Web to confirm video or accept an explicit start request.
+ConditionPathExists=|!/var/lib/aibox/pipeline-control
+ConditionPathExists=|/run/aibox-pipeline-control/ready
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/aibox/pipeline
+ExecCondition=/opt/aibox/pipeline/scripts/start_all/start_rtsp.sh --check
+ExecStart=/opt/aibox/pipeline/scripts/start_all/start_rtsp.sh --foreground
+Restart=on-failure
+RestartPreventExitStatus=73 78
+RestartSec=4s
+KillMode=mixed
+TimeoutStopSec=40s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

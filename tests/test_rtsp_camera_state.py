@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from rtsp_config import load_committed_config, load_split_config, read_sections
 from rtsp_supervisor import (
-    Worker, disabled_cameras, render, rule_fragment, runtime_config, worker_inputs, worker_ready,
+    Worker, changed_cameras, disabled_cameras, render, rule_fragment, runtime_config, worker_inputs, worker_ready,
 )
 from sync_cameras_to_unified_rtsp import plan_updates
 
@@ -173,6 +173,19 @@ class CameraStateTest(unittest.TestCase):
             full = rule_fragment({**config, "cameras": {}}, all_slots=True)
             self.assertEqual(full.count("camera_id"), 5)
             self.assertIn('camera_id = "cam-008"', full)
+
+
+    def test_changed_input_stays_disabled_until_reload(self):
+        with tempfile.TemporaryDirectory() as path:
+            state = Path(path) / "disabled-cameras.txt"
+            versions = state.with_name("camera-input-versions.txt")
+            versions.write_text("cam-001 old\ncam-002 steady\n", encoding="ascii")
+            loaded = {"cam-001": "old", "cam-002": "steady"}
+            self.assertEqual(changed_cameras(state, loaded), set())
+            versions.write_text("cam-001 replacement\ncam-002 steady\n", encoding="ascii")
+            self.assertEqual(changed_cameras(state, loaded), {"cam-001"})
+            loaded["cam-001"] = "replacement"
+            self.assertEqual(changed_cameras(state, loaded), set())
 
 
 if __name__ == "__main__":

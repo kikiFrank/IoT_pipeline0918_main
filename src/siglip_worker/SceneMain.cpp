@@ -120,7 +120,8 @@ SceneConfig LoadScene(const std::filesystem::path& path, const std::string& cont
     config.live.frame_socket = (path.parent_path() / socket).lexically_normal().string();
   } else {
     config.live.rtsp_url = siglip::String(root, "rtsp_url");
-    if (config.live.rtsp_url.compare(0, 7, "rtsp://") != 0)
+    if (config.live.rtsp_url.rfind("rtsp://", 0) != 0 &&
+        config.live.rtsp_url.rfind("rtsps://", 0) != 0)
       throw std::runtime_error("invalid scene RTSP source");
   }
   config.nats_url = siglip::String(root, "nats_url");

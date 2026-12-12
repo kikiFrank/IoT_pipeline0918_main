@@ -6,10 +6,35 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+
+namespace {
+namespace fs = std::filesystem;
+constexpr std::uintmax_t kDiskReserve = 5ULL * 1024 * 1024 * 1024;
+std::uintmax_t outbox_available = kDiskReserve + 1;
+std::uintmax_t failures_available = kDiskReserve + 1;
+
+fs::space_info ProbeTestDisk(const fs::path& directory, std::error_code& error) noexcept {
+  error.clear();
+  const auto available = directory.filename() == "outbox" ? outbox_available : failures_available;
+  return {2 * kDiskReserve, available, available};
+}
 
 void Require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
+
+template <typename Write>
+void RequireDiskRejection(Write write, const char* message) {
+  try {
+    write();
+  } catch (const std::runtime_error& error) {
+    Require(std::string_view(error.what()) == "embedding disk reserve reached", message);
+    return;
+  }
+  throw std::runtime_error(message);
+}
+}  // namespace
 
 int main() {
   std::string json = "{\"type\":\"image-embedding\",\"schema\":\"siglip2.image_embedding.v1\","
@@ -48,7 +73,8 @@ int main() {
   config.model_version = "siglip-test";
   config.model_sha256 = "model-sha";
   config.preprocess_sha256 = "preprocess-sha";
-  aibox::siglip::EmbeddingOutbox outbox(config);
+  config.stream = "siglip-test-stream";
+  aibox::siglip::EmbeddingOutbox outbox(config, ProbeTestDisk);
   aibox::siglip::AlarmTask task;
   task.alarm_id = "alarm-1";
   task.asset_id = "asset-1";
@@ -59,10 +85,28 @@ int main() {
   aibox::siglip::PreparedImage image;
   image.source_sha256 = "source-sha";
   image.inference_sha256 = "inference-sha";
+  aibox::siglip::Delivery delivery;
+  delivery.stream_sequence = 1;
+  const auto write_success = [&] { outbox.WriteSuccess(task, image, embedding); };
+  const auto write_failure = [&] { outbox.WriteFailure(delivery, &task, "fixture", "failure"); };
+
+  outbox_available = kDiskReserve - 1;
+  Require(!outbox.HasDiskHeadroom(), "outbox below the reserve must pause the worker");
+  RequireDiskRejection(write_success, "success record must be rejected below the reserve");
+  outbox_available = kDiskReserve + 1;
+  failures_available = kDiskReserve;
+  Require(!outbox.HasDiskHeadroom(), "failure directory at the reserve must pause the worker");
+  RequireDiskRejection(write_failure, "failure record must be rejected at the reserve");
+  Require(fs::is_empty(config.outbox_dir) && fs::is_empty(config.failure_dir),
+          "blocked writes must leave both directories empty");
+  failures_available = kDiskReserve + 1;
+  Require(outbox.HasDiskHeadroom(), "space above the reserve must resume the worker");
   Require(!outbox.HasSuccess(task), "record should not exist");
-  outbox.WriteSuccess(task, image, embedding);
+  write_success();
+  write_failure();
   Require(outbox.HasSuccess(task), "record should exist");
-  outbox.WriteSuccess(task, image, embedding);
+  Require(outbox.HasFailure(delivery.stream_sequence), "failure record should exist");
+  write_success();
   task.asset_id = "asset-2";
   bool conflict = false;
   try { outbox.HasSuccess(task); } catch (const std::exception&) { conflict = true; }

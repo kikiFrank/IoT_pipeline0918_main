@@ -11,14 +11,14 @@ namespace {
 constexpr gint64 kFirstFrameTimeout = 15 * G_TIME_SPAN_SECOND;
 constexpr gint64 kPacketTimeout = 20 * G_TIME_SPAN_SECOND;
 constexpr gint64 kStableInterval = 30 * G_TIME_SPAN_SECOND;
-constexpr unsigned kMaxDelaySeconds = 1024;
+constexpr unsigned kMaxDelaySeconds = 32;
 
 constexpr unsigned NextDelay(unsigned seconds) {
   return std::min(kMaxDelaySeconds, seconds * 4);
 }
 
-static_assert(NextDelay(1) == 4 && NextDelay(4) == 16 && NextDelay(16) == 64 &&
-              NextDelay(64) == 256 && NextDelay(256) == 1024 && NextDelay(1024) == 1024);
+static_assert(NextDelay(1) == 4 && NextDelay(4) == 16 && NextDelay(16) == 32 &&
+              NextDelay(32) == 32);
 
 }  // namespace
 
@@ -152,6 +152,7 @@ void RtspReconnect::SourceError(const char* reason) {
 }
 
 void RtspReconnect::Close(const char* reason) {
+  observation_->accept_buffers.store(false, std::memory_order_relaxed);
   state_ = State::kClosing;
   g_printerr("[RTSP_INPUT_CLOSE] camera=%s reason=%s\n", camera_.c_str(), reason);
   ChangeState(GST_STATE_NULL);
@@ -175,7 +176,7 @@ bool RtspReconnect::CollectTransition(gint64 now) {
   } else if (state_ == State::kClosing) {
     if (!success) {
       state_ = State::kQuarantined;
-      g_printerr("[RTSP_INPUT_QUARANTINED] camera=%s reason=null_transition_failed\n",
+      g_printerr("[RTSP_INPUT_QUARANTINED] camera=%s reason=null_transition_failed restart_required=1\n",
                  camera_.c_str());
       return true;
     }
@@ -238,7 +239,7 @@ bool RtspReconnect::RetryDue(gint64 now) const {
 }
 
 bool RtspReconnect::RetryInProgress() const {
-  return retry_ && !transition_overdue_ &&
+  return retry_ &&
       (state_ == State::kConnecting || state_ == State::kClosing);
 }
 

@@ -270,6 +270,7 @@ struct RunLoopContext {
   aibox::runtime::DisabledCameras disabled_cameras =
       aibox::runtime::DisabledCameras::FromEnvironment();
   gint64 next_rtsp_tick_us = 0;
+  std::size_t next_rtsp_retry = 0;
   // CP07-rtsp: soft RTSP bus errors are source-scoped and bounded.
   // Exceeding the budget exits so the runner can restart the whole pipeline
   // (no in-process source hot-rebuild; network faults must not reset VPU).
@@ -286,6 +287,11 @@ static void UpdateInputEnabled(RunLoopContext& ctx, gint64 now) {
     const bool enabled = !ctx.disabled_cameras.Contains(camera);
     if (input->SetEnabled(enabled, now)) ctx.aggregator->SetCameraEnabled(camera, enabled);
   }
+}
+
+static void StopRtspInputs(aibox::pipeline::RuntimeRegistry& registry) {
+  for (auto& input : registry.rtsp_inputs) input->Stop();
+  for (auto& input : registry.rtsp_inputs) input->FinishStop();
 }
 
 static gboolean RunLoopTick(gpointer user_data) {
@@ -310,10 +316,14 @@ static gboolean RunLoopTick(gpointer user_data) {
         input->Tick(now);
         if (input->RetryInProgress()) ++active_retries;
       }
-      for (auto& input : ctx->registry->rtsp_inputs) {
-        if (active_retries >= 2) break;
+      auto& inputs = ctx->registry->rtsp_inputs;
+      const auto first = ctx->next_rtsp_retry;
+      for (std::size_t offset = 0; offset < inputs.size() && active_retries < 2; ++offset) {
+        const auto index = (first + offset) % inputs.size();
+        auto& input = inputs[index];
         if (input->RetryDue(now)) {
           input->Start(ctx->pipeline, now);
+          ctx->next_rtsp_retry = (index + 1) % inputs.size();
           ++active_retries;
         }
       }
@@ -904,6 +914,10 @@ int main(int argc, char** argv) {
     // NO_PREROLL must be confirmed via bus ASYNC_DONE (or pipeline-level
     // STATE_CHANGED→PLAYING) before declaring [PIPELINE_READY]. The start
     // scripts key off [PIPELINE_READY] only.
+    RunLoopContext loop_ctx;
+    loop_ctx.pipeline = build_result.value.pipeline;
+    loop_ctx.registry = &build_result.value.registry;
+    loop_ctx.aggregator = &g_aggregator;
     {
       const GstStateChangeReturn pscr =
           gst_element_set_state(build_result.value.pipeline, GST_STATE_PLAYING);
@@ -918,6 +932,11 @@ int main(int argc, char** argv) {
         gst_object_unref(build_result.value.pipeline);
         stop_snapshot_services();
         return 24;
+      }
+      if (!g_interrupted) {
+        const auto now = g_get_monotonic_time();
+        UpdateInputEnabled(loop_ctx, now);
+        for (auto& input : loop_ctx.registry->rtsp_inputs) input->Start(loop_ctx.pipeline, now);
       }
       if (pscr == GST_STATE_CHANGE_ASYNC || pscr == GST_STATE_CHANGE_NO_PREROLL) {
         GstBus* rdy_bus = gst_element_get_bus(build_result.value.pipeline);
@@ -952,6 +971,7 @@ int main(int argc, char** argv) {
         if (!ready) {
           std::cerr << "[ERROR] pipeline did not reach PLAYING in 30s — aborting"
                     << std::endl;
+          StopRtspInputs(*loop_ctx.registry);
           gst_element_set_state(build_result.value.pipeline, GST_STATE_NULL);
           PrintBatchRuntimeStats(build_result.value.registry);
           aibox::pipeline::PrepareBatchTeardown(build_result.value.registry);
@@ -980,6 +1000,7 @@ int main(int argc, char** argv) {
         std::cerr << "[ANNOTATED_RTSP_DEGRADED] " << artsp_st.message
                   << " — stopping pipeline" << std::endl;
         g_annotated_rtsp.reset();
+        StopRtspInputs(*loop_ctx.registry);
         gst_element_set_state(build_result.value.pipeline, GST_STATE_NULL);
         gst_element_get_state(build_result.value.pipeline, nullptr, nullptr, 10 * GST_SECOND);
         stop_snapshot_services();
@@ -1022,9 +1043,7 @@ int main(int argc, char** argv) {
         ? 0
         : g_get_monotonic_time() + (gint64)args.run_seconds * G_TIME_SPAN_SECOND;
 
-    RunLoopContext loop_ctx;
     loop_ctx.loop = g_main_loop_new(nullptr, FALSE);
-    loop_ctx.pipeline = build_result.value.pipeline;
     loop_ctx.deadline_us = deadline;
     loop_ctx.registry = &build_result.value.registry;
     loop_ctx.aggregator = &g_aggregator;
@@ -1036,8 +1055,7 @@ int main(int argc, char** argv) {
         input->Start(loop_ctx.pipeline, g_get_monotonic_time());
     }
     g_main_loop_run(loop_ctx.loop);
-    for (auto& input : loop_ctx.registry->rtsp_inputs) input->Stop();
-    for (auto& input : loop_ctx.registry->rtsp_inputs) input->FinishStop();
+    StopRtspInputs(*loop_ctx.registry);
     control_server.Stop();
     if (loop_ctx.tick_active) g_source_remove(tick_source);
     if (bus_watch) gst_bus_remove_watch(bus);

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -49,6 +50,14 @@ OSNET_POLICY = {
     "gallery_ttl_seconds": (int, 120, 1, 86400),
     "gallery_capacity": (int, 256, 1, 4096),
 }
+RETAIN_PREVIOUS_RUNS = 2
+WORKER_LOG_LIMIT = 32 * 1024 * 1024
+WORKER_LOG_TAIL = 1024 * 1024
+
+
+class ExistingRun(RuntimeError):
+    pass
+
 
 def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
@@ -137,9 +146,11 @@ def validate(config, allow_empty=False):
         if not re.fullmatch(r"cam-\d+", camera_id):
             raise ValueError(f"Invalid camera ID: {camera_id}")
         source = urlsplit(camera["source"])
-        if source.scheme != "rtsp" or not source.hostname or camera["source"] in camera_urls:
+        enabled = camera_id not in config.get("inactive_cameras", ())
+        if source.scheme not in ("rtsp", "rtsps") or not source.hostname or (enabled and camera["source"] in camera_urls):
             raise ValueError(f"Invalid or repeated RTSP source for {camera_id}")
-        camera_urls.add(camera["source"])
+        if enabled:
+            camera_urls.add(camera["source"])
         if "cnn" not in camera and "scenes" not in camera:
             raise ValueError(f"Missing CNN or SigLIP2 assignment for {camera_id}")
         if "face" in cnn and "cnn" not in camera:
@@ -180,6 +191,19 @@ def disabled_cameras(path, previous=None):
     return {line.strip() for line in lines if re.fullmatch(r"cam-\d{3}", line.strip())}
 
 
+def changed_cameras(path, loaded, previous=None):
+    if not path or not loaded:
+        return set()
+    try:
+        rows = path.with_name("camera-input-versions.txt").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return previous if previous is not None else {key for key, version in loaded.items() if version}
+    except OSError:
+        return previous if previous is not None else set(loaded)
+    current = dict(line.split(maxsplit=1) for line in rows if len(line.split()) == 2)
+    return {key for key, version in loaded.items() if not version or current.get(key) != version}
+
+
 def runtime_config(config):
     path = config.get("disabled_file")
     disabled = config.get("committed_disabled")
@@ -194,7 +218,9 @@ def runtime_config(config):
     # Keep every previously assigned input in its original group across a cold
     # start. Its worker starts pulling only when the camera is enabled.
     cameras = {key: candidates[key] for key in config["camera_order"] if key in candidates}
-    return {**config, "cameras": cameras}
+    loaded = {key: camera.get("input_version", "") for key, camera in cameras.items()}
+    return {**config, "cameras": cameras,
+            "inactive_cameras": disabled | changed_cameras(Path(path) if path else None, loaded)}
 
 
 def write_ini(path, sections):
@@ -419,10 +445,34 @@ def signal_owned(owner, signum):
 def control_lock(directory):
     import fcntl
 
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "control.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+def ownership_directory():
+    import pwd
+
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return home / ".local" / "state" / "aibox" / "unified-rtsp-control"
+
+
+@contextmanager
+def ownership_lock(directory, *, wait_seconds=0):
+    import fcntl
+
+    with (directory / "owner.lock").open("a") as handle:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ExistingRun(f"Existing owned run; lock held in {directory}") from None
+                time.sleep(0.05)
+        yield handle.fileno()
 
 
 def current_run(directory):
@@ -430,6 +480,15 @@ def current_run(directory):
     if marker.exists():
         return directory / load_json(marker)["run"]
     return None
+
+
+def prune_previous_runs(directory):
+    runs = [
+        path for path in directory.iterdir()
+        if re.fullmatch(r"run-[a-z0-9_]{8}", path.name) and not path.is_symlink() and path.is_dir()
+    ]
+    for run in sorted(runs, key=lambda path: path.stat().st_mtime_ns)[:-RETAIN_PREVIOUS_RUNS]:
+        shutil.rmtree(run)
 
 
 def wait_until(action, seconds, error):
@@ -448,20 +507,24 @@ def snapshot(run):
 
 
 class Worker:
-    def __init__(self, run, spec, environment=None):
+    def __init__(self, run, spec, environment=None, lease=None):
         self.name = spec["name"]
         self.expected = spec["expected"]
         self.ready = False
         self.last = {}
         self.total = {}
+        self.positions = {}
+        self.recovering = {}
         self.reconnects = 0
         self.disabled = set()
+        self.restart_required = set()
         self.log = run / f"{self.name}.log"
-        with self.log.open("ab" if self.name in EMBEDDING_DEFAULTS else "wb") as output:
-            self.offset = output.tell()
+        self.log_compaction_available = True
+        with self.log.open("ab") as output:
+            self.offset = output.tell() if self.name in EMBEDDING_DEFAULTS else 0
             self.process = subprocess.Popen(spec["argv"], stdin=subprocess.DEVNULL,
                                             stdout=output, stderr=subprocess.STDOUT,
-                                            env=environment)
+                                            env=environment, pass_fds=() if lease is None else (lease,))
         try:
             self.owner = identity(self.process.pid)
         except (FileNotFoundError, ProcessLookupError):
@@ -471,8 +534,6 @@ class Worker:
     def poll(self):
         if self.process.poll() is not None:
             raise RuntimeError(f"{self.name} exited with {self.process.returncode}; see {self.log}")
-        if self.name in EMBEDDING_DEFAULTS and self.ready:
-            return
         ready_marker = READY_MARKERS[self.name]
         with self.log.open("rb") as reader:
             reader.seek(self.offset)
@@ -489,6 +550,8 @@ class Worker:
                     self.disabled.add(match[2])
                 elif match := re.search(r"\[(RTSP_INPUT_CONNECT|SIGLIP_SCENE_ENABLED)\] camera=(\S+)", line):
                     self.disabled.discard(match[2])
+                elif match := re.search(r"\[RTSP_INPUT_QUARANTINED\] camera=(\S+)", line):
+                    self.restart_required.add(match[1])
                 if "[SIGLIP_SCENE_RECONNECT]" in line or "[RTSP_INPUT_CLOSE]" in line:
                     self.reconnects += 1
                 match = AGG.search(line)
@@ -497,18 +560,56 @@ class Worker:
                 elif self.name == "siglip2" and line.startswith(SCORE):
                     score = json.loads(line[len(SCORE):])
                     key = f"{score['camera_id']}/{score['scene']}"
-                    self.record(key, (score["stream_epoch"], score["sample_sequence"]))
+                    self.record(key, (score["stream_epoch"], score["sample_sequence"]),
+                                position=score["monotonic_ms"])
+        if self.log_compaction_available and self.offset >= WORKER_LOG_LIMIT:
+            self.keep_log_tail()
 
-    def record(self, key, value):
-        if key in self.expected and self.total.get(key) != value:
+    def keep_log_tail(self):
+        with self.log.open("rb") as reader:
+            block_size = os.fstatvfs(reader.fileno()).f_frsize
+            # Keep the collapsed range strictly before EOF, even with no new writes.
+            consumed_prefix = (self.offset - 1) // block_size * block_size
+            if consumed_prefix <= 0:
+                return
+            reader.seek(max(0, self.offset - WORKER_LOG_TAIL))
+            if reader.tell():
+                reader.readline()
+            self.log.with_suffix(".previous.log").write_bytes(reader.read(self.offset - reader.tell()))
+        # Collapse a consumed prefix on the same inode. O_APPEND writes keep their
+        # place at EOF, and bytes beyond the reader's cursor remain untouched.
+        try:
+            subprocess.run(["fallocate", "--collapse-range", "--offset", "0", "--length",
+                            str(consumed_prefix), str(self.log)], check=True, capture_output=True, text=True)
+        except InterruptedError:
+            raise
+        except (OSError, subprocess.CalledProcessError) as error:
+            self.log_compaction_available = False
+            print(f"RTSP: log compaction unavailable for {self.name}: {error}", file=sys.stderr, flush=True)
+            return
+        self.offset -= consumed_prefix
+
+    def record(self, key, value, position=None):
+        position = value if position is None else position
+        previous = self.positions.get(key)
+        if key in self.expected and (previous is None or position > previous):
+            self.positions[key] = position
             self.total[key] = value
             self.last[key] = time.monotonic()
+            if key in self.recovering:
+                self.recovering[key] += 1
+                if self.recovering[key] >= 2:
+                    del self.recovering[key]
 
-    def missing(self, seconds, disabled=frozenset()):
+    def missing(self, seconds, disabled=frozenset(), *, confirm_recovery=False):
         expiry = time.monotonic() - seconds
-        return [key for key in self.expected
-                if key.split("/", 1)[0] not in disabled
-                and (key not in self.last or self.last[key] < expiry)]
+        active = [key for key in self.expected if key.split("/", 1)[0] not in disabled]
+        stale = [key for key in active if (key not in self.last or self.last[key] < expiry)]
+        if not confirm_recovery:
+            return stale
+        for key in stale:
+            self.recovering[key] = 0
+        return [key for key in active if key in self.recovering]
 
 
 def stop_workers(workers):
@@ -550,7 +651,8 @@ def cleanup_embeddings(state):
 
 
 class OptionalEmbedding:
-    def __init__(self, run, spec, state, environment, state_file):
+    def __init__(self, run, spec, state, environment, state_file, lease):
+        self.lease = lease
         self.name = spec["name"]
         self.run = run
         self.spec = spec
@@ -593,7 +695,7 @@ class OptionalEmbedding:
             spec = {**self.spec, "argv": [argv[0], "--socket", str(self.socket), *argv[1:]]}
             try:
                 self.socket.unlink(missing_ok=True)
-                self.worker = Worker(self.run, spec, self.environment)
+                self.worker = Worker(self.run, spec, self.environment, self.lease)
             except (OSError, RuntimeError, ValueError) as error:
                 self.retry(error, now)
             else:
@@ -631,7 +733,7 @@ def worker_ready(worker, policy, disabled):
     )
 
 
-def serve(run, interrupt=None, environment=None):
+def serve(run, interrupt=None, environment=None, lease=None):
     specs = load_json(run / "workers.json")
     policy = load_json(run / "policy.json")
     state_file = run / "state.json"
@@ -652,7 +754,10 @@ def serve(run, interrupt=None, environment=None):
             cnn_trace[key] = environment.pop(key)
     disabled_file = policy.get("disabled_file")
     disabled_path = Path(disabled_file) if disabled_file else None
-    disabled = disabled_cameras(disabled_path)
+    loaded = policy.get("input_versions", {})
+    administrative = disabled_cameras(disabled_path)
+    changed = changed_cameras(disabled_path, loaded)
+    disabled = administrative | changed
 
     def request_stop(_signal, _frame):
         nonlocal stopping
@@ -664,10 +769,12 @@ def serve(run, interrupt=None, environment=None):
     write_json(state_file, state)
 
     def poll_all():
-        nonlocal disabled
+        nonlocal disabled, changed, administrative
         if stopping:
             raise InterruptedError
-        updated = disabled_cameras(disabled_path, disabled)
+        administrative = disabled_cameras(disabled_path, administrative)
+        changed = changed_cameras(disabled_path, loaded, changed)
+        updated = administrative | changed
         reenabled = disabled - updated
         disabled = updated
         for worker in workers:
@@ -683,10 +790,12 @@ def serve(run, interrupt=None, environment=None):
     def stale():
         return [key for worker in workers for key in worker.missing(
             policy["cnn_progress_timeout_seconds"] if worker.name == "cnn"
-            else policy["scene_progress_timeout_seconds"], disabled)]
+            else policy["scene_progress_timeout_seconds"], disabled,
+            confirm_recovery=not policy["verify_seconds"])]
 
     def camera_state():
-        return {"disabled_cameras": sorted(disabled),
+        return {"disabled_cameras": sorted(disabled), "pending_input_reload": sorted(changed),
+                "restart_required": sorted({key for worker in workers for key in worker.restart_required}),
                 "disabled_ack": {worker.name: sorted(worker.disabled & disabled) for worker in workers}}
 
     def ready(worker):
@@ -696,7 +805,7 @@ def serve(run, interrupt=None, environment=None):
     try:
         for spec in specs:
             if spec["name"] in EMBEDDING_DEFAULTS:
-                embeddings.append(OptionalEmbedding(run, spec, state, environment, state_file))
+                embeddings.append(OptionalEmbedding(run, spec, state, environment, state_file, lease))
         cnn_environment = environment.copy()
         for embedding in embeddings:
             if embedding.socket is not None:
@@ -715,7 +824,7 @@ def serve(run, interrupt=None, environment=None):
             poll_all()
             worker_environment = ({**cnn_environment, **spec.get("adaface_inline", {})}
                                   if spec["name"] == "cnn" else environment)
-            worker = Worker(run, spec, worker_environment)
+            worker = Worker(run, spec, worker_environment, lease)
             workers.append(worker)
             state["workers"].append(worker.owner)
             write_json(state_file, state)
@@ -831,32 +940,44 @@ def service_owner(directory):
     return load_json(service).get("owner") if service.exists() else None
 
 
-def ensure_available(directory):
-    if alive(service_owner(directory)):
-        raise RuntimeError("A foreground supervisor already owns this pipeline")
-    previous = current_run(directory)
-    if previous:
+def ensure_available(directory, control):
+    if alive(service_owner(control)):
+        raise ExistingRun("A foreground supervisor already owns this pipeline")
+    for previous in {current_run(directory), current_run(control)} - {None}:
         state = snapshot(previous)
         if alive(state.get("owner")) or any(alive(item) for item in state.get("workers", [])):
-            raise RuntimeError(f"Existing owned run: {previous}")
+            raise ExistingRun(f"Existing owned run: {previous}")
         cleanup_embeddings(state)
+
+
+def publish_run(directory, control, run):
+    write_json(control / "current.json", {"run": str(run.resolve())})
+    write_json(directory / "current.json", {"run": run.name})
 
 
 def prepare_run(config, verification=0, foreground=False):
     preflight(config)
     runtime = config["runtime"]
     directory = ROOT / runtime["state_dir"]
+    directory.mkdir(parents=True, exist_ok=True)
+    prune_previous_runs(directory)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
     specs = render(config, run)
     write_json(run / "workers.json", specs)
     disabled_file = config.get("disabled_file")
+    versions = {key: row.get("input_version", "") for key, row in config["cameras"].items()}
     write_json(run / "policy.json", {**runtime, "verify_seconds": verification,
-                                     "disabled_file": disabled_file, "foreground": foreground})
+                                     "disabled_file": disabled_file, "foreground": foreground,
+                                     "input_versions": versions})
     environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
                    "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
                    "GST_REGISTRY": str(run / "gst-registry.bin")}
     if disabled_file:
         environment["AIBOX_PIPELINE_DISABLED_CAMERAS"] = disabled_file
+        loaded = run / "camera-input-versions.txt"
+        loaded.write_text("".join(f"{key} {version or '-'}\n" for key, version in versions.items()),
+                          encoding="ascii")
+        environment["AIBOX_PIPELINE_LOADED_INPUTS"] = str(loaded)
     vendor = ROOT / "runtime_vendor_plugins"
     plugins = [str(ROOT / runtime["plugin_dir"])]
     if vendor.is_dir():
@@ -865,9 +986,9 @@ def prepare_run(config, verification=0, foreground=False):
     return run, specs, environment
 
 
-def start_foreground(path):
+def start_foreground(path, control, lease):
     directory = ROOT / read_sections(path)["runtime"]["state_dir"]
-    state_file = directory / "service.json"
+    state_file = control / "service.json"
     owner = identity(os.getpid())
     stopping = False
 
@@ -877,9 +998,8 @@ def start_foreground(path):
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    with control_lock(directory):
-        ensure_available(directory)
-        write_json(state_file, {"owner": owner, "status": "waiting_config"})
+    ensure_available(directory, control)
+    write_json(state_file, {"owner": owner, "status": "waiting_config"})
     print("Pipeline waiting for committed camera configuration", flush=True)
 
     version = None
@@ -938,10 +1058,10 @@ def start_foreground(path):
                 print("Pipeline waiting for committed camera configuration", flush=True)
                 continue
             run, _, environment = prepare_run(config, foreground=True)
-            write_json(directory / "current.json", {"run": run.name})
+            publish_run(directory, control, run)
             write_json(state_file, {"owner": owner, "status": "running", "run": run.name})
             print(f"RTSP_RUN={run.relative_to(ROOT)}", flush=True)
-            status = serve(run, interrupt=interrupted, environment=environment)
+            status = serve(run, interrupt=interrupted, environment=environment, lease=lease)
             if status == "failed":
                 print(f"Pipeline failed: {snapshot(run).get('error', 'worker shutdown failed')}",
                       file=sys.stderr, flush=True)
@@ -952,23 +1072,30 @@ def start_foreground(path):
         write_json(state_file, {"owner": owner, "status": final_status})
 
 
-def start(config, verification):
-    config = runtime_config(config)
-    validate(config, allow_empty=bool(config.get("disabled_file")))
+def start(config, verification, foreground=False):
     runtime = config["runtime"]
     directory = ROOT / runtime["state_dir"]
-    with control_lock(directory):
-        ensure_available(directory)
-        run, specs, environment = prepare_run(config, verification)
+    control = ownership_directory()
+    with control_lock(control), ownership_lock(control) as lease:
+        ensure_available(directory, control)
+        run, specs, environment = prepare_run(config, verification, foreground=foreground)
+        publish_run(directory, control, run)
+        command = [sys.executable, __file__, "--serve", str(run), "--lease-fd", str(lease)]
+        if foreground:
+            print(f"RTSP_RUN={os.path.relpath(run, ROOT)}", flush=True)
+            write_json(run / "state.json", {
+                "status": "starting", "owner": identity(os.getpid()), "workers": [],
+            })
+            os.set_inheritable(lease, True)
+            os.execve(sys.executable, command, environment)
         with (run / "supervisor.log").open("wb") as output:
-            supervisor = subprocess.Popen([sys.executable, __file__, "--serve", str(run)],
+            supervisor = subprocess.Popen(command, pass_fds=(lease,),
                                           env=environment, stdin=subprocess.DEVNULL, start_new_session=True,
                                           stdout=output, stderr=subprocess.STDOUT)
         wait_until(lambda: snapshot(run) or supervisor.poll() is not None, 5, "Supervisor did not initialize")
         if not snapshot(run):
             raise RuntimeError(f"Supervisor failed to initialize; see {run / 'supervisor.log'}")
-        write_json(directory / "current.json", {"run": run.name})
-    print(f"RTSP_RUN={run.relative_to(ROOT)}", flush=True)
+    print(f"RTSP_RUN={os.path.relpath(run, ROOT)}", flush=True)
 
     def result():
         state = snapshot(run)
@@ -986,15 +1113,17 @@ def start(config, verification):
 
 def stop(config):
     directory = ROOT / config["runtime"]["state_dir"]
-    with control_lock(directory):
-        owner = service_owner(directory)
+    control = ownership_directory()
+    with control_lock(control):
+        owner = service_owner(control)
         if alive(owner):
             signal_owned(owner, signal.SIGTERM)
             wait_until(lambda: not alive(owner), STOP_SECONDS + 8, "Foreground supervisor did not exit")
-        run = current_run(directory)
+        run = current_run(control) or current_run(directory)
         if run is None:
-            print("No owned run")
-            return 0
+            with ownership_lock(control):
+                print("No owned run")
+                return 0
         state = snapshot(run)
         owner = state.get("owner")
         if alive(owner):
@@ -1002,13 +1131,16 @@ def stop(config):
             wait_until(lambda: not alive(owner), STOP_SECONDS + 8, "Supervisor did not exit")
         state = snapshot(run)
         forced = stop_workers(state.get("workers", []))
-        cleanup_embeddings(state)
-        if forced:
-            state.update(status="failed", forced_pids=forced)
-            write_json(run / "state.json", state)
-        elif state.get("status") not in TERMINAL:
-            state.update(status="stopped")
-            write_json(run / "state.json", state)
+        # An unrecorded worker may still hold the lease after an interrupted
+        # start. In that case report the active lease and preserve its state.
+        with ownership_lock(control, wait_seconds=2):
+            cleanup_embeddings(state)
+            if forced:
+                state.update(status="failed", forced_pids=forced)
+                write_json(run / "state.json", state)
+            elif state and state.get("status") not in TERMINAL:
+                state.update(status="stopped")
+                write_json(run / "state.json", state)
         print(json.dumps(state, indent=2))
         return int(bool(forced or state.get("forced_pids")))
 
@@ -1027,18 +1159,27 @@ def main():
     parser.add_argument("--foreground", action="store_true",
                         help="Keep running under systemd and watch committed camera configuration")
     parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--lease-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
-        return int(serve(args.serve) == "failed")
+        if args.lease_fd is not None:
+            os.set_inheritable(args.lease_fd, False)
+        return int(serve(args.serve, lease=args.lease_fd) not in {"passed", "stopped"})
     if args.foreground:
-        if args.command != "start" or args.config.suffix.lower() == ".json" or args.verify_seconds:
+        if (args.command != "start" or args.config.suffix.lower() == ".json"
+                or args.verify_seconds or args.check or args.print_rules):
             parser.error("--foreground requires start, a TXT snapshot and no verification window")
-        return start_foreground(args.config)
+        control = ownership_directory()
+        control.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with ownership_lock(control) as lease:
+            return start_foreground(args.config, control, lease)
     if args.verify_seconds < 0:
         parser.error("--verify-seconds cannot be negative")
     config = load_json(args.config) if args.config.suffix.lower() == ".json" else load_split_config(args.config)
     if args.command == "stop":
         return stop(config)
+    if not args.print_rules:
+        config = runtime_config(config)
     disabled_file = config.get("disabled_file")
     validate(config, allow_empty=args.all_slot_rules or bool(disabled_file and Path(disabled_file).is_file()))
     if args.check:
@@ -1046,7 +1187,7 @@ def main():
     elif args.print_rules:
         print(rule_fragment(config, all_slots=args.all_slot_rules), end="")
     elif args.command == "start":
-        return start(config, args.verify_seconds)
+        return start(config, args.verify_seconds, foreground=args.foreground)
     else:
         parser.error("specify start, stop, --check or --print-rules")
     return 0
@@ -1055,5 +1196,8 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except ExistingRun as error:
+        print(f"RTSP: {error}", file=sys.stderr)
+        sys.exit(73)
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         sys.exit(f"RTSP: {error}")

@@ -12,6 +12,8 @@
 namespace fs = std::filesystem;
 namespace aibox::siglip {
 namespace {
+constexpr std::uintmax_t kDiskReserveBytes = 5ULL * 1024 * 1024 * 1024;
+
 void AtomicCreate(const std::string& path, const std::string& text) {
   fs::create_directories(fs::path(path).parent_path());
   const std::string temporary = path + ".tmp." + std::to_string(getpid()) + "." +
@@ -72,9 +74,21 @@ struct Builder {
 };
 }  // namespace
 
-EmbeddingOutbox::EmbeddingOutbox(const WorkerConfig& config) : config_(config) {
+EmbeddingOutbox::EmbeddingOutbox(const WorkerConfig& config, SpaceProbe space_probe)
+    : config_(config), space_probe_(space_probe) {
   fs::create_directories(config.outbox_dir);
   fs::create_directories(config.failure_dir);
+}
+bool EmbeddingOutbox::HasDiskHeadroom() const {
+  for (const auto* directory : {&config_.outbox_dir, &config_.failure_dir}) {
+    std::error_code error;
+    const auto space = space_probe_(*directory, error);
+    if (error || space.available <= kDiskReserveBytes) return false;
+  }
+  return true;
+}
+void EmbeddingOutbox::RequireDiskHeadroom() const {
+  if (!HasDiskHeadroom()) throw std::runtime_error("embedding disk reserve reached");
 }
 std::string EmbeddingOutbox::SuccessPath(const std::string& alarm_id) const {
   return (fs::path(config_.outbox_dir) /
@@ -114,6 +128,7 @@ bool EmbeddingOutbox::HasSuccess(const AlarmTask& task) const {
 void EmbeddingOutbox::WriteSuccess(const AlarmTask& task, const PreparedImage& image,
                                    const Embedding& embedding) const {
   if (HasSuccess(task)) return;
+  RequireDiskHeadroom();
   Builder builder;
   builder.S("schema", "aibox.siglip_embedding.v1");
   builder.S("alarm_id", task.alarm_id);
@@ -155,6 +170,7 @@ bool EmbeddingOutbox::HasFailure(std::uint64_t sequence) const {
 void EmbeddingOutbox::WriteFailure(const Delivery& delivery, const AlarmTask* task,
                                    const std::string& stage, const std::string& reason) const {
   if (HasFailure(delivery.stream_sequence)) return;
+  RequireDiskHeadroom();
   Builder builder;
   builder.S("schema", "aibox.siglip_failure.v1");
   builder.S("alarm_id", task ? task->alarm_id : "");

@@ -2,14 +2,18 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
-case "${1:-}" in
-  --check|--print-rules|--help|-h)
-    exec python3 tools/rtsp_supervisor.py "$@"
-    ;;
-esac
+foreground=0
+for arg in "$@"; do
+  case "$arg" in
+    --check|--print-rules|--help|-h) exec python3 tools/rtsp_supervisor.py "$@" ;;
+    --foreground) foreground=1 ;;
+  esac
+done
 
 export AIBOX_ROOT="$PWD"
-bash scripts/_start_adreno_weston_forceon.sh
+if (( ! foreground )); then
+  bash scripts/_start_adreno_weston_forceon.sh
+fi
 source scripts/runtime_graphics_env.sh
 source scripts/aibox_graphics_gate.sh
 aibox_graphics_gate_for_start

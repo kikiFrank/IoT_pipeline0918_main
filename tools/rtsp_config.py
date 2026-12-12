@@ -131,7 +131,8 @@ def load_split_config(path):
             continue
         if camera_id in cameras or camera_id in dormant_cameras:
             raise ValueError(f"{child}: repeated camera ID {camera_id}")
-        camera = {"source": stream.pop("rtsp_url"), "stream": stream, "inference": inference}
+        camera = {"source": stream.pop("rtsp_url"), "stream": stream, "inference": inference,
+                  "input_version": stream.pop("input_version", "")}
         if "algorithm" in inference:
             camera["cnn"] = profile_by_code[inference.pop("algorithm")]
         if "scenes" in inference:

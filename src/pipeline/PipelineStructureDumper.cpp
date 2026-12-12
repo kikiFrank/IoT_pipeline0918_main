@@ -24,11 +24,12 @@ Status PipelineStructureDumper::Dump(const ExecutionPlan& plan,
 
 std::string PipelineStructureDumper::RedactUrl(const std::string& url) const {
   if (!opts_.redact_sensitive_url) return url;
-  auto p = url.find("rtsp://");
-  if (p != 0) return url;
-  auto at = url.find('@', 7);
-  if (at == std::string::npos) return url;
-  return "rtsp://<redacted>@" + url.substr(at + 1);
+  if (url.rfind("rtsp://", 0) != 0 && url.rfind("rtsps://", 0) != 0) return url;
+  const auto authority = url.find("://") + 3;
+  const auto end = url.find_first_of("/?#", authority);
+  const auto at = url.find('@', authority);
+  if (at == std::string::npos || at >= end) return url;
+  return url.substr(0, authority) + "<redacted>@" + url.substr(at + 1);
 }
 
 std::string PipelineStructureDumper::BuildText(const ExecutionPlan& plan) const {
