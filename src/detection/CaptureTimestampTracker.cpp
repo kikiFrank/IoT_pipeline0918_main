@@ -31,7 +31,19 @@ void CaptureTimestampTracker::Record(const std::string& camera_id,
   auto& q = by_camera_[key];
   q.push_back(Entry{frame_id, unix_ms});
   while (q.size() > kPerCameraBound) q.pop_front();
+  auto& history = recent_[key];
+  history.push_back(q.back());
+  if (history.size() > kPerCameraBound) history.pop_front();
   ++records_;
+}
+
+uint64_t CaptureTimestampTracker::Lookup(const std::string& camera_id, uint64_t frame_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto found = recent_.find(camera_id);
+  if (found == recent_.end()) return 0;
+  for (auto it = found->second.rbegin(); it != found->second.rend(); ++it)
+    if (it->frame_id == frame_id) return it->unix_ms;
+  return 0;
 }
 
 uint64_t CaptureTimestampTracker::Take(const std::string& camera_id,
@@ -84,6 +96,7 @@ uint64_t CaptureTimestampTracker::Records() const {
 void CaptureTimestampTracker::Reset() {
   std::lock_guard<std::mutex> lock(mu_);
   by_camera_.clear();
+  recent_.clear();
   last_emitted_ms_.clear();
   misses_ = 0;
   regress_fixes_ = 0;

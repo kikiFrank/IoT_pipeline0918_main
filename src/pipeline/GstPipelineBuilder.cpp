@@ -11,6 +11,7 @@
 #include "aibox/face/face_mask_policy.hpp"
 #include "aibox/pipeline/FaceOcOverlay.hpp"
 #include "aibox/pipeline/PpeTracking.hpp"
+#include "aibox/pipeline/TrackManager.hpp"
 #include "aibox/media/AnomalySnapshotService.hpp"
 
 #include <gst/video/video.h>
@@ -2381,7 +2382,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           std::vector<std::string> cameras;
           cameras.reserve(tmux.stream_inputs.size());
           for (const auto& input : tmux.stream_inputs) cameras.push_back(input.camera_id);
-          if (!AttachPpeTracking(mmux, cameras, &err)) {
+          if (!AttachPpeTracking(mmux, cameras, &err, TrackFrames(), TrackerFps())) {
             gst_object_unref(result.pipeline);
             return {Status::Error("PPE_TRACKER_ATTACH_FAILED", sfx + ": " + err),
                     GstPipelineBuildResult{}};
@@ -2513,7 +2514,14 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           gst_bin_add_many(GST_BIN(result.pipeline),
                            faceinfer, q_face_out, nullptr);
           if (const char* model = g_getenv("AIBOX_ADAFACE_INLINE_MODEL"); model && *model) {
-            Status metadata = AttachAdaFaceMetadata(result.pipeline, faceinfer, grp);
+            if (TracksEnabled() && !AttachTrackSignals(faceinfer)) {
+              gst_object_unref(result.pipeline);
+              return {Status::Error("FACE_SAMPLE_SIGNAL_MISSING", "Update qtifaceinfer"),
+                      GstPipelineBuildResult{}};
+            }
+            // Do not copy per-candidate vectors to the legacy detection feed.
+            Status metadata = TracksEnabled() ? Status::Ok() :
+                AttachAdaFaceMetadata(result.pipeline, faceinfer, grp);
             if (!metadata.ok) {
               gst_object_unref(result.pipeline);
               return {metadata, GstPipelineBuildResult{}};
@@ -3221,38 +3229,20 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
             stage.stage_id.c_str(), joined.c_str());
   }
 
-  // Set module property. gst_util_set_object_arg fails for custom GEnum.
-  // Use GType-based lookup with the registered type name.
-  {
-    gint val = 0;
-    GType type = g_type_from_name("GstMLPostProcessModules");
-    if (!type) type = g_type_from_name("GstMLModules");
-    fprintf(stderr, "[DBG module] stage=%s nick=%s gtype=%lu\n",
-            stage.stage_id.c_str(), stage.postprocess_module.c_str(),
-            (unsigned long)type);
-    if (type) {
-      GEnumClass *ec = static_cast<GEnumClass*>(g_type_class_ref(type));
-      if (ec) {
-        fprintf(stderr, "[DBG module] enum_class=%p n_values=%u\n",
-                (void*)ec, ec->n_values);
-        for (guint i = 0; i < ec->n_values; i++) {
-          fprintf(stderr, "[DBG module]   nick[%u]=%s value=%d\n",
-                  i, ec->values[i].value_nick, ec->values[i].value);
-        }
-        GEnumValue *ev = g_enum_get_value_by_nick(
-            ec, stage.postprocess_module.c_str());
-        if (ev) {
-          val = static_cast<gint>(ev->value);
-          g_object_set(post, "module", val, nullptr);
-        }
-        g_type_class_unref(ec);
-      }
-    }
-    // Verify
-    guint check = 0;
-    g_object_get(post, "module", &check, nullptr);
-    fprintf(stderr, "[DBG module] final check=%u\n", check);
-  }
+  // System and private plugins enumerate different modules. Resolve the nick
+  // through the actual element's property, regardless of registry load order.
+  auto* prop = g_object_class_find_property(G_OBJECT_GET_CLASS(post), "module");
+  if (!prop || !G_IS_PARAM_SPEC_ENUM(prop))
+    return Status::Error("POSTPROCESS_MODULE_PROPERTY", stage.stage_id);
+  GEnumValue* module = g_enum_get_value_by_nick(
+      G_PARAM_SPEC_ENUM(prop)->enum_class, stage.postprocess_module.c_str());
+  if (!module)
+    return Status::Error("POSTPROCESS_MODULE_MISSING", stage.postprocess_module);
+  g_object_set(post, "module", module->value, nullptr);
+  gint actual = 0;
+  g_object_get(post, "module", &actual, nullptr);
+  if (actual != module->value)
+    return Status::Error("POSTPROCESS_MODULE_MISMATCH", stage.postprocess_module);
 
   // settings 必须是 JSON, 且置信度为百分制(0-100)。QTI 后处理模块 Configure()
   // 解析该 JSON, 格式错误会导致 "Failed to set module options!"。
@@ -3266,7 +3256,9 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
     if (!std::isfinite(nms) || nms <= 0.0f || nms > 1.0f)
       return Status::Error("PPE_NMS_RANGE", "nms_iou_thresh must be in (0,1]");
     std::snprintf(settings, sizeof(settings),
-        "{\"confidence\": %.1f, \"nms-iou\": %.6f}", conf, nms);
+        TracksEnabled() && IsPpeStage(stage)
+          ? "{\"confidence\": %.1f, \"nms-iou\": %.6f, \"tracker-confidence\": 10.0}"
+          : "{\"confidence\": %.1f, \"nms-iou\": %.6f}", conf, nms);
     fprintf(stderr, "[PPE_POSTPROCESS] confidence=%.6f nms_iou=%.3f results=%d\n",
         stage.model_postprocess.confidence_thresh, nms, stage.model_postprocess.results);
   } else {
@@ -4167,7 +4159,7 @@ Status GstPipelineBuilder::BuildBatchStage(
 
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
-    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err))
+    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
       return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;
@@ -4425,7 +4417,7 @@ Status GstPipelineBuilder::BuildBatchCascadeStage(
     if (!st.ok) return st;
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
-    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err))
+    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
       return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;

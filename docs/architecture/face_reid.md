@@ -1,0 +1,160 @@
+# 人体轨迹、OSNet 与最佳人脸
+
+2026-12-14 · 统一 RTSP 入口。仓库快照与 165 板正式服务均为 12 路 Face 与 ReID 开启单盒本地模式。第 1–5 节描述 `tracking.enabled=1` 且 `local_sample_output=0` 的上报路径。启用条件及排障见 [运行手册](../engineering-notes/08_face_reid_runbook.md)，实测范围见 [165 板测试记录](../../tests/face_reid/20261214_single_box/REPORT.md)。
+
+## 单盒本地模式
+
+在 `[tracking]` 设 `enabled=1`、`local_sample_output=1`，按 `face_cameras` 和 `body_cameras` 名单取样。开关缺省为 0。开启后仍发轨迹位置，不发布最佳人脸事件，不在轨迹内携带人体特征。原有全图隐私绘制继续运行。
+
+```mermaid
+flowchart LR
+    T["单镜 ByteTrack 与逻辑轨迹"] --> F["人体上部 ROI · SCRFD"]
+    F --> G["唯一归属与几何预检 · BGR 对齐"]
+    G --> Q["eDifFIQA 排序 · 能更新时提取 AdaFace"]
+    T --> B["原帧人体框 · OSNet 与等比小图"]
+    B --> S["五项质量 · 最佳单帧与 Top-3"]
+    S --> I["同进程共享身份库 · 同镜冲突排除"]
+    Q --> W["确认轨迹结束后异步写样本"]
+    S --> W
+    I --> W
+    I --> V["Live View 仅绘制已确认的盒内 ReID 编号"]
+    T --> P["位置事件"]
+```
+
+- 人脸按置信度 0.50 和双眼水平间距相对脸宽的 0.10–0.18 区间计算几何分，零分跳过。模型原始分相同时选几何分较高、帧号较小的样本。
+- 人体依次区分三秒内的同镜短断重接与跨轨身份复用。第五次有效观测确认轨迹。两个不同有效帧互相支持后才分配身份。仅首帧孤立时，后两帧一致可替代它。未绑定时继续补样，已绑定后按五秒间隔刷新。图库默认保留 256 人，空闲 120 秒过期，重启清空。不同运行周期的同号身份没有关联。
+- [身份管理](../../src/reid/BodyIdentityManager.cpp) 按来源轨迹和模板两层打分。阈值沿用 OSNet 配置。同镜共现排除冲突后，TrackManager 将当前帧已确认的身份写入对应人体 ROI 的 `box-person-id`。[画面叠加](../../plugins/trackidoverlay/track_id_overlay.cpp) 仅绘制此字段的数字部分，例如日志与人体 JSON 中的 `P000006` 在画面显示为 `6`。身份待定时保留原检测框，不显示编号。ByteTrack 的 `tracking-id` 仅供内部跟踪。
+- [写入器](../../src/media/TrackSampleWriter.cpp) 在 `media_dir` 下分 `best_face`、`best_body` 两类，每类每条已确认逻辑轨迹至多一组 JPEG、512 维 Float32 NPY 和 JSON。向量与图片取自同帧，Top-3 聚合向量只用于内存检索。组目录按相机、UTC 日期和 `session_track_frame` 命名。写入器按每类 64 MiB、24 小时、磁盘最低剩余 256 MiB 回收自有样本，队列上限为 32 组和 6 MiB 图像。
+- [165 板测试记录](../../tests/face_reid/20261214_single_box/REPORT.md) 区分合成回放、历史向量、实流与完整硬件联调。
+
+## 1. 运行边界
+
+`[tracking]` 控制轨迹聚合与两条上报链。上报模式不生成盒内身份，画面保留检测标注，不显示临时轨迹编号。单盒本地模式支持同盒跨镜关联，不查询人脸库。正式服务配置与测试快照分开管理。
+
+```mermaid
+flowchart TB
+    S["Supervisor 解析 TXT、校验模型与相机"] --> C["主进程 · 多路 NV12 与帧时钟"]
+    C --> D["PPE 1210 · 人体和手势"]
+    D --> P["PpeTracking · 每路 ByteTrack"]
+    P --> T["TrackManager · 按相机和会话维护轨迹"]
+    P --> R["公开检测结果 · 按配置串接 Light"]
+    R --> V["全帧 SCRFD · 打码元数据"]
+    V --> O["标注流、检测事件、原有抓拍"]
+    R -. "允许时共享原帧" .-> L["SigLIP2 Scene · 原协议"]
+    T -->|"人体名单 · 选择本帧目标"| B["OsNetProducer · GPU 裁剪"]
+    B -->|"共享槽"| W["aibox_osnet_worker"]
+    W -->|"512 维结果"| T
+    V <-->|"person-roi / face-sample"| T
+    V -->|"人脸名单 · 原帧人体区域"| F["ROI SCRFD → 五点对齐 → FIQA → AdaFace"]
+    F -->|"候选与原图坐标"| T
+    T --> Q["有界队列 → Core NATS"]
+    Q --> M["aibox-mqtt-client → MQTT"]
+```
+
+箭头含控制流。全图与局部 SCRFD 在 `qtifaceinfer` 内承担不同职责。局部识别读取同帧原始像素，全图结果供隐私绘制。局部裁剪不会从已打码的 RTSP 重新解码。关闭场景、Light 与更改跟踪名单互相独立。
+
+| 入口 | 负责的状态与调用 |
+|---|---|
+| [Supervisor](../../tools/rtsp_supervisor.py) 的 `tracking_environment`、[配置加载](../../tools/rtsp_config.py) | 检查重复或未知相机、模型依赖与设备参数。为 CNN 传入运行环境，按需启动 OSNet Worker |
+| [main.cpp](../../main.cpp) 的 `TrackingRun`、[构图器](../../src/pipeline/GstPipelineBuilder.cpp) | 管理一次运行的聚合器，在 PPE 的 `qtimetamux` 后装探针，为人脸插件绑定两个信号 |
+| [PpeTracking](../../src/pipeline/PpeTracking.cpp)、[跟踪接口](../../include/aibox/pipeline/TrackManager.hpp) | 每相机独立跟踪，复制位置值、传帧标识与 epoch。对同一帧先观察，再选择人体目标 |
+| [TrackManager](../../src/pipeline/TrackManager.cpp) 的 `Observe / Select / BodyResult / Roi / Candidate` | 管理轨迹、两种候选及其时间戳。异步回调回到原会话。`Publish` 在线程中编码和发送 |
+| [CaptureTimestampTracker](../../src/detection/CaptureTimestampTracker.cpp) | `Lookup` 查询非消费式帧时间记录，与既有 `Take` 共存。时间来自盒端探针，不能据此假设相机曝光时钟已同步 |
+
+## 2. 人体候选与生命周期
+
+PPE Head 1210 的 `human` 与 `gesture` 合并作为人体跟踪候选。跟踪模式打开时，后处理将正常阈值以下、达到跟踪下限的候选临时标为 `AiboxTrackPerson`。在 PPE 合帧探针中取走私有数据，常规告警与画框仍按 0.70。独立轨迹消息允许包含低置信度的续轨观测。
+
+| 参数 | 当前实现与含义 |
+|---|---|
+| 检测门槛 | 跟踪候选 0.10，高分匹配与新建 0.50，首轮匹配代价阈值 0.80。人体余弦相似度的 0.80 是另一项参数 |
+| ByteTrack | `frame-rate` 为 6、7 或 8，`track-buffer=90` 按 30 Hz 缩放。8 Hz 下对应 24 个漏检周期。配置不限制源视频 FPS |
+| 聚合器 | 每路最多 128 个活动条目。不同观测帧累计 5 次起报，无需特征。普通更新在每相机间隔达到 330 ms 的观察轮批量生成 |
+| 时钟 | 生命周期、调度与过期使用单调时钟。`timestamp_ms` 取帧采集时间。帧回退、epoch 或画幅变化会结束旧会话。重复帧不重复计数 |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Tentative
+    Tentative --> Active: 累计五次观测并发 start
+    Tentative --> Active: 首条向量重接已起报的旧轨
+    Tentative --> [*]: 超时且未起报
+    Active --> Active: 有观测时按相机节奏 update
+    Active --> Missing: 暂无观测
+    Missing --> Active: 未满三秒且同 ID 恢复或同镜重接
+    Missing --> Closed: 距末次观测已满三秒
+    Active --> Closed: 会话重置或正常停机
+    Missing --> Closed: 会话重置或正常停机
+    Closed --> [*]: end 后可附一张最佳人脸
+```
+
+上图的 Missing 是便于理解的逻辑状态，代码以 `seen` 和当前时间计算。聚合器的 `Close` 方法还会为每个会话排入 `session_end`，普通单轨超时仅结束该轨。消息是尽力投递，异常退出时接收方仍需独立超时回收。
+
+**键的作用域**　跟踪器的数值 ID 只在单镜局部有效。对外 `objects[].id` 是轨迹 UUID，`track_id` 在人脸侧引用它。关联使用 `device_id + camera_id + session_id + 轨迹 UUID`。`epoch` 用来阻止晚到回调写入新会话。画面标号、告警 ID、人脸 `object_id` 和服务器全局人员 ID 均有独立用途。
+
+## 3. 人体特征与同镜重接
+
+[OsNetProducer](../../plugins/osnet/OsNetProducer.cpp) 只给本轮选中的人体做 GPU 预处理。新模式将结果送入 `AcceptBody`，跳过旧 `PersonAssociation` 共享图库。模型输入为 RGB，张量高 256、宽 128。它与人脸用的 BGR 张量完全分开。
+
+```mermaid
+flowchart TD
+    A["同相机同帧候选"] --> B{"在人体名单且满足采样条件？"}
+    B -->|否| N["继续发位置"]
+    B -->|是| C["优先无样本、较早尝试、面积乘置信度较大"]
+    C --> D["GPU 人体裁剪 → OSNet → L2 归一化"]
+    D --> E{"epoch、请求帧、时限有效？"}
+    E -->|否| N
+    E -->|是| F{"未起报且首次得到人体向量？"}
+    F -->|是| G["仅检索同相机已消失且时空接近的旧轨"]
+    G --> H{"最高余弦及领先差满足条件？"}
+    H -->|是| I["沿用旧 UUID、命中数、历史样本与更优脸"]
+    H -->|否| J["保留独立轨迹"]
+    F -->|否| K["保存最近三条向量"]
+    I --> K
+    J --> K
+    K --> L["下一条位置或结束消息附本次新向量"]
+```
+
+- 采样下限为宽 24、高 60、置信度 0.50。相机选择间隔至少 350 ms，同轨再次尝试至少 600 ms，已有样本后距上次成功至少 5 秒。实际频率还受帧率、拥挤度和 Worker 可用性影响。
+- 只接收匹配当前请求且尝试后不超过 2 秒的结果。待选旧轨末帧须早于新片段首帧，失联不足 3 秒，中心距离不超过两框较大高度的 1.5 倍。对每条旧轨取最多三个历史向量中的最高余弦值。默认要求最高值至少 0.80，领先次优至少 0.06。
+- 已起报的新轨不会事后与另一已发布 ID 合并。人体向量仅保存在内存的短窗口。`dirty` 控制增量输出，新增多条时仅携带最新一条及其实际采样时间。没有人体图片消息。
+
+## 4. 同帧人脸选优
+
+```mermaid
+sequenceDiagram
+    participant P as PPE 探针
+    participant T as TrackManager
+    participant F as qtifaceinfer
+    participant A as InlineAdaFace
+    participant Q as 发送线程
+    P->>T: Observe 相机、epoch、帧号、PTS、尺寸、人体
+    F->>T: person-roi 请求本帧目标
+    alt 有可采候选
+        T-->>F: 偶数边界 ROI、局部 ID、epoch
+        F->>F: 原图 NV12 局部 SCRFD 与坐标回映
+        opt 区域内恰有一张可处理人脸
+            F->>A: 五点相似变换与 BGR 张量
+            A->>A: eDifFIQA-T 评分及 AdaFace 取向量
+            A-->>T: face-sample 含图、向量、原始分、帧键
+            T->>T: 核对归属并保留同轨最高分样本
+        end
+    else 无可采候选
+        T-->>F: 跳过本次识别
+    end
+    T->>Q: 确认轨迹结束时先排 end
+    opt 有合格候选
+        T->>Q: 排入一份同帧最佳人脸
+    end
+```
+
+1. 人脸名单内每路保留最近 24 帧的观测元数据。帧号、合帧后的 PTS 和尺寸必须一致。每路至少间隔 200 ms，单轨至少间隔 300 ms，置信度至少 0.50。优先较久未取样的轨迹，再按首帧排序。
+2. 原图人体框左右各扩宽度的 1/8，向上扩高度的 1/8，下沿止于框顶加约 2/3 框高。裁至原图并按 NV12 偶数边界对齐。[PersonRoi](../../plugins/adaface/PersonRoi.hpp) 核验双平面偏移、步长和长度，回映人脸框及五点坐标。此处理保留现有分辨率，不能恢复上游已缩掉的像素。
+3. [FacePrecheck](../../plugins/adaface/FacePrecheck.hpp) 只保留合法框、有限数值与可逆变换检查。使用[统一五点模板](../../plugins/qtifaceinfer/face_preprocess/inverse_affine.hpp)，左眼目标从 (38.2946, 59.6963) 改为 (38.2946, 51.6963)，其余点同样上移 8 像素。CPU 求逆矩阵，[OpenCL](../../plugins/adaface/adaface_preprocess.cl) 依矩阵重采样。没有附加的三段几何质量筛选。
+4. [InlineAdaFace](../../plugins/adaface/InlineAdaFace.cpp) 将同一 112×112 BGR U16 输入分别交给 eDifFIQA-T 与 AdaFace。当前每个有效候选都尝试提取特征。回调再次核对所选 ID 和 epoch，人脸中心须唯一落入选中人体框。用原始质量分严格择优，同分保留先到样本。没有绝对入库分数线。
+5. 只为已确认且存在候选的轨迹在结束时生成一次图文消息。图像由所选 BGR 张量还原，转为 JPEG 编码所需的 RGB，质量参数 92。人脸向量来自压缩前的同一张对齐脸。长驻人员需等关轨才能出现，首脸实时展示尚需另作产品决定。
+
+## 5. 交接与故障界限
+
+[消息契约](data_contracts.md#7-轨迹与最佳人脸) 记录两种坐标、时间、QoS 和丢弃行为。抓拍、轨迹与场景属于不同链路。开启 tracking 会跳过旧 `FaceCropWriter`，既有异常抓拍仍可写入媒体目录。关闭 tracking 且保留 Face 时，旧写盘路径可恢复。仅关闭 MQTT 转发不会停止检测、取样或本地发布。
+
+关联文档 · [架构决策](../decisions/ADR-0001-local-track-best-face.md) · [生命周期](runtime_lifecycle.md) · [插件接口](plugin_catalog.md) · [模块映射](module_map.md)

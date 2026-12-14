@@ -43,6 +43,7 @@ class Module : public IModule {
   LogCallback logger_;
   LabelsParser labels_parser_;
   float threshold_ = 0.001f;
+  float tracker_threshold_ = 1.0f;  // No additional detections unless configured.
   float nms_iou_ = 0.65f;
   bool logged_tensor_ = false;
 };

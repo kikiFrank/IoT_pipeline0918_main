@@ -1,0 +1,135 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import rtsp_supervisor as supervisor
+from rtsp_config import load_split_config, read_sections
+
+
+class TrackingConfigTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT.parent)
+        self.addCleanup(tmp.cleanup)
+        self.run = Path(tmp.name)
+        directory = self.run / "snapshot"
+        shutil.copytree(ROOT / "config_snapshots/unified_rtsp", directory)
+        self.entry = directory / "pipeline_unified_rtsp.txt"
+
+    def configure(self, **sections):
+        text = self.entry.read_text(encoding="utf-8")
+        for section, settings in sections.items():
+            for key, value in settings.items():
+                pattern = rf"(?m)(^\[{section}\]\n(?:[^\[\n].*\n)*?^{key}=)[^\n]*"
+                text, changed = re.subn(pattern, lambda match: match[1] + str(value), text)
+                self.assertEqual(changed, 1, f"{section}.{key}")
+        self.entry.write_text(text, encoding="utf-8")
+        return load_split_config(self.entry)
+
+    def test_tracking_once_per_cnn_and_no_disabled_models(self):
+        original = load_split_config(self.entry)
+        config = self.configure(
+            light={"enabled": 0}, siglip2={"enabled": 0}, osnet={"enabled": 1},
+            tracking={"enabled": 1, "local_sample_output": 0, "face_cameras": "cam-005",
+                      "body_cameras": "cam-005, cam-001"})
+        supervisor.validate(config)
+        workers = {item["name"]: item for item in supervisor.render(config, self.run)}
+        self.assertEqual(set(workers), {"cnn", "osnet"})
+        self.assertEqual(workers["cnn"]["expected"], list(original["cameras"]))
+        self.assertEqual(len(workers["cnn"]["expected"]), 12)
+        self.assertEqual(workers["cnn"]["tracking"], {
+            "AIBOX_TRACKS_ENABLED": "1", "AIBOX_FACE_CAMERAS": "cam-005",
+            "AIBOX_BODY_CAMERAS": "cam-005,cam-001", "AIBOX_TRACKER_FPS": "8",
+            "AIBOX_EDIFFIQA_MODEL": str(ROOT / "data/models/face" / supervisor.FIQA_BIN),
+        })
+        self.assertNotIn("tracking", workers["osnet"])
+        self.assertIn("adaface_inline", workers["cnn"])
+        self.assertNotIn("--scene-frame-socket", workers["cnn"]["argv"])
+        native = self.run / "config"
+        self.assertFalse((native / "light-model.txt").exists())
+        self.assertEqual(read_sections(native / "ppe-algorithm.txt")["algorithm"]["type"], "single")
+        self.assertEqual(read_sections(native / "pipeline.txt")["timemux"], original["cnn"]["settings"]["timemux"])
+        self.assertEqual(supervisor.rule_fragment(config, all_slots=True), "")
+        self.assertNotIn("scenes", read_sections(native / "cam-004.txt")["inference"])
+        self.assertNotEqual(supervisor.worker_settings(original), supervisor.worker_settings(config))
+
+    def test_missing_disabled_includes_and_binaries_are_not_required(self):
+        for name in ("models/light.txt", "algorithms/light.txt", "models/siglip2.txt"):
+            (self.entry.parent / name).unlink()
+        config = self.configure(light={"enabled": 0}, siglip2={"enabled": 0})
+        with patch.object(Path, "exists", autospec=True, side_effect=lambda p: (
+                "siglip" not in str(p).lower() and "light" not in str(p).lower())), \
+                patch("rtsp_supervisor.socket.create_connection"), patch("rtsp_supervisor.socket.socket"):
+            supervisor.preflight(config)
+
+    def test_renamed_model_cannot_replace_bgr(self):
+        model = self.run / supervisor.FIQA_BIN
+        model.write_bytes(b"unexpected model with identical name")
+        config = self.configure(tracking={"enabled": 1, "face_cameras": "cam-001",
+                                          "ediffiqa_model": model.as_posix()})
+        with self.assertRaisesRegex(ValueError, "BGR model SHA-256 mismatch"):
+            supervisor.preflight(config)
+
+    def test_local_face_and_reid_keep_existing_scene_workers(self):
+        config = load_split_config(self.entry)
+        supervisor.validate(config)
+        cameras = ",".join(sorted(config["cameras"]))
+        workers = {s["name"]: s for s in supervisor.render(config, self.run)}
+        self.assertEqual(set(workers), {"cnn", "osnet", "siglip2"})
+        cnn = workers["cnn"]
+        self.assertIn("adaface_inline", cnn)
+        self.assertEqual(cnn["tracking"]["AIBOX_LOCAL_SAMPLE_OUTPUT"], "1")
+        self.assertIn("AIBOX_EDIFFIQA_MODEL", cnn["tracking"])
+        self.assertEqual(cnn["tracking"]["AIBOX_FACE_CAMERAS"], cameras)
+        self.assertEqual(cnn["tracking"]["AIBOX_BODY_CAMERAS"], cameras)
+
+    def test_empty_lists_do_not_start_any_embedding_model(self):
+        config = self.configure(tracking={"enabled": 1, "fps": 6, "face_cameras": "",
+                                          "body_cameras": ""}, osnet={"enabled": 1})
+        supervisor.validate(config)
+        workers = {spec["name"]: spec for spec in supervisor.render(config, self.run)}
+        self.assertEqual(set(workers), {"cnn", "siglip2"})
+        self.assertNotIn("adaface_inline", workers["cnn"])
+        self.assertNotIn("AIBOX_EDIFFIQA_MODEL", workers["cnn"]["tracking"])
+        self.assertEqual(workers["cnn"]["tracking"]["AIBOX_TRACKER_FPS"], "6")
+        self.assertEqual(len(json.loads((self.run / "config/siglip2.json").read_text())["camera_configs"]), 4)
+
+    def test_local_output_requires_tracking_and_is_opt_in(self):
+        config = self.configure(tracking={"enabled": 0, "local_sample_output": 0})
+        self.assertNotIn("AIBOX_LOCAL_SAMPLE_OUTPUT", supervisor.tracking_environment(config))
+        config["tracking"]["local_sample_output"] = "1"
+        with self.assertRaisesRegex(ValueError, "requires enabled tracking"):
+            supervisor.tracking_environment(config)
+        config["tracking"]["enabled"] = "1"
+        self.assertEqual(supervisor.tracking_environment(config)["AIBOX_LOCAL_SAMPLE_OUTPUT"], "1")
+        config["tracking"]["local_sample_output"] = "0"
+        self.assertNotIn("AIBOX_LOCAL_SAMPLE_OUTPUT", supervisor.tracking_environment(config))
+        config["tracking"]["local_sample_output"] = "yes"
+        with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
+            supervisor.tracking_environment(config)
+
+    def test_invalid_camera_and_dependencies_rejected(self):
+        config = self.configure(tracking={"enabled": 1, "body_cameras": "cam-005"})
+        with self.assertRaisesRegex(ValueError, "body_cameras requires enabled osnet"):
+            supervisor.validate({**config, "osnet": {"enabled": "0"}})
+        for key, value in (("face_cameras", "cam-999"), ("face_cameras", "cam-005,cam-005"),
+                           ("fps", "5"), ("fps", "9")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                supervisor.validate({**config, "tracking": {**config["tracking"], key: value}})
+        config["tracking"]["face_cameras"] = "cam-005"
+        with self.assertRaisesRegex(ValueError, "in_process"):
+            supervisor.validate({**config, "adaface": {"enabled": "1", "mode": "worker"}})
+        config["tracking"]["ediffiqa_model"] = "incorrect_rgb_model.bin"
+        with self.assertRaisesRegex(ValueError, "ediffiqa_model"):
+            supervisor.validate(config)
+
+
+if __name__ == "__main__":
+    unittest.main()

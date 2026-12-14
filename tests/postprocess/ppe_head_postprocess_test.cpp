@@ -79,4 +79,35 @@ int main(int argc, char** argv) {
 
   tensor.dimensions = {1, 8400, 9};
   Check(!module.Process({tensor}, params, output), "reject the old four-class shape");
+
+  tensor.dimensions = {1, 8400, 10};
+  tensor.type = kFloat32;
+  tensor.data = rows.data();
+  std::fill(rows.begin(), rows.end(), 0.0f);
+  set_box(0, 0,  60, 250, 50, 100, 0.70f);
+  set_box(1, 3,  61, 250, 50, 100, 0.69f);  // Duplicate of a public person.
+  set_box(2, 3, 160, 250, 50, 100, 0.50f);
+  set_box(3, 0, 260, 250, 50, 100, 0.10f);
+  set_box(4, 0, 360, 250, 50, 100, 0.099f);
+  set_box(5, 4, 460, 250, 50, 100, 0.65f);
+  set_box(6, 1, 560, 250, 50, 100, 0.45f);
+  set_box(7, 2, 530, 250, 50, 100, 0.50f);
+  Module tracking([](uint32_t, const char*) {});
+  Check(tracking.Configure(argv[1], R"({"confidence":70,"tracker-confidence":10,"nms-iou":0.45})"),
+        "configure tracking-only candidates");
+  output = ObjectDetections{};
+  Check(tracking.Process({tensor}, params, output), "decode public and private boxes");
+  const auto& split = std::any_cast<const ObjectDetections&>(output);
+  Check(split.size() == 3 && split[0].name == "human" && split[0].confidence == 70.0f &&
+        split[1].name == kPpeTrackerOnlyRoi && split[1].confidence == 50.0f &&
+        split[2].name == kPpeTrackerOnlyRoi && split[2].confidence == 10.0f &&
+        split[1].color == 0u && split[2].color == 0u,
+        "keep only two extra people after NMS, no lower-scored PPE or duplicate boxes");
+  Module original([](uint32_t, const char*) {});
+  Check(original.Configure(argv[1], R"({"confidence":70,"nms-iou":0.45})"),
+        "configure public-only mode");
+  output = ObjectDetections{};
+  Check(original.Process({tensor}, params, output) &&
+        std::any_cast<const ObjectDetections&>(output).size() == 1,
+        "without tracker-confidence the legacy result is unchanged");
 }

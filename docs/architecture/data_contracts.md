@@ -1,10 +1,10 @@
 # 数据契约与跨模块接口
 
-> 源码核对日期 2026-11-26。基准为主工作区当前源码及配置。既有板端证据见 [验收索引](../validation/README.md)。
+> 2026-12-13 增量核对统一入口、Face 和 ReID，其余历史批次见 [验收索引](../validation/README.md)。
 
 ## 1. 配置与执行计划（verified）
 
-[TxtSnapshotLoader](../../src/config/TxtSnapshotLoader.cpp) 读取 TXT 主文件及 streams/algorithms/models include。统一入口从 JSON 渲染本次运行的 TXT 快照；[Plan](../../include/aibox/orchestrator/Plan.hpp) 定义规划数据，PipelineOrchestrator 生成，Builder 消费。字段改名/默认值变更需同时审查配置、loader、plan、builder 与启动包装。
+[TxtSnapshotLoader](../../src/config/TxtSnapshotLoader.cpp) 读取 TXT 主文件及 streams/algorithms/models include。统一入口从拆分的 TXT 或兼容 JSON 加载配置，再渲染本次运行的 TXT 快照；[Plan](../../include/aibox/orchestrator/Plan.hpp) 定义规划数据，PipelineOrchestrator 生成，Builder 消费。字段改名/默认值变更需同时审查配置、loader、plan、builder 与启动包装。
 
 ## 2. FrameMeta：共享进程内 ABI（verified）
 
@@ -27,7 +27,10 @@ init 将字符串/caps 置 null、pts=GST_CLOCK_TIME_NONE、batch ID 置无效 s
 
 | 模型配置 | 已核对的配置事实 | 尚不能作出的结论 |
 |---|---|---|
-| [统一 PPE 1123](../../config_snapshots/unified_rtsp/models/ppe.txt) | YOLOX-S W8A16，标签顺序 human/white_hat/white_cloth/gesture，配置 output 1,8400,9，confidence=0.70，NMS=0.45，results=50，模块 `yolox-ppe-gesture1121` | 原始 Tensor dtype、量化与真值识别指标需用对应 BIN 和运行样本核验 |
+| [统一 PPE Head 1210](../../config_snapshots/unified_rtsp/models/ppe.txt) | W8A16，640×640 NHWC U16，中心 letterbox。输出 `[1,8400,10]`，类别依次 human、white_hat、white_cloth、gesture、head。`yolox-ppe-head1210`，公开置信度 0.70，NMS 0.45，results 50 | 低分跟踪候选的 0.10 只在新跟踪链启用。两者均不提供真值准确率 |
+| [SCRFD M](../../config_snapshots/unified_rtsp/models/scrfd_m_w16a16.txt) | W16A16，HTP 1。全帧用于打码，选中的原帧人体区域独立检测并还原关键点 | 放大回放不能证明远距小脸召回 |
+| [人脸质量与嵌入](../../plugins/adaface/InlineAdaFace.cpp) | eDifFIQA-T W16A16 与 AdaFace IR50 W8A16 共用 BGR、NHWC、U16、112×112×3。分别输出单个质量分和 512 维向量 | 归一化前的模型质量分可小于零，与身份匹配阈值分开 |
+| [人体](../../plugins/osnet/OsNetProducer.cpp) | OSNet x1.0 W8A16，RGB，输入高 256、宽 128，输出 512 维 | 不与 AdaFace 512 维或 SigLIP2 768 维共用匹配空间 |
 | [统一 Light 1121](../../config_snapshots/unified_rtsp/models/light.txt) | YOLOX-S W8A16，标签顺序 red/yellow/green/none，配置 output 1,8400,9，confidence=0.25，NMS=0.65，results=50，模块 `yolox-light1121`。框颜色对应红、黄、绿、灰 | 单帧灯框可供下游评估，灯色持续时长和触发行为由规则配置决定 |
 | [历史 PPE descriptor](https://github.com/kikiFrank/IoT_pipeline0918_main/blob/5e40fe10b2d3057f59f3b40e2403f7e6680cfee3/config_snapshots/ppe_4cam/models/yolox_ppe_w8a16.txt) | `images`，NHWC，640×640×3，uint16。输出 `[1,8400,8]`，uint16。配置为 centre/reverse、GLES、confidence=0.05、NMS=0.45 | 历史工程记录的 QNN 下游 dtype 为 FLOAT32，具体转换位置和量化参数需按当时版本验证 |
 | [历史八类 Andon descriptor](https://github.com/kikiFrank/IoT_pipeline0918_main/blob/5e40fe10b2d3057f59f3b40e2403f7e6680cfee3/config_snapshots/1stage_andon_4cam/models/yolox_s_color8_640_w8a16.txt) | `images`，NHWC，640×640×3，uint16。输出 `[1,8400,13]`，uint16。8 类，confidence=0.25、NMS=0.65 | 运行期 Tensor 契约与精度按具体模型和后端验证 |
@@ -42,6 +45,8 @@ Worker [ImagePreprocess](../../src/siglip_worker/ImagePreprocess.cpp) 用 libjpe
 | 方向（以本仓库为准） | 主题 / 调用 | 载荷与交付边界 |
 |---|---|---|
 | CNN 发布 | detection.frame | FrameEvent Protobuf v2；Core NATS，有界 pending 与 latest-per-camera 重发，不是持久 exactly-once |
+| TrackManager 发布 | `aibox.pipeline.tracks` | JSON 位置与稀疏 OSNet 向量，Core NATS，见第 7 节 |
+| TrackManager 发布 | `aibox.pipeline.best_face` | JSON 同帧人脸与 AdaFace 向量，Core NATS，见第 7 节 |
 | SigLIP2 Scene 发布 | `scene.siglip2.score` | Core JSON，包含相机、场景、帧、采集时间、stream_epoch、sample_sequence、monotonic_ms、prompt_version 和正负分数 |
 | SigLIP2 Scene 订阅 | `event.pipeline.snapshot.request.siglip2` | 一个订阅处理本 worker 负责的相机，按 `camera_id` 和 `frame_id` 精确匹配缓存。该 subject 关闭时间回退 |
 | CNN 订阅 | event.pipeline.snapshot.request | JSON，必填 alarm_id/camera_id；可选 frame_id/source_event_id/occurred_at_ms；回调解析并入队 |
@@ -57,9 +62,9 @@ Worker [ImagePreprocess](../../src/siglip_worker/ImagePreprocess.cpp) 用 libjpe
 
 [aibox_contracts.proto](../../contracts/imsdk/1.0/aibox_contracts.proto) 定义 FrameEvent tag：camera_id=1、timestamp_ms=2、detections=3、algorithm_code=4（string）、coordinate_space=5、frame_width=6、frame_height=7、frame_id=8（string）、schema_version=10、source_profile_code=11、snapshot_cached=12（optional bool）；tag 9 按注释为 Rust 侧空位。源码只写注释，未用 proto reserved 语法，不能误称编译器已强制 reserved。Detection normalized_bbox=8。
 
-[FrameEventBuilder](../../src/detection/FrameEventBuilder.cpp) 当前写 schema_version=2/NORMALIZED，归一化裁剪到 [0,1]，丢弃无效面积；confidence 从百分比转 0..1。算法分组 ID 写入 `algorithm_code`，终端按相机和分组从执行计划查找稳定的 profile code。缓存成功时写入 `snapshot_cached`。当前 PPE Rust 过滤依据相机 ID 与 `expected_group`，比对当次 `execution_plan.json` 可以确认编号。空 proto3 ControlReq 可合法表示 enum=0 的 PAUSE，不能按空 payload 一概拒绝。
+[FrameEventBuilder](../../src/detection/FrameEventBuilder.cpp) 当前写 schema_version=2/NORMALIZED，归一化裁剪到 [0,1]，丢弃无效面积；confidence 从百分比转 0..1。算法分组 ID 写入 `algorithm_code`，终端按相机和分组从执行计划查找稳定的 profile code。缓存成功时写入 `snapshot_cached`。PPE 规则以本次实际加载的配置为准，检查 [object_monitor](../../../IoT_edge/aibox/crates/aibox-rule_engine/src/rule/object_monitor.rs) 与 `execution_plan.json`。空 proto3 ControlReq 可合法表示 enum=0 的 PAUSE，不能按空 payload 一概拒绝。
 
-[MediaReadyEvent](../../include/aibox/media/MediaReadyEvent.hpp) JSON 含 event_id/file_path/size_bytes/thumbnail_path/camera_id/timestamp_ms/alarm_id/frame_id；thumbnail_path 始终写出，未知或旧触发路径的若干标识可为空。C++ 以 Core 发布，data_manager 用 MEDIA_READY_PIPELINE 的 durable 消费。媒体关联按 alarm_id，物理素材可共享；普通 CNN 允许就近绑定。PPE observation 的人框目前留在规则事件，AlarmEvent 未承载 PPE 专用人员框。[微服务告警链路](../../../IoT_edge/aibox/arch_docs/Detection_Alarm_MediaUpload_Chain.md)
+[MediaReadyEvent](../../include/aibox/media/MediaReadyEvent.hpp) JSON 含 event_id/file_path/size_bytes/thumbnail_path/camera_id/timestamp_ms/alarm_id/frame_id；thumbnail_path 始终写出，未知或旧触发路径的若干标识可为空。C++ 以 Core 发布，data_manager 用 MEDIA_READY_PIPELINE 的 durable 消费。媒体关联按 alarm_id，物理素材可共享；普通 CNN 允许就近绑定。上节的 FrameEvent、规则和媒体链路独立于第 7 节的轨迹与最佳人脸消息。[微服务告警链路](../../../IoT_edge/aibox/arch_docs/Detection_Alarm_MediaUpload_Chain.md)
 
 Zone 快照包含非负整数 `config_version` 和 `zones` 列表。启用的条目包含 `camera_id`、`enabled` 和至少三个 `points`，顶点接受 `{x,y}` 或 `[x,y]`，坐标范围为 `[0,1]`。按相机保留启用条目的快照顺序。收到旧版本、同版本或无效快照时保留当前有效配置。现有 `MediaReadyEvent` 仍按原格式发送，Zone 随 JPEG 和缩略图交付。[Zone 解析和更新实现](../../src/media/SnapshotZoneOverlay.cpp) · [截图绘制说明](../engineering-notes/04_events_nats_media_andon.md#55-events-截图的-zone-热更新)
 
@@ -78,3 +83,43 @@ SceneMain 使用两种 L2 归一化向量的点积为 cosine，以 `100 / (1 + e
 [EmbeddingOutbox](../../src/siglip_worker/EmbeddingOutbox.cpp) 提交为 O_EXCL 临时文件→write/fsync→同目录 link 创建最终文件且拒绝覆盖→unlink 临时文件→fsync 目录，不是 rename 覆盖。[SiglipWorker](../../src/siglip_worker/SiglipWorker.cpp) 在成功提交后 AckSync，已存在的幂等记录可直接确认；失败归档后 Term，写盘失败抛出不确认消息；停止/可重试错误 Nak。不同 alarm_id 分别落盘，同图缓存不合并业务记录。
 
 当前 output.mode=local_outbox，无云端 embedding 上传器；outbox 落盘成功也不能证明外部平台消费完成。业务真实事件到页面展示的兼容性和当前板端结果均为 needs-confirmation。
+
+## 7. 轨迹与最佳人脸
+
+2026-12-13 联调版本。生产者见 [轨迹序列化函数 Encode](../../src/pipeline/TrackManager.cpp)，转发见 [pipeline.rs](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/pipeline.rs)。沿用设备已有 MQTT 连接。一条消息对应一个 UTF-8 JSON 对象。两路 `retain=false`，独立开关默认关闭。没有额外 `track_features` 通道。
+
+```mermaid
+flowchart LR
+    T["TrackManager"] -->|"aibox.pipeline.tracks"| N["本地 Core NATS · 4222"]
+    T -->|"aibox.pipeline.best_face"| N
+    N --> C["MQTT 客户端 · 注入 device_id"]
+    C -->|"tracks · QoS 0"| B["站点 MQTT · mTLS 8883"]
+    C -->|"objects · QoS 1"| B
+    B -. "站点配置映射时" .-> S["服务端 NATS TLS · 4222"]
+```
+
+| 开关 | MQTT Topic | 订阅过滤器 | 已配置映射时的 Server NATS |
+|---|---|---|---|
+| `tracks_uplink_enabled` | `{sn}/telemetry/tracks` | `+/telemetry/tracks` | `*.telemetry.tracks` |
+| `best_face_uplink_enabled` | `{sn}/telemetry/objects` | `+/telemetry/objects` | `*.telemetry.objects` |
+
+`{sn}` 来自微服务配置，按字符串保留前导零。微服务用它写入或覆盖 `device_id`。本地与服务器端 NATS 属于不同连接。站点端口及映射属于对接约定，165 板实测仅使用回环 14222 和 11883。
+
+### 7.1 轨迹
+
+- 顶层 `schema_version=1`、`camera_id`、`session_id`、`timestamp_ms`、`frame_id`、`frame_width`、`frame_height` 和 `objects`。会话结束时省略帧号、宽和高，使用顶层 `event=session_end`、`objects=[]`。
+- 每行 `type=person`，字符串 `id`，`event=start/update/end`，`bbox` 为原图像素 `[x1,y1,x2,y2]`，`bbox_center` 为框中心，`info.frame_size=[宽,高]`，`confidence` 为检测置信度。脚点通常取底边中点，在人脸名单内或下沿到达画面高度的 95% 时为 `null`。当前名单没有独立机位角色。服务端不可把空脚点直接还原成实测地面点。
+- 有新样本时同一行增加 `embedding_model=osnet_x1_0_w8a16_rgb_v1`、`sample_frame_id`、`sample_timestamp_ms` 和 `embedding`。向量为 512 个有限 JSON 数值且经 L2 归一化。位置帧和采样帧可不同。更新不带向量时保留历史向量。无头像、无人体图也能有位置。
+- 接收建议按设备、相机、会话、轨迹及事件帧去重，允许首条收到 update。end 携带末次观测的帧时间，可能与最后一次 update 相同。会话终止与单轨结束要分开处理。
+
+### 7.2 最佳人脸
+
+- 顶层 `camera_id`、`frame_size=[宽,高]` 和 `objects`。本发布者每条只发一个 `kind=face`、`class=face` 的对象，`object_id` 是重试幂等键，`track_id` 对应上面的 `id`。共享 objects 通道的消费者需要先分类型。
+- `ts` 为 ISO 8601 UTC 毫秒时间。`attributes` 内的 `session_id`、`frame_id`、`timestamp_ms` 和 `fiqa_raw` 保留同一入选帧的会话、编号、采集时间和原始评分。人脸消息的 `bbox` 与 `face.bbox` 均为相对整幅原图的归一化 `[x,y,w,h]`。例如，1920×1080 上的 `[0.5,0.25,0.125,0.25]` 还原为像素范围 (960,270) 至 (1200,540)。
+- `score` 是检测置信度，`face.quality` 限制在 0 到 1，择优使用原始分。`face.embedding.id=adaface_ir50_w8a16_bgr112_v2`，`dim=512`，`vector` 为 L2 单位向量。`crop.encoding=jpeg_base64`，`crop.data` 解码为对齐后的 112×112 JPEG。应按对象 ID 去重，允许先后乱序，保留原始抓拍时间。
+
+### 7.3 容量与可靠性
+
+C++ 端每条轨迹消息至多附 8 条新向量。发送队列上限 256 条，满时优先移除首行事件为 update 的消息，找不到则放弃新项。编码后超过 126 KiB 不发送。非人脸消息在队列中到达 2 秒也会丢弃，含 end 和 session_end。
+
+Rust 端在注入设备号前后限制 JSON 为 128 KiB。位置在离线或队列忙时直接丢弃。人脸进 MQTT 队列前最多暂存 32 条、30 秒，待发项按 object_id 去重，满时移走最早一条。成功交给 rumqttc 后由 QoS 1 负责向 Broker 投递。PUBACK 只确认 Broker 接收。进程退出、断电、过期或本地无订阅均可能造成缺失。与第 6 节 SigLIP2 的持久 outbox 语义独立。

@@ -2,6 +2,10 @@
 
 本目录记录明确版本与环境的测试矩阵和验收摘要。[工程知识库](../engineering-notes/README.md) 保留不同版本的历史结果。
 
+## 2026-12-13 · 165 板 Face 与人体 ReID 隔离验收
+
+[验收摘要、计数口径和证据位置](2026-12-13-face-reid.md) · 12 路 1080p Mock 与单路放大回放分开运行。已验证标注流抽样、轨迹与最佳人脸消息、会话关闭。身份准确率、云端业务闭环及生产部署不在本次验证范围内。
+
 ## 2026-11-30 SigLIP2 单 worker 验收
 
 在 165 板端 `/mnt/workspace/1126/ai-box_stream_pipeline` 构建并使用现有 `scripts/start_all/start_rtsp.sh`、`scripts/start_all/stop_rtsp.sh` 验收。默认快照中 `max_group_size=4`，验收计划为三个四路 CNN TimeMux 组，`cam-004`、`cam-007`、`cam-008`、`cam-011` 共用一个 SigLIP2 Scene 进程和一个图像编码器。[统一启停](../architecture/runtime_lifecycle.md#2-统一-rtsp-启停)

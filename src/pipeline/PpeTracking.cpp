@@ -1,20 +1,24 @@
 #include "aibox/pipeline/PpeTracking.hpp"
+#include <cinttypes>
 
 #include <gst/video/video.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 
 #ifdef AIBOX_OSNET_PRODUCER
 #include "OsNetProducer.hpp"
-#include <atomic>
 #endif
 
 #include "../../plugins/aiboxframemeta_common/gstaiboxframemeta.h"
+#include "../../plugins/mlpostprocess_roi/modules/ppe-tracker-roi.h"
 
 namespace aibox::pipeline {
 namespace {
@@ -93,7 +97,8 @@ class Tracker {
     if (output_) gst_pad_set_active(output_.get(), FALSE);
   }
 
-  bool Start(GstElementFactory* factory, GstCaps* caps, const char* camera) {
+  bool Start(GstElementFactory* factory, GstCaps* caps, const char* camera,
+             unsigned tracker_fps) {
     if (!caps || gst_caps_is_empty(caps) ||
         !gst_structure_has_name(gst_caps_get_structure(caps, 0), "video/x-raw")) {
       return false;
@@ -101,6 +106,20 @@ class Tracker {
 
     element_.reset(gst_element_factory_create(factory, nullptr));
     if (!element_) return false;
+    if (tracker_fps) {
+      // QTI takes one-element arrays. BYTETracker scales the buffer from
+      // 30 Hz to the actual detection rate, so 90 means 24 misses at 8 Hz.
+      // First-pass match cost is 0.8 in BYTETracker.cpp. Both high-score
+      // association and new-track admission start at 0.5.
+      const auto parameters = "bytetrack,frame-rate=<(int)" + std::to_string(tracker_fps) +
+          ">,track-buffer=<(int)90>,wh-smooth-factor=<(double)0.9>,"
+          "track-thresh=<(double)0.5>,high-thresh=<(double)0.5>;";
+      g_object_set(element_.get(), "parameters", parameters.c_str(), nullptr);
+      gchar* parsed = nullptr;
+      g_object_get(element_.get(), "parameters", &parsed, nullptr);
+      if (!parsed) return false;
+      g_free(parsed);
+    }
     const ObjectPtr<GstPad> sink(gst_element_get_static_pad(element_.get(), "sink"));
     const ObjectPtr<GstPad> source(gst_element_get_static_pad(element_.get(), "src"));
     input_.reset(gst_pad_new("ppe-tracker-input", GST_PAD_SRC));
@@ -155,32 +174,40 @@ struct CameraSession {
   GstClockTime last_pts = GST_CLOCK_TIME_NONE;
   guint64 next_token = 1;
   bool failed = false;
-#ifdef AIBOX_OSNET_PRODUCER
   uint64_t reid_epoch = 0;
-#endif
 };
 
 struct TrackingProbe {
   ObjectPtr<GstElementFactory> factory;
   std::unordered_map<std::string, CameraSession> cameras;
+  PpeFrameCallback callback;
+  unsigned tracker_fps = 0;
   bool diagnostics = false;
   bool route_error_logged = false;
   bool write_error_logged = false;
   unsigned reset_logs = 0;
   unsigned gap_logs = 0;
+  uint64_t private_candidates = 0;
+  uint64_t private_matches = 0;
   int width = 0;
   int height = 0;
 #ifdef AIBOX_OSNET_PRODUCER
   std::unique_ptr<reid::OsNetProducer> reid_producer;
+#endif
   ~TrackingProbe() {
+    if (callback)
+      std::fprintf(stderr, "[PPE_TRACK_SUMMARY] low_candidates=%" PRIu64 " low_matches=%" PRIu64 "\n",
+                   private_candidates, private_matches);
+#ifdef AIBOX_OSNET_PRODUCER
     if (reid_producer)
       for (const auto& entry : cameras) reid_producer->Forget(entry.first, entry.second.reid_epoch);
-  }
 #endif
+  }
 };
 
 struct Detection {
-  GstVideoRegionOfInterestMeta* source;
+  GQuark label;
+  guint x, y, w, h;
   std::size_t roi_index;
   gdouble confidence;
   guint tracking_id = 0;
@@ -191,17 +218,35 @@ GstVideoRegionOfInterestMeta* NextRoi(GstBuffer* buffer, gpointer* state) {
       gst_buffer_iterate_meta_filtered(buffer, state, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE));
 }
 
-std::vector<Detection> FindDetections(GstBuffer* buffer) {
+GQuark TrackerOnlyLabel() {
+  static const GQuark label = g_quark_from_static_string(kPpeTrackerOnlyRoi);
+  return label;
+}
+
+gboolean RemoveTrackerOnlyRois(GstBuffer*, GstMeta** meta, gpointer) {
+  if ((*meta)->info->api == GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE &&
+      reinterpret_cast<GstVideoRegionOfInterestMeta*>(*meta)->roi_type == TrackerOnlyLabel()) {
+    *meta = nullptr;
+  }
+  return TRUE;
+}
+
+std::vector<Detection> FindDetections(GstBuffer* buffer, bool include_private,
+                                      bool& has_private) {
   static const GQuark human = g_quark_from_static_string("human");
   static const GQuark gesture = g_quark_from_static_string("gesture");
   std::vector<Detection> detections;
   gpointer state = nullptr;
   std::size_t index = 0;
   while (auto* roi = NextRoi(buffer, &state)) {
-    const std::size_t roi_index = index++;
-    if ((roi->roi_type != human && roi->roi_type != gesture) || roi->w == 0 || roi->h == 0) {
+    const bool tracker_only = roi->roi_type == TrackerOnlyLabel();
+    has_private |= tracker_only;
+    // The private ROIs will be removed before writing back public IDs.
+    const std::size_t roi_index = index;
+    if (!tracker_only) ++index;
+    if (tracker_only ? !include_private : (roi->roi_type != human && roi->roi_type != gesture))
       continue;
-    }
+    if (roi->w == 0 || roi->h == 0) continue;
     const GstStructure* params = gst_video_region_of_interest_meta_get_param(roi, kDetectionParam);
     if (!params) continue;
     gdouble confidence = 0.0;
@@ -210,8 +255,9 @@ std::vector<Detection> FindDetections(GstBuffer* buffer) {
       if (!value || !G_VALUE_HOLDS_FLOAT(value)) continue;
       confidence = g_value_get_float(value);
     }
-    if (std::isfinite(confidence) && confidence >= 0.0 && confidence <= 100.0) {
-      detections.push_back({roi, roi_index, confidence});
+    if (std::isfinite(confidence) && confidence >= (include_private ? 10.0 : 0.0) &&
+        confidence <= 100.0) {
+      detections.push_back({roi->roi_type, roi->x, roi->y, roi->w, roi->h, roi_index, confidence});
     }
   }
   return detections;
@@ -220,9 +266,8 @@ std::vector<Detection> FindDetections(GstBuffer* buffer) {
 bool AddSidecarRois(GstBuffer* sidecar, const std::vector<Detection>& detections,
                     guint64 first_token) {
   for (const auto& detection : detections) {
-    const auto& native = *detection.source;
     auto* roi = gst_buffer_add_video_region_of_interest_meta(
-        sidecar, "person", native.x, native.y, native.w, native.h);
+        sidecar, "person", detection.x, detection.y, detection.w, detection.h);
     if (!roi) return false;
     // Tokens remain unique across frames because a predicted/lost track can
     // still carry a token from an earlier detection.
@@ -268,6 +313,10 @@ bool WriteTrackIds(GstBuffer* buffer, const std::vector<Detection>& detections,
   std::size_t index = 0;
   auto it = detections.begin();
   while (it != detections.end()) {
+    if (it->label == TrackerOnlyLabel()) {
+      ++it;
+      continue;
+    }
     auto* roi = NextRoi(copy ? copy.get() : buffer, &state);
     if (!roi) break;
     if (index++ != it->roi_index) continue;
@@ -288,13 +337,12 @@ void PrintDiagnostics(const char* camera, guint64 frame,
                        " candidates=%zu tracked=%zu\n",
                camera, frame, detections.size(), matched);
   for (const auto& detection : detections) {
-    const auto& roi = *detection.source;
     const std::string id = (matched && detection.tracking_id)
                                 ? std::to_string(detection.tracking_id) : "-";
     std::fprintf(stderr, "[PPE_TRACK] camera=%s frame=%" G_GUINT64_FORMAT
                          " label=%s box=%u,%u,%u,%u track_id=%s\n",
-                 camera, frame, g_quark_to_string(roi.roi_type),
-                 roi.x, roi.y, roi.w, roi.h, id.c_str());
+                 camera, frame, g_quark_to_string(detection.label),
+                 detection.x, detection.y, detection.w, detection.h, id.c_str());
   }
 }
 
@@ -359,7 +407,19 @@ void ObserveStreamEvent(TrackingProbe& probe, GstEvent* event) {
 
 GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& probe) {
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-  if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP)) return GST_PAD_PROBE_OK;
+  if (!buffer) return GST_PAD_PROBE_OK;
+
+  bool has_private = false;
+  auto detections = FindDetections(buffer, bool(probe.callback), has_private);
+  if (has_private) {
+    // Sanitize before every exit, including unknown cameras, duplicates and
+    // tracker errors. Detection stores values, not pointers into removed ROIs.
+    buffer = gst_buffer_make_writable(buffer);
+    GST_PAD_PROBE_INFO_DATA(info) = buffer;
+    if (!buffer) return GST_PAD_PROBE_DROP;
+    gst_buffer_foreach_meta(buffer, RemoveTrackerOnlyRois, nullptr);
+  }
+  if (GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP)) return GST_PAD_PROBE_OK;
 
   const GType frame_api = g_type_from_name("GstAiboxFrameMetaAPI");
   const auto* meta = frame_api == G_TYPE_INVALID ? nullptr :
@@ -397,7 +457,6 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
   }
   if (frame_id == session.last_frame) return GST_PAD_PROBE_OK;
 
-  auto detections = FindDetections(buffer);
   if (session.next_token + detections.size() > static_cast<guint64>(G_MAXINT) + 1) {
     ResetCamera(probe, camera->first, session);
   }
@@ -408,7 +467,7 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
     auto tracker = std::make_unique<Tracker>();
     const std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> caps(
         gst_pad_get_current_caps(pad), gst_caps_unref);
-    if (tracker->Start(probe.factory.get(), caps.get(), camera_id)) {
+    if (tracker->Start(probe.factory.get(), caps.get(), camera_id, probe.tracker_fps)) {
       session.tracker = std::move(tracker);
     } else {
       std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot start qtiobjtracker\n",
@@ -440,7 +499,7 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
 
   BufferPtr copy(nullptr, gst_buffer_unref);
   if (matched != 0 && !WriteTrackIds(buffer, detections, copy)) {
-    matched = 0;
+    if (!probe.callback) matched = 0;
     if (!probe.write_error_logged) {
       std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot update ROI metadata on the shared buffer\n",
                    camera_id);
@@ -448,17 +507,41 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
     }
   }
   if (probe.diagnostics) PrintDiagnostics(camera_id, frame_id, detections, matched);
+  if (!session.reid_epoch) {
+    static std::atomic<uint64_t> next_epoch{1};
+    session.reid_epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (probe.callback) {
+    const auto* video = gst_buffer_get_video_meta(buffer);
+    const guint width = video ? video->width : probe.width;
+    const guint height = video ? video->height : probe.height;
+    std::vector<PpeTrackedPerson> people;
+    people.reserve(matched);
+    for (const auto& d : detections) {
+      if (d.label == TrackerOnlyLabel()) {
+        ++probe.private_candidates;
+        if (d.tracking_id) ++probe.private_matches;
+      }
+      if (!d.tracking_id || d.x >= width || d.y >= height) continue;
+      people.push_back({d.tracking_id, d.x, d.y, std::min(d.w, width - d.x),
+                        std::min(d.h, height - d.y), static_cast<float>(d.confidence / 100.0)});
+    }
+    try {
+      probe.callback(camera->first, frame_id, pts, width, height, people,
+                     copy ? copy.get() : buffer, session.reid_epoch);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s frame callback failed: %s\n",
+                   camera_id, e.what());
+    }
+  }
 #ifdef AIBOX_OSNET_PRODUCER
   if (probe.reid_producer) {
-    static std::atomic<uint64_t> next_epoch{1};
-    if (!session.reid_epoch) session.reid_epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
     std::vector<reid::Person> people;
     if (matched) {
       people.reserve(matched);
       for (const auto& detection : detections) {
-        const auto& roi = *detection.source;
         if (detection.tracking_id)
-          people.push_back({detection.tracking_id, roi.x, roi.y, roi.w, roi.h});
+          people.push_back({detection.tracking_id, detection.x, detection.y, detection.w, detection.h});
       }
     }
     const std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> caps(
@@ -507,11 +590,16 @@ GstPadProbeReturn OnPpeFrame(GstPad* pad, GstPadProbeInfo* info, gpointer data) 
 }  // namespace
 
 bool AttachPpeTracking(GstElement* ppe_metamux,
-                       const std::vector<std::string>& cameras, std::string* error) {
+                       const std::vector<std::string>& cameras, std::string* error,
+                       PpeFrameCallback callback, unsigned tracker_fps) {
   if (!ppe_metamux || cameras.empty()) return Fail(error, "missing PPE metamux or cameras");
+  if (callback && (!tracker_fps || tracker_fps > G_MAXINT / 3))
+    return Fail(error, "invalid PPE detection frame rate");
   const ObjectPtr<GstPad> pad(gst_element_get_static_pad(ppe_metamux, "src"));
   if (!pad) return Fail(error, "PPE metamux has no source pad");
   auto probe = std::make_unique<TrackingProbe>();
+  probe->tracker_fps = callback ? tracker_fps : 0;
+  probe->callback = std::move(callback);
   probe->factory = LoadTracker(error);
   if (!probe->factory) return false;
   probe->diagnostics = g_strcmp0(g_getenv("AIBOX_TRACK_DIAGNOSTICS"), "1") == 0;

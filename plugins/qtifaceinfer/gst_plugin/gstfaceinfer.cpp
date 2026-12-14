@@ -89,6 +89,23 @@ gst_face_infer_class_init (GstFaceInferClass *klass)
         G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__BOXED,
         G_TYPE_NONE, 1, GST_TYPE_BUFFER);
 
+    // One same-frame FIQA score, aligned BGR crop and AdaFace embedding.
+    // The sample is borrowed. Its two GBytes fields may be retained by ref.
+    g_signal_new ("face-sample", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__BOXED,
+        G_TYPE_NONE, 1, GST_TYPE_STRUCTURE);
+
+    // Before AdaFace, let the owner reject a scored candidate that cannot win.
+    g_signal_new ("face-candidate", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
+        G_TYPE_NONE, 1, G_TYPE_POINTER);
+
+    // Synchronous, mutable GstStructure: the application supplies an upper-body
+    // rectangle for this exact frame, or leaves the rectangle fields absent.
+    g_signal_new ("person-roi", G_TYPE_FROM_CLASS (klass),
+        G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
+        G_TYPE_NONE, 1, G_TYPE_POINTER);
+
     g_object_class_install_property (gobject_class, PROP_CONFIG_PATH,
         g_param_spec_string ("config-path", "Config Path",
             "Path to face_config.json",

@@ -1,31 +1,3 @@
-__kernel void fit_matrix(float16 points, __global float* inv) {
-    const float2 target[5] = {
-        (float2)(38.2946f, 59.6963f), (float2)(73.5318f, 59.5014f),
-        (float2)(56.0252f, 79.7366f), (float2)(41.5493f, 100.3655f),
-        (float2)(70.7299f, 100.2041f)
-    };
-    const float2 source[5] = {points.s01, points.s23, points.s45, points.s67, points.s89};
-    float2 sm = 0, tm = 0;
-    for (int i = 0; i < 5; ++i) {
-        sm += source[i];
-        tm += target[i];
-    }
-    sm *= 0.2f;
-    tm *= 0.2f;
-    float na = 0, nb = 0, d = 0;
-    for (int i = 0; i < 5; ++i) {
-        const float2 s = source[i] - sm, t = target[i] - tm;
-        na += dot(s, t);
-        nb += t.x*s.y - t.y*s.x;
-        d += dot(s, s);
-    }
-    const float a = na / d, b = nb / d;
-    const float det = a*a + b*b;
-    const float ia = a/det, ib = b/det;
-    inv[0] = ia; inv[1] = ib; inv[2] = sm.x - ia*tm.x - ib*tm.y;
-    inv[3] = -ib; inv[4] = ia; inv[5] = sm.y + ib*tm.x - ia*tm.y;
-}
-
 static ushort3 encode_bgr(float3 bgr) {
     const float inverse_scale = 1.0f / 3.051804378628731e-05f;
     return convert_ushort3_sat_rte(rint((rint(bgr)/127.5f - 1.0f) * inverse_scale) + 32768.0f);
@@ -46,7 +18,7 @@ __kernel void adaface_preprocess(
     uint src_w,                       // 源帧宽 (像素)
     uint src_h,                       // 源帧高 (像素)
     uint dst_size,                    // 目标尺寸 (112)
-    __global const float* matrix)
+    float8 matrix)                    // first 6 values: destination -> source
 {
     int dx = get_global_id(0);
     int dy = get_global_id(1);
@@ -56,8 +28,8 @@ __kernel void adaface_preprocess(
 
     // ─── 逆仿射映射 dst → src ───
     // 参考: face_preprocess.cu:84-85, facealign.c:611-612
-    float sx = matrix[0] * (float)dx + matrix[1] * (float)dy + matrix[2];
-    float sy = matrix[3] * (float)dx + matrix[4] * (float)dy + matrix[5];
+    float sx = matrix.s0 * (float)dx + matrix.s1 * (float)dy + matrix.s2;
+    float sy = matrix.s3 * (float)dx + matrix.s4 * (float)dy + matrix.s5;
 
     // ─── 边界处理: 越界填充 (-1, -1, -1) ───
     // -1.0 = 0/127.5 - 1.0 (AdaFace 归一化下的黑色)

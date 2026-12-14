@@ -1,4 +1,6 @@
 #include "OsNetProducer.hpp"
+#include "aibox/media/TrackSampleWriter.hpp"
+#include "aibox/pipeline/TrackManager.hpp"
 #include "AdaFaceClient.hpp"
 #include "osnet_kernel_source.hpp"
 
@@ -121,7 +123,9 @@ struct CropInputs {
 struct OsNetProducer::Gpu {
     cl_context context = nullptr;
     cl_command_queue queue = nullptr;
-    cl_kernel kernel = nullptr;
+    cl_kernel kernel = nullptr, thumbnail = nullptr;
+    cl_mem pixels = nullptr;
+    uint64_t crop_count = 0, crop_max_us = 0, crop_total_us = 0;
     uint64_t session = 0;
     bool warned = false;
     std::unique_ptr<CropInputs> quarantined;
@@ -136,6 +140,11 @@ struct OsNetProducer::Gpu {
         }
         quarantined.reset();
         for (auto& slot : slots) slot.reset();
+        if (crop_count) std::fprintf(stderr, "[OSNET_GPU] thumbnail_crop_n=%llu mean_us=%llu max_us=%llu\n",
+            (unsigned long long)crop_count, (unsigned long long)(crop_total_us / crop_count),
+            (unsigned long long)crop_max_us);
+        if (pixels) clReleaseMemObject(pixels);
+        if (thumbnail) clReleaseKernel(thumbnail);
         if (kernel) clReleaseKernel(kernel);
         if (queue) clReleaseCommandQueue(queue);
         if (context) clReleaseContext(context);
@@ -158,6 +167,11 @@ struct OsNetProducer::Gpu {
         status = clBuildProgram(program, 1, &device, nullptr, nullptr, nullptr);
         if (status == CL_SUCCESS) {
             kernel = clCreateKernel(program, "osnet_crop", &status);
+            if (status == CL_SUCCESS && pipeline::LocalTrackSamplesEnabled()) {
+                thumbnail = clCreateKernel(program, "osnet_thumbnail", &status);
+                if (status == CL_SUCCESS)
+                    pixels = clCreateBuffer(context, CL_MEM_WRITE_ONLY, 256*256*3, nullptr, &status);
+            }
         } else {
             char log[2048]{};
             clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, sizeof(log), log, nullptr);
@@ -168,7 +182,8 @@ struct OsNetProducer::Gpu {
     }
 
     adaface::TensorWrite Crop(GstBuffer* frame, const GstVideoInfo& info, const Person& person,
-                             uint64_t request_session, uint32_t slot, int fd, uint32_t bytes) {
+                             uint64_t request_session, uint32_t slot, int fd, uint32_t bytes,
+                             media::SampleImage* image) {
         using adaface::TensorWrite;
         if (session != request_session) {
             for (auto& previous : slots) previous.reset();
@@ -211,19 +226,46 @@ struct OsNetProducer::Gpu {
                                 float(-2 * kr * (1 - kr) / kg * chroma_scale),
                                 float(2 * (1 - kb) * chroma_scale)}};
         const cl_float2 gains{{full ? 0.0f : 16.0f, full ? 1.0f : 255.0f / 219.0f}};
-        const auto arg = [this](cl_uint index, const auto& value) {
-            return clSetKernelArg(kernel, index, sizeof(value), &value) == CL_SUCCESS;
+        const auto setup = [&](cl_kernel op, cl_mem output) {
+            const auto arg = [op](cl_uint index, const auto& value) {
+                return clSetKernelArg(op, index, sizeof(value), &value) == CL_SUCCESS;
+            };
+            return op && output && arg(0, inputs->y.memory) && arg(1, chroma) && arg(2, output) &&
+                   arg(3, planes) && arg(4, box) && arg(5, matrix) && arg(6, gains);
         };
-        if (!arg(0, inputs->y.memory) || !arg(1, chroma) || !arg(2, target->memory) ||
-            !arg(3, planes) || !arg(4, box) || !arg(5, matrix) || !arg(6, gains))
-            return TensorWrite::Unsubmitted;
+        if (!setup(kernel, target->memory)) return TensorWrite::Unsubmitted;
+        if (image) {
+            if (!setup(thumbnail, pixels)) return TensorWrite::Unsubmitted;
+            const auto side = std::max({person.width, person.height, 256u});
+            image->width = std::max(1u, (person.width * 256 + side / 2) / side);
+            image->height = std::max(1u, (person.height * 256 + side / 2) / side);
+            image->rgb.resize(size_t{image->width} * image->height * 3);
+        }
         constexpr size_t work[]{128, 256};
         if (clEnqueueNDRangeKernel(queue, kernel, 2, nullptr, work, nullptr, 0, nullptr,
                                    &inputs->ended) != CL_SUCCESS) return TensorWrite::Unsubmitted;
 
-        const auto status = clWaitForEvents(1, &inputs->ended);
-        if (status == CL_SUCCESS) return TensorWrite::Complete;
-        if (status == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST || clFinish(queue) == CL_SUCCESS)
+        // Keep the DMA imports alive through both commands. The thumbnail
+        // reads the original frame, independently of the 128x256 tensor.
+        cl_int status = CL_SUCCESS;
+        if (image) {
+            const size_t extent[] = {image->width, image->height};
+            cl_event done = nullptr;
+            status = clEnqueueNDRangeKernel(queue, thumbnail, 2, nullptr, extent, nullptr,
+                                            1, &inputs->ended, &done);
+            if (status == CL_SUCCESS) {
+                clReleaseEvent(inputs->ended);
+                inputs->ended = done;
+            }
+        }
+        const auto wait = clWaitForEvents(1, &inputs->ended);
+        if (wait == CL_SUCCESS) {
+            if (status != CL_SUCCESS || (image && clEnqueueReadBuffer(queue, pixels, CL_TRUE, 0,
+                    image->rgb.size(), image->rgb.data(), 0, nullptr, nullptr) != CL_SUCCESS))
+                return TensorWrite::Unsubmitted;
+            return TensorWrite::Complete;
+        }
+        if (wait == CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST || clFinish(queue) == CL_SUCCESS)
             return TensorWrite::Unsubmitted;
         inputs->retained = gst_buffer_ref(frame);
         quarantined = std::move(inputs);
@@ -232,6 +274,7 @@ struct OsNetProducer::Gpu {
 };
 
 OsNetProducer::OsNetProducer(std::unique_ptr<Gpu> gpu) : gpu_(std::move(gpu)) {
+    if (pipeline::TracksEnabled()) return;
     static const auto shared_association = std::make_shared<PersonAssociation>(ReadPolicy());
     association_ = shared_association;
 }
@@ -248,7 +291,7 @@ std::unique_ptr<OsNetProducer> OsNetProducer::Create() {
 }
 
 void OsNetProducer::Forget(const std::string& camera, uint64_t epoch) {
-    association_->Forget(camera, epoch);
+    if (association_) association_->Forget(camera, epoch);
 }
 
 bool OsNetProducer::Process(GstBuffer* frame, GstCaps* caps, const std::string& camera,
@@ -266,14 +309,30 @@ bool OsNetProducer::Process(GstBuffer* frame, GstCaps* caps, const std::string& 
         person.sampleable = person.width >= 24 && person.height >= 60;
     }
     const auto now = Now();
-    const auto selected = association_->Observe(camera, epoch, now, people);
+    uint64_t request_id = 0;
+    std::optional<Person> selected;
+    if (association_) {
+        selected = association_->Observe(camera, epoch, now, people);
+    } else {
+        const auto id = pipeline::SelectBody(camera, epoch, frame_id, pts, &request_id);
+        for (const auto& person : people)
+            if (id && person.sampleable && person.local_id == id) selected = person;
+    }
     if (!selected) return true;
+    auto image = request_id ? std::make_shared<media::SampleImage>() : nullptr;
     bool safe = true;
     auto* client = adaface::AdaFaceClient::Get(adaface::Model::OsNet);
     client->Submit(camera, frame_id, pts, now, selected->local_id,
         [&](uint64_t session, uint32_t slot, int fd, uint32_t bytes) {
-            association_->MarkSample(camera, epoch, selected->local_id, now);
-            const auto result = gpu_->Crop(frame, info, *selected, session, slot, fd, bytes);
+            if (association_) association_->MarkSample(camera, epoch, selected->local_id, now);
+            const auto begin = Now();
+            const auto result = gpu_->Crop(frame, info, *selected, session, slot, fd, bytes, image.get());
+            if (image) {
+                const uint64_t elapsed = Now() - begin;
+                ++gpu_->crop_count;
+                gpu_->crop_total_us += elapsed;
+                gpu_->crop_max_us = std::max(elapsed, gpu_->crop_max_us);
+            }
             safe = result != adaface::TensorWrite::Uncertain;
             if (result != adaface::TensorWrite::Complete && (!gpu_->warned || !safe)) {
                 std::fprintf(stderr, "[OSNET_GPU] camera=%s frame=%llu crop=%s\n", camera.c_str(),
@@ -282,8 +341,10 @@ bool OsNetProducer::Process(GstBuffer* frame, GstCaps* caps, const std::string& 
                 gpu_->warned = true;
             }
             return result;
-        }, [weak = std::weak_ptr<PersonAssociation>(association_), camera, epoch](const auto& result) {
-            if (const auto association = weak.lock()) association->Accept(camera, epoch, result, Now());
+        }, [weak = std::weak_ptr<PersonAssociation>(association_), camera, epoch,
+            tracking = !association_, request_id, image](const auto& result) {
+            if (tracking) pipeline::AcceptBody(camera, epoch, result, request_id, image);
+            else if (const auto association = weak.lock()) association->Accept(camera, epoch, result, Now());
         });
     return safe;
 }

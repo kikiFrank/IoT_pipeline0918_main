@@ -2,13 +2,13 @@
 
 [model]
 model_id=yolox_s_ppe_w8a16
-name=YOLOX-S PPE Head 1210 W8A16 HTP
+name=YOLOX-S PPE 1123 W8A16 HTP
 framework=qnn
 backend=htp
 htp_device_id=0
-model_path=data/models/ppe1210/yolox_s_ppe_head_1210_w8a16_qcs9075_nhwc_opt.bin
+model_path=data/models/ppe1123/yolox_s_ppe_1123_w8a16.bin
 batch=1
-labels_path=../labels/ppe_head1210.txt
+labels_path=../labels/ppe.txt
 
 [input]
 name=images
@@ -21,10 +21,10 @@ quant_scale=0.0038910505827516317
 quant_offset=0
 
 [preprocess]
-type=yolox1210_letterbox_center
+type=yolox1121_letterbox_top_left
 converter=qtimlvconverter
 engine=gles
-image_disposition=centre
+image_disposition=top-left
 subpixel_layout=reverse
 output_tensor_type=uint16
 mean=
@@ -32,15 +32,15 @@ sigma=
 
 [output]
 name=output
-shape=1,8400,10
-format=cx,cy,w,h,objectness,p_human,p_white_hat,p_white_cloth,p_gesture,p_head
+shape=1,8400,9
+format=cx,cy,w,h,objectness,p_human,p_white_hat,p_white_cloth,p_gesture
 dtype=uint16
-class_count=5
+class_count=4
 
 [postprocess]
-type=yolox1210_decoded
+type=yolox1121_decoded
 plugin=qtimlpostprocess_roi
-module=yolox-ppe-head1210
+module=yolox-ppe-gesture1121
 confidence_thresh=0.7
 nms_iou_thresh=0.45
 results=50

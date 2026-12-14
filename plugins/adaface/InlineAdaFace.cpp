@@ -1,10 +1,12 @@
 #include "InlineAdaFace.hpp"
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
+#include "FacePrecheck.hpp"
 #include "arcface_infer/QnnInferencer.hpp"
 #include "aibox/face/EmbeddingTensor.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <unistd.h>
 #endif
 
@@ -20,44 +23,16 @@ namespace aibox::adaface {
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
 namespace {
-struct PixelQuality {
-    double dark = 0, bright = 0, sharpness = 0;
-};
+constexpr const char* kFiqaBin = "ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin";
 
-PixelQuality MeasurePixels(const uint16_t* tensor, const FacePrecheck& quality,
-                           uint32_t width, uint32_t height) {
-    constexpr int side = 56, tensor_width = 112;
-    std::array<float, side * side> luminance{};
-    std::array<bool, side * side> valid{};
-    unsigned pixels = 0, dark = 0, bright = 0, edges = 0;
-    double sum = 0, squared = 0;
-    for (int y = 0; y < side; ++y) {
-        for (int x = 0; x < side; ++x) {
-            const int i = y * side + x;
-            if (!quality.CanSample(x + 28, y + 48, width, height)) continue;
-            valid[i] = true;
-            const auto* bgr = tensor + ((y + 48) * tensor_width + x + 28) * 3;
-            // Current AdaFace tensor encodes BGR values 0..255 as U16 0..65535.
-            luminance[i] = (0.114f*bgr[0] + 0.587f*bgr[1] + 0.299f*bgr[2]) / 257.0f;
-            dark += luminance[i] <= 20.0f;
-            bright += luminance[i] >= 235.0f;
-            ++pixels;
-        }
-    }
-    for (int y = 1; y < side - 1; ++y) {
-        for (int x = 1; x < side - 1; ++x) {
-            const int i = y * side + x;
-            if (!(valid[i] && valid[i-1] && valid[i+1] && valid[i-side] && valid[i+side]))
-                continue;
-            const double lap = luminance[i-1] + luminance[i+1] + luminance[i-side] +
-                               luminance[i+side] - 4.0*luminance[i];
-            sum += lap;
-            squared += lap*lap;
-            ++edges;
-        }
-    }
-    return {pixels ? double(dark)/pixels : 0, pixels ? double(bright)/pixels : 0,
-            edges ? squared/edges - (sum/edges)*(sum/edges) : 0};
+std::string FiqaModelPath(const std::string& adaface_model) {
+    const auto* configured = std::getenv("AIBOX_EDIFFIQA_MODEL");
+    if (configured && *configured) return configured;
+    const auto* tracking = std::getenv("AIBOX_TRACKS_ENABLED");
+    if (!tracking || std::strcmp(tracking, "1") != 0) return {};
+    const auto pos = adaface_model.find_last_of('/');
+    const std::string path = adaface_model.substr(0, pos + 1) + kFiqaBin;
+    return access(path.c_str(), F_OK) == 0 ? path : std::string{};
 }
 }  // namespace
 
@@ -70,10 +45,12 @@ struct InlineAdaFace::State {
         Request frame{};
         std::vector<Tensor> inputs;
         std::function<bool()> current;
-        Producer::ResultCallback ready;
+        ResultCallback ready;
+        std::function<bool(const ScoredResult&)> admit;
     };
 
     arcface_infer::QnnInferencer qnn;
+    std::unique_ptr<arcface_infer::QnnInferencer> fiqa;
     Batch pending;
     std::unordered_map<std::string, int64_t> last_sample;
     std::mutex mutex;
@@ -81,7 +58,7 @@ struct InlineAdaFace::State {
     std::thread worker;
     int64_t interval_us = 0;
     bool preparing = false;
-    bool trace_precheck = false;
+    bool trace = false;
     std::atomic_bool stopped{false};
 
     ~State() {
@@ -95,10 +72,24 @@ struct InlineAdaFace::State {
 
     bool Start(const char* model, uint32_t device, int sample_ms) {
         interval_us = int64_t{sample_ms} * 1000;
-        const auto* trace = std::getenv("AIBOX_ADAFACE_PRECHECK_TRACE");
-        trace_precheck = trace && std::strcmp(trace, "1") == 0;
+        const auto* trace_env = std::getenv("AIBOX_ADAFACE_META_TRACE");
+        trace = trace_env && std::strcmp(trace_env, "1") == 0;
         if (!qnn.Init("/usr/lib/libQnnHtp.so", "/usr/lib/libQnnSystem.so", model, device) ||
             !qnn.IsNativeFaceInputCompatible()) return false;
+        const std::string quality_model = FiqaModelPath(model);
+        if (!quality_model.empty()) {
+            fiqa = std::make_unique<arcface_infer::QnnInferencer>();
+            if (!fiqa->Init("/usr/lib/libQnnHtp.so", "/usr/lib/libQnnSystem.so", quality_model, device) ||
+                !fiqa->IsNativeFiqaCompatible()) {
+                std::fprintf(stderr, "[EDIFFIQA_ERROR] incompatible or unavailable BGR model: %s\n",
+                             quality_model.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "[EDIFFIQA_READY] device=%u tensor_bytes=%u model=%s\n",
+                         device, kTensorBytes, quality_model.c_str());
+        } else {
+            std::fprintf(stderr, "[ADAFACE_INLINE] no FIQA model configured or found alongside AdaFace\n");
+        }
         worker = std::thread(&State::Run, this);
         std::fprintf(stderr, "[ADAFACE_INLINE_READY] pid=%ld device=%u input=raw tensor_bytes=%u\n",
                      static_cast<long>(getpid()), device, kTensorBytes);
@@ -126,7 +117,7 @@ struct InlineAdaFace::State {
     }
 
     void Run() {
-        unsigned failures = 0;
+        unsigned failures = 0, quality_failures = 0;
         while (!stopped) {
             Batch batch;
             {
@@ -139,12 +130,31 @@ struct InlineAdaFace::State {
             for (auto& tensor : batch.inputs) {
                 if (stopped) return;
                 if (!batch.current()) break;
-                Result result{};
+                ScoredResult result{};
                 result.request = batch.frame;
                 result.request.face_index = tensor.face_index;
+                result.aligned_bgr = tensor.data.get();
+                if (fiqa) {
+                    const auto* raw = fiqa->ExecuteNativeInput(tensor.data.get(), kTensorBytes)
+                        ? fiqa->GetOutputData(0) : nullptr;
+                    if (!raw || !std::isfinite(*raw)) {
+                        if (quality_failures++ == 0)
+                            std::fprintf(stderr, "[EDIFFIQA_ERROR] inference failed or non-finite score\n");
+                        continue;
+                    }
+                    result.quality = *raw;
+                }
+                if (batch.admit && (!fiqa || !batch.admit(result))) continue;
                 if (qnn.ExecuteNativeInput(tensor.data.get(), kTensorBytes) &&
                     NormalizeEmbedding(qnn.GetOutputData(0), result)) {
                     try {
+                        if (stopped || !batch.current()) break;
+                        if (trace && fiqa)
+                            std::fprintf(stderr,
+                                "[EDIFFIQA_RESULT] camera=%s frame=%llu face=%u raw=%.6f\n",
+                                result.request.camera_id,
+                                static_cast<unsigned long long>(result.request.frame_id),
+                                result.request.face_index, result.quality);
                         batch.ready(result);
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "[ADAFACE_INLINE] metadata delivery failed: %s\n", error.what());
@@ -192,9 +202,9 @@ std::shared_ptr<InlineAdaFace> InlineAdaFace::Open(const char* model, uint32_t d
 
 void InlineAdaFace::Submit(Producer& producer, cl_command_queue queue, const FrameView& frame,
                             const std::vector<Candidate>& faces, std::function<bool()> current,
-                            Producer::ResultCallback ready) {
+                            ResultCallback ready, std::function<bool(const ScoredResult&)> admit) {
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
-    if (faces.empty() || frame.camera_id.empty() || frame.camera_id.size() >= kCameraIdSize) return;
+    if (!current || !ready || faces.empty() || frame.camera_id.empty() || frame.camera_id.size() >= kCameraIdSize) return;
     auto& state = *state_;
     const std::string camera(frame.camera_id);
     if (!state.TryBegin(camera, frame.sample_mono_us)) return;
@@ -205,19 +215,13 @@ void InlineAdaFace::Submit(Producer& producer, cl_command_queue queue, const Fra
     std::memcpy(batch.frame.camera_id, camera.data(), camera.size());
     batch.current = std::move(current);
     batch.ready = std::move(ready);
+    batch.admit = std::move(admit);
     try {
         batch.inputs.reserve(faces.size());
         for (const auto& face : faces) {
             if (!batch.current()) break;
-            const auto quality = CheckFace(face.x1, face.y1, face.x2, face.y2,
-                                           face.landmarks, frame.width, frame.height);
-            if (!quality.usable) {
-                if (state.trace_precheck) {
-                    std::fprintf(stderr, "[ADAFACE_PRECHECK] camera=%s frame=%llu face=%u reject=geometry\n",
-                                 camera.c_str(), static_cast<unsigned long long>(frame.frame_id), face.index);
-                }
+            if (!ValidFaceBox(face.x1, face.y1, face.x2, face.y2, frame.width, frame.height))
                 continue;
-            }
             std::unique_ptr<uint16_t[]> tensor(new uint16_t[kTensorBytes / sizeof(uint16_t)]);
             const auto written = producer.ReadNativeTensor(queue, frame, face.landmarks, tensor.get());
             if (written != TensorWrite::Complete) {
@@ -226,16 +230,6 @@ void InlineAdaFace::Submit(Producer& producer, cl_command_queue queue, const Fra
                     break;
                 }
                 continue;
-            }
-            if (state.trace_precheck) {
-                const auto pixels = MeasurePixels(tensor.get(), quality, frame.width, frame.height);
-                std::fprintf(stderr,
-                    "[ADAFACE_PRECHECK] camera=%s frame=%llu face=%u pts=%llu fit=%.3f side=%.3f coverage=%.3f "
-                    "dark=%.3f bright=%.3f sharpness=%.2f\n",
-                    camera.c_str(), static_cast<unsigned long long>(frame.frame_id), face.index,
-                    static_cast<unsigned long long>(frame.pts_ns),
-                    quality.fit_error, quality.side, quality.coverage,
-                    pixels.dark, pixels.bright, pixels.sharpness);
             }
             batch.inputs.push_back({face.index, std::move(tensor)});
         }
@@ -252,6 +246,7 @@ void InlineAdaFace::Submit(Producer& producer, cl_command_queue queue, const Fra
     (void)faces;
     (void)current;
     (void)ready;
+    (void)admit;
 #endif
 }
 

@@ -1,6 +1,13 @@
 # Pipeline 变更日志
 
-记录 2026-11-21 至 11-30 在主工作区完成的变更、板端现场处理和验收。日期为现场记录时间（北京时间）。独立模型、最简交付版和统一入口的测试批次分别记录，便于对应到当时的代码和配置。[当前架构](architecture/README.md) · [板端验收索引](validation/README.md)
+记录自 2026-11-21 起 在主工作区完成的变更、板端现场处理和验收。日期为现场记录时间（北京时间）。独立模型、最简交付版和统一入口的测试批次分别记录，便于对应到当时的代码和配置。[当前架构](architecture/README.md) · [板端验收索引](validation/README.md)
+
+## 2026-12-13 · 轨迹、人体特征与每轨最佳人脸
+
+- **跟踪**　五类 PPE 1210 在原有单镜 ByteTrack 前分出低分人体候选。新增 TrackManager，按相机聚合、五次观测起报、短时同镜重接和正常关轨。人体特征留在短期内存，按需随位置上报。[状态与采样](architecture/face_reid.md)
+- **人脸**　从原帧人体上部区域再做 SCRFD。修正五点对齐模板纵向 8 像素偏移和旋转采样，改用 BGR eDifFIQA-T 评分。保留同一候选的 AdaFace 向量、框、时间与裁剪图。全图隐私打码继续独立工作。[工程手册](engineering-notes/08_face_reid_runbook.md)
+- **配置与消息**　新增跟踪模式、两份相机名单、Light 与 SigLIP2 开关。配套 MQTT 客户端按两个独立开关中转 Core NATS 消息。原 SigLIP2 协议不变。[契约](architecture/data_contracts.md#7-轨迹与最佳人脸)
+- **验证**　隔离环境 12 路标注流各解码 3 帧，收到 166 条确认轨迹、650 条人体向量和 30 个可关联的 Best Face。单路放大回放另测。生产接收、真实识别精度及双盒联调待验。[验收范围](validation/2026-12-13-face-reid.md)
 
 ## 2026-11-30 · 四路 SigLIP2 共用一个 worker
 
@@ -18,7 +25,7 @@
 
 - **新增与修改｜实时 SigLIP2。** 扩到人员聚集、物料阻塞和工作站整理等场景，每路加载自己的 ROI、候选文本及 token。每个场景进程启动时一次性计算文本向量并保存在内存，释放文本链后在同一选定 HTP 上启动实时图像编码。C++ 按实验方法计算正负分数，Rule Engine 按 `(camera_id, scene)` 维护连续样本、恢复和冷却状态。三路 W8A16 联跑中，物料阻塞触发分差从 `+15 pp` 调到 `+8 pp`，恢复仍为 `−15 pp`，三路均产生告警和恢复，共核对 22 条截图记录。该轮云端上传返回 `403 InvalidAccessKeyId`。后续为 `cam-021` 加入推车、纸箱两套候选词，共享一次图像编码，规则独立，板端连续两轮均各触发一次推车阻塞和一次纸箱阻塞告警。各场景现行参数以统一配置为准。[评分与规则契约](architecture/data_contracts.md#5-siglip2-实时场景的正负分数) · [统一配置](../config/unified_rtsp.json)
 - **新增｜12 路统一启停。** Supervisor 直接启动可执行程序，一份 CNN 进程处理 4 路 PPE 和 4 路 Light，四份 SigLIP2 Scene 进程各处理一路，共 5 个场景。按相机检查帧或分数进展，部分失败时回收本次进程，停止时按进程身份释放本次 RTSP 和推理资源。校准 Pipeline 输入、微服务摄像头及转发映射，让原始流和标注流对应同一视频源。主工作区使用统一 JSON，最简版验收使用拆分的 TXT 快照。初版 165 混跑观察 250 秒，最简 TXT 版另测 60.2 秒，覆盖 12 路推理或评分及停止收尾。[摄像头分配](architecture/system_overview.md) · [统一生命周期](architecture/runtime_lifecycle.md)
-- **新增｜PPE 逐人缺失告警。** Rust Rule Engine 对四路全画面逐人匹配帽和工服，按部位独立判定可见性，归属或可见性无法判断时暂缓该项。同一人同时缺两项时合并为一条告警。最简版另一次观测超过 120 秒，共核对 49 条规则事件、告警、SQLite 行和 MQTT 客户端日志。该轮没有人工逐人真值，图片关联状态为 40 条 `ready` 和 9 条 `ready_near`，远端图片当时仍为 `pending`。[规则与媒体链路](../../IoT_edge/aibox/arch_docs/Detection_Alarm_MediaUpload_Chain.md#四路-ppe-告警) · [PPE 验收](validation/README.md#2026-11-25--165-板端统一-rtsp-与-ppe-上报)
+- **新增｜PPE 逐人缺失告警。** Rust Rule Engine 对四路全画面逐人匹配帽和工服，按部位独立判定可见性，归属或可见性无法判断时暂缓该项。同一人同时缺两项时合并为一条告警。最简版另一次观测超过 120 秒，共核对 49 条规则事件、告警、SQLite 行和 MQTT 客户端日志。该轮没有人工逐人真值，图片关联状态为 40 条 `ready` 和 9 条 `ready_near`，远端图片当时仍为 `pending`。[规则与媒体链路](../../IoT_edge/aibox/arch_docs/Detection_Alarm_MediaUpload_Chain.md#ppe-区域告警) · [PPE 验收](validation/README.md#2026-11-25--165-板端统一-rtsp-与-ppe-上报)
 - **新增与回退｜Events 截图 Zone。** 回退直播编码链里的 Zone 绘制，改在 PPE、Light、SigLIP2 共用的截图编码路径按相机绘制。新生成的 JPEG 与缩略图使用最新生效的 Zone 快照，已写入的素材保留当时的样式。沿用 Live View 默认六色轮换，填充不透明度约 7.84%。12 路隔离验收检查新增、移动、删除，共核对 48 张原图和 48 张缩略图，抽查 Mock-03 标注 WebRTC 帧确认直播回退。后续 88 秒实流验收覆盖 Mock-02（PPE）、Mock-05（Light）和 Mock-11（SigLIP2）的真实告警图片及缩略图。本地生成和 Events 关联已验证，抽查的上传状态仍为 `pending`。[绘制和验收细节](engineering-notes/04_events_nats_media_andon.md#55-events-截图的-zone-热更新)
 
 ## 2026-11-24 · 新源接入、TimeMux 兼容与 SigLIP2 首轮验收

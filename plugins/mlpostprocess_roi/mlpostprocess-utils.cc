@@ -627,7 +627,7 @@ gst_ml_modules_get_type (void)
     return gtype;
 
   variants = gst_ml_enumarate_modules (GST_ML_MODULES_PREFIX);
-  gtype = g_enum_register_static ("GstMLPostProcessModules", variants);
+  gtype = g_enum_register_static ("GstAiboxMLPostProcessModules", variants);
 
   return gtype;
 }

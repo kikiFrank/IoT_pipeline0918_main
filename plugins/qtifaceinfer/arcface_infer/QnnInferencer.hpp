@@ -38,6 +38,9 @@ public:
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
     bool IsNativeFaceInputCompatible() const;
+#ifndef AIBOX_OSNET_WORKER
+    bool IsNativeFiqaCompatible() const;
+#endif
     bool ExecuteNativeInput(void* data, size_t bytes);
     // FDs belong to the caller and must remain valid until deregistration.
     bool RegisterSharedInputs(const int* fds, std::size_t count, uint32_t allocation_bytes);

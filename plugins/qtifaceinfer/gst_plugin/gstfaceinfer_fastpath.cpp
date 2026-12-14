@@ -24,6 +24,8 @@
 #include "../async/frame_layout.hpp"
 #include "../mem_management/dma_sync_guard.hpp"
 #include "aibox/face/DetectedFrameView.hpp"
+#include "FacePrecheck.hpp"
+#include "PersonRoi.hpp"
 
 #include <gst/allocators/gstfdmemory.h>
 #include <gst/video/video.h>
@@ -31,6 +33,7 @@
 #include <linux/dma-buf.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -60,6 +63,77 @@ gst_face_infer_fail_closed (GstFaceInfer *self, const char *why)
 /* ------------------------------------------------------------------ */
 /* Worker: the ONLY place blocking vendor calls run                    */
 /* ------------------------------------------------------------------ */
+static void
+emit_face_sample (GObject* source, const face_async::TaskRecord& task,
+    const GstFaceDetectionEntry& face, const aibox::adaface::InlineAdaFace::ScoredResult& result,
+    guint track_id, guint64 track_epoch, double geometry)
+{
+    if (!result.aligned_bgr || !std::isfinite (result.quality)) return;
+    const guint signal = g_signal_lookup ("face-sample", G_OBJECT_TYPE (source));
+    if (!signal || !g_signal_has_handler_pending (source, signal, 0, FALSE)) return;
+
+    constexpr gsize bytes = aibox::adaface::kTensorBytes / sizeof (uint16_t);
+    auto* pixels = static_cast<guint8*> (g_malloc (bytes));
+    std::transform (result.aligned_bgr, result.aligned_bgr + bytes, pixels, aibox::adaface::BgrPixel);
+    GBytes* crop = g_bytes_new_take (pixels, bytes);
+    GBytes* embedding = g_bytes_new (result.embedding.data (), result.embedding.size () * sizeof (float));
+    GstStructure* sample = gst_structure_new ("face-sample",
+        "camera_id", G_TYPE_STRING, task.camera_id.c_str (),
+        "frame_id", G_TYPE_UINT64, static_cast<guint64> (task.det_frame_id),
+        "pts_ns", G_TYPE_UINT64, static_cast<guint64> (task.pts_ns),
+        "caps_gen", G_TYPE_UINT64, static_cast<guint64> (task.caps_gen),
+        "stream_gen", G_TYPE_UINT64, static_cast<guint64> (task.stream_gen),
+        "frame_width", G_TYPE_UINT, task.width, "frame_height", G_TYPE_UINT, task.height,
+        "track_id", G_TYPE_UINT, track_id,
+        "track_epoch", G_TYPE_UINT64, track_epoch,
+        "face_index", G_TYPE_UINT, result.request.face_index,
+        "x1", G_TYPE_DOUBLE, static_cast<double> (face.x1),
+        "y1", G_TYPE_DOUBLE, static_cast<double> (face.y1),
+        "x2", G_TYPE_DOUBLE, static_cast<double> (face.x2),
+        "y2", G_TYPE_DOUBLE, static_cast<double> (face.y2),
+        "score", G_TYPE_DOUBLE, static_cast<double> (face.score),
+        "quality", G_TYPE_DOUBLE, static_cast<double> (result.quality),
+        "geometry", G_TYPE_DOUBLE, geometry,
+        "aligned_bgr", G_TYPE_BYTES, crop, "embedding", G_TYPE_BYTES, embedding, nullptr);
+    g_bytes_unref (crop);
+    g_bytes_unref (embedding);
+    if (sample) {
+        g_signal_emit (source, signal, 0, sample);
+        gst_structure_free (sample);
+    }
+}
+
+static std::vector<face_infer::FaceResult>
+detect_person_roi (GstFaceInfer* self, const face_async::TaskRecord& task, cl_mem nv12,
+    const face_infer::FramePlaneInfo& plane, guint& track_id, guint64& track_epoch)
+{
+    const guint signal = g_signal_lookup ("person-roi", G_OBJECT_TYPE (self));
+    if (!signal || !g_signal_has_handler_pending (self, signal, 0, FALSE)) return {};
+    const std::unique_ptr<GstStructure, decltype(&gst_structure_free)> request (
+        gst_structure_new ("person-roi", "camera_id", G_TYPE_STRING, task.camera_id.c_str (),
+            "frame_id", G_TYPE_UINT64, static_cast<guint64> (task.det_frame_id),
+            "pts_ns", G_TYPE_UINT64, static_cast<guint64> (task.pts_ns),
+            "frame_width", G_TYPE_UINT, task.width, "frame_height", G_TYPE_UINT, task.height, nullptr),
+        gst_structure_free);
+    if (!request) return {};
+    g_signal_emit (self, signal, 0, request.get ());
+    aibox::adaface::PersonRoi roi;
+    if (!gst_structure_get_uint (request.get (), "track_id", &roi.track_id) ||
+        !gst_structure_get_uint64 (request.get (), "track_epoch", &track_epoch) ||
+        !gst_structure_get_uint (request.get (), "x", &roi.x) ||
+        !gst_structure_get_uint (request.get (), "y", &roi.y) ||
+        !gst_structure_get_uint (request.get (), "width", &roi.width) ||
+        !gst_structure_get_uint (request.get (), "height", &roi.height)) return {};
+    const auto view = roi.View (plane);
+    if (!view) return {};
+    auto faces = self->priv->processor->ProcessFrame (nv12, *view);
+    // Two faces inside one person region have no unambiguous owner.
+    if (faces.size () != 1) return {};
+    roi.Restore (faces.front ().det);
+    track_id = roi.track_id;
+    return faces;
+}
+
 static void
 emit_adaface_metadata (GObject* source, const face_async::TaskRecord& task,
     GstFaceDetectionEntry face, const aibox::adaface::Result& result)
@@ -121,7 +195,28 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         priv->n_iframes++;
     }
 
-    if (!faces.empty () && (priv->adaface_inline || aibox::adaface::Producer::Enabled ())) {
+    // The full-frame detections below always feed privacy masking. Identification
+    // uses a separate view of the same slot and never substitutes its ROI result.
+    const bool tracked = g_strcmp0 (g_getenv ("AIBOX_TRACKS_ENABLED"), "1") == 0;
+    std::vector<face_infer::FaceResult> roi_faces;
+    guint track_id = 0;
+    guint64 track_epoch = 0;
+    if (tracked && priv->adaface_inline) {
+        try {
+            roi_faces = detect_person_roi (self, task, nv12_cl, plane, track_id, track_epoch);
+        } catch (const std::exception& error) {
+            GST_WARNING_OBJECT (self, "ROI detection failed: %s", error.what ());
+        }
+    }
+    const bool local = tracked && g_strcmp0 (g_getenv ("AIBOX_LOCAL_SAMPLE_OUTPUT"), "1") == 0;
+    double geometry = 0;
+    if (local && !roi_faces.empty ()) {
+        const auto& box = roi_faces.front ().det;
+        geometry = aibox::adaface::GeometryFaceScore (box.x2 - box.x1, box.score, box.landmarks);
+        if (geometry <= 0) roi_faces.clear ();
+    }
+    const auto& identity_faces = tracked ? roi_faces : faces;
+    if (!identity_faces.empty () && (priv->adaface_inline || aibox::adaface::Producer::Enabled ())) {
         const aibox::adaface::FrameView frame{
             nv12_cl, plane.y_offset, plane.uv_offset, plane.y_stride, plane.uv_stride,
             plane.width, plane.height, task.camera_id, task.det_frame_id, task.pts_ns, task.sample_mono_us};
@@ -129,9 +224,9 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         if (priv->adaface_inline) {
             std::vector<aibox::adaface::InlineAdaFace::Candidate> candidates;
             std::vector<GstFaceDetectionEntry> entries;
-            candidates.reserve (faces.size ());
-            entries.reserve (faces.size ());
-            for (const auto& detection : faces) {
+            candidates.reserve (identity_faces.size ());
+            entries.reserve (identity_faces.size ());
+            for (const auto& detection : identity_faces) {
                 const auto& box = detection.det;
                 aibox::adaface::InlineAdaFace::Candidate candidate{
                     box.x1, box.y1, box.x2, box.y2, {}, static_cast<uint32_t> (entries.size ())};
@@ -146,21 +241,65 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
                 candidates.push_back (candidate);
                 entries.push_back (face);
             }
+            auto entries_ref = std::make_shared<const std::vector<GstFaceDetectionEntry>> (std::move (entries));
+            std::function<bool(const aibox::adaface::InlineAdaFace::ScoredResult&)> admit;
+            if (local) {
+                auto check = [weak = priv->adaface_result_source, task, track_id, track_epoch, geometry,
+                              entries_ref](size_t index, const double* quality) {
+                    if (index >= entries_ref->size ()) return false;
+                    const auto& face = (*entries_ref)[index];
+                    auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
+                    if (!source) return false;
+                    auto* candidate = gst_structure_new ("face-candidate",
+                        "camera_id", G_TYPE_STRING, task.camera_id.c_str (),
+                        "frame_id", G_TYPE_UINT64, static_cast<guint64> (task.det_frame_id),
+                        "pts_ns", G_TYPE_UINT64, static_cast<guint64> (task.pts_ns),
+                        "frame_width", G_TYPE_UINT, task.width,
+                        "frame_height", G_TYPE_UINT, task.height,
+                        "track_id", G_TYPE_UINT, track_id,
+                        "track_epoch", G_TYPE_UINT64, track_epoch,
+                        "x1", G_TYPE_DOUBLE, static_cast<double> (face.x1),
+                        "y1", G_TYPE_DOUBLE, static_cast<double> (face.y1),
+                        "x2", G_TYPE_DOUBLE, static_cast<double> (face.x2),
+                        "y2", G_TYPE_DOUBLE, static_cast<double> (face.y2),
+                        "score", G_TYPE_DOUBLE, static_cast<double> (face.score),
+                        "geometry", G_TYPE_DOUBLE, geometry, nullptr);
+                    gboolean accepted = FALSE;
+                    if (candidate) {
+                        if (quality) gst_structure_set (candidate, "quality", G_TYPE_DOUBLE, *quality, nullptr);
+                        g_signal_emit_by_name (source, "face-candidate", candidate);
+                        gst_structure_get_boolean (candidate, "accepted", &accepted);
+                        gst_structure_free (candidate);
+                    }
+                    g_object_unref (source);
+                    return accepted != FALSE;
+                };
+                // First validate ownership. Repeat it after asynchronous FIQA
+                // with the score, before spending another HTP invocation.
+                if (!check (0, nullptr)) candidates.clear ();
+                admit = [check](const auto& result) {
+                    const double score = result.quality;
+                    return check (result.request.face_index, &score);
+                };
+            }
             priv->adaface_inline->Submit (priv->adaface_producer, queue, frame, candidates,
                 [store = priv->result_store, caps = task.caps_gen, stream = task.stream_gen] {
                     return store->current_epoch (caps, stream);
                 },
-                [weak = priv->adaface_result_source, store = priv->result_store, task,
-                 entries = std::move (entries)](
-                    const aibox::adaface::Result& result) {
+                [weak = priv->adaface_result_source, store = priv->result_store, task, track_id, track_epoch,
+                 entries_ref, geometry](
+                    const aibox::adaface::InlineAdaFace::ScoredResult& result) {
                     const auto index = result.request.face_index;
-                    if (index >= entries.size () ||
+                    if (index >= entries_ref->size () ||
                         !store->current_epoch (task.caps_gen, task.stream_gen)) return;
                     auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
                     if (!source) return;
-                    emit_adaface_metadata (source, task, entries[index], result);
+                    if (track_id)
+                        emit_face_sample (source, task, (*entries_ref)[index], result, track_id, track_epoch, geometry);
+                    else
+                        emit_adaface_metadata (source, task, (*entries_ref)[index], result);
                     g_object_unref (source);
-                });
+                }, std::move (admit));
         } else {
             const auto highest = std::max_element (faces.begin (), faces.end (),
                 [](const auto& a, const auto& b) { return a.det.score < b.det.score; });

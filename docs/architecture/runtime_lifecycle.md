@@ -1,6 +1,6 @@
 # 运行生命周期、进程与资源管理
 
-> 统一启停与 SigLIP2 源码核对日期为 2026-11-30。板端证据见 [验收索引](../validation/README.md)。
+> 2026-12-13 增量核对统一入口、Face 和 ReID，其余历史批次见 [验收索引](../validation/README.md)。
 
 ## 1. 主进程（verified）
 
@@ -29,6 +29,12 @@ bash scripts/start_all/stop_rtsp.sh
 源码：[启动入口](../../scripts/start_all/start_rtsp.sh) · [停止入口](../../scripts/start_all/stop_rtsp.sh) · [Supervisor](../../tools/rtsp_supervisor.py) · [Weston unit](../../scripts/systemd/aibox-weston.service) · [图形检查](../../scripts/aibox_graphics_gate.sh)
 
 同步摄像头地址时，在 `config_snapshots/unified_rtsp/streams/` 按相机维护 `rtsp_url`。若使用 `setup_source_ip.sh` 更新微服务摄像头地址，统一部署应传入 `--skip-pipeline`，再单独更新上述相机文件。
+
+### 2.1 人体跟踪与人脸运行条件
+
+`--check` 做配置解析和校验。实际启动的 `preflight` 另校验资源、端口和人脸名单所需 BGR BIN 摘要。跟踪开启时，Supervisor 通过 CNN 环境传入开关、名单和帧率。人脸名单启用进程内 AdaFace，人体名单启用共享 OSNet Worker，未配置名单时跳过对应嵌入任务。[配置与日志](../engineering-notes/08_face_reid_runbook.md)
+
+[main.cpp](../../main.cpp) 使用 `TrackingRun` 管理聚合器。正常停止时 `track_run.Stop()` 撤下活动实例，关闭各相机会话，发送线程处理待发项并尝试 Flush。突然断电、发布失败或进程被强杀时不保证收到 end 和 session_end。摄像头重置会切换会话，旧向量不跨会话复用。[消息语义](data_contracts.md#7-轨迹与最佳人脸)
 
 ## 3. 正常主进程收尾（verified）
 
@@ -59,6 +65,8 @@ Worker 的 durable/本地提交/ACK 顺序见 [数据契约](data_contracts.md)�
 Rule Engine 和 Rule Projector 使用 `/etc/aibox/rule_engine.runtime.toml`。当次部署含 5 个 SigLIP2 场景和 4 路 PPE 规则。微服务重启后可用服务健康检查、摄像头和 Zone 查询、JetStream Projector consumer 以及统一 Pipeline 预检验证依赖。[板端验收](../validation/README.md#2026-11-26--165-板端微服务重启)
 
 ## 6. 已有板端证据
+
+2026-12-13 在独立工作目录和隔离端口验证了 12 路 Face 与人体 ReID，未替换正式服务。详见 [本轮记录](../validation/2026-12-13-face-reid.md)。
 
 2026-11-30 使用同一部署目录验收新版。正常 12 路运行有一个 CNN 进程和一个 SigLIP2 Scene 进程，后者共用一个图像编码器。各相机持续出分、告警截图关联、断流隔离和内存记录见 [单 worker 验收](../validation/README.md#2026-11-30-siglip2-单-worker-验收)。
 

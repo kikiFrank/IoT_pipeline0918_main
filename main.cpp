@@ -25,6 +25,7 @@
 #include "aibox/runtime/DisabledCameras.hpp"
 
 #include "aibox/adapter/NatsAdapter.hpp"
+#include "aibox/pipeline/TrackManager.hpp"
 #include "aibox/control/PipelineControlServer.hpp"
 #include "aibox/media/AnnotatedRtspServer.hpp"
 #include "aibox/detection/CaptureTimestampTracker.hpp"
@@ -676,7 +677,7 @@ int main(int argc, char** argv) {
   build_opts.scene_frame_sockets = args.scene_frame_sockets;
   build_opts.enable_rtsp_reconnect = args.rtsp_reconnect;
   const std::string media_dir = ResolveMediaDir(args.media_dir);
-  if (plan.face_plan.enabled && !args.build_only) {
+  if (plan.face_plan.enabled && !args.build_only && !aibox::pipeline::TracksEnabled()) {
     auto crop_writer = std::make_shared<aibox::media::FaceCropWriter>(media_dir);
     if (crop_writer->IsReady()) build_opts.face_crop_writer = std::move(crop_writer);
   }
@@ -831,6 +832,7 @@ int main(int argc, char** argv) {
       gst_object_unref(build_result.value.pipeline);
       return 23;
     }
+    aibox::pipeline::TrackingRun track_run(detection_nats, media_dir);
     aibox::detection::NatsFrameTransport frame_transport(detection_nats);
     aibox::detection::FrameEventPublisher publisher(g_aggregator, frame_transport);
     publisher.Start();
@@ -1139,6 +1141,7 @@ int main(int argc, char** argv) {
               << " alarm_published=" << snapshot_service.AlarmPublished()
               << " alarm_dropped=" << snapshot_service.AlarmDropped()
               << std::endl;
+    track_run.Stop();
     publisher.Stop();
     snapshot_zones.Stop();
     detection_nats.Disconnect();

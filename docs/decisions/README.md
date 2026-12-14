@@ -1,6 +1,10 @@
 # 架构决策记录（ADR）
 
-本目录记录“为什么选择某种架构/技术方案”，当前代码结构见 [architecture](../architecture/README.md)，历史踩坑见 [engineering-notes](../engineering-notes/README.md)。本次只建立规则，未将从代码反推的理由伪造为已接受决策。
+本目录记录“为什么选择某种架构/技术方案”，当前代码结构见 [architecture](../architecture/README.md)，历史踩坑见 [engineering-notes](../engineering-notes/README.md)。
+
+| 编号 | 状态 | 决策范围 |
+|---|---|---|
+| [ADR-0001](ADR-0001-local-track-best-face.md) | Accepted | 一期单镜轨迹、OSNet、BGR 质量选优及服务器身份边界 |
 
 命名：`ADR-0001-short-title.md`、`ADR-0002-short-title.md`，编号递增；替代旧决策时保留旧记录并双向链接。
 

@@ -1,4 +1,6 @@
-# Face 依赖与统一 Pipeline 复接手册
+# Face 依赖与统一 Pipeline 复接手册（历史记录）
+
+> 本文保留 2026-11-26 的复接前状态，文中“当前”均指当时。统一入口已接入 SCRFD、AdaFace、eDifFIQA-T 和可选 OSNet。新部署按 [现行手册](08_face_reid_runbook.md) 及 [当前架构](../architecture/face_reid.md) 核对，避免重复执行旧步骤。
 
 2026 年 11 月 26 日。基于本地主工作区的代码和配置核对。统一配置静态校验识别到 12 路摄像头。板端 Face 混跑待实测。
 

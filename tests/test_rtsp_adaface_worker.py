@@ -24,6 +24,7 @@ class AdaFaceConfigTest(unittest.TestCase):
         config["adaface"] = {"enabled": True, "mode": "in_process", "device_id": 1,
                              "slots": "unused"}
         config["osnet"] = {"enabled": False}
+        config["tracking"] = {"enabled": "0"}
         validate(config)
         with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
             workers = {spec["name"]: spec for spec in render(config, Path(path))}
@@ -45,6 +46,7 @@ class AdaFaceConfigTest(unittest.TestCase):
             without_adaface = re.sub(r"(?m)^\[adaface\][^\[]*", "", original)
             entry.write_text(without_adaface + "\n[adaface]\nenabled=1\n", encoding="utf-8")
             config = load_split_config(entry)
+            config["tracking"] = {"enabled": "0"}
             validate(config)
             workers = {spec["name"]: spec for spec in render(config, workspace)}
             self.assertIn("adaface", workers)
@@ -72,6 +74,7 @@ class AdaFaceConfigTest(unittest.TestCase):
         config = load_split_config(ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt")
         config["adaface"] = {"enabled": False}
         config["osnet"] = {"enabled": True, "device_id": 1, "gallery_ttl_seconds": 300}
+        config["tracking"] = {"enabled": "0"}
         validate(config)
         with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
             workers = {spec["name"]: spec for spec in render(config, Path(path))}
@@ -88,6 +91,7 @@ CNN = """
 import json, os, time
 print(json.dumps([os.getenv(key) for key in ('AIBOX_ADAFACE_SOCKET', 'AIBOX_ADAFACE_SAMPLE_MS',
                                             'AIBOX_ADAFACE_TRACE_RESULTS')]), flush=True)
+print("local_sample_output=" + str(os.getenv("AIBOX_LOCAL_SAMPLE_OUTPUT")), flush=True)
 print('[PIPELINE_READY] state=PLAYING', flush=True)
 for i in range(600):
     print(f'[AGG] camera=cam-001 frame={i} cam_total={i}', flush=True)
@@ -113,9 +117,11 @@ with socket.socket(socket.AF_UNIX) as connection:
 @unittest.skipUnless(sys.platform == "linux", "Run Linux supervisor tests on Linux")
 class AdaFaceLifecycleTest(unittest.TestCase):
     @contextmanager
-    def run_supervisor(self, run, optional_worker=None, name="adaface"):
+    def run_supervisor(self, run, optional_worker=None, name="adaface", local=False):
         workers = [{"name": "cnn", "expected": ["cam-001"],
                     "argv": [sys.executable, "-c", CNN]}]
+        if local:
+            workers[0]["tracking"] = {"AIBOX_TRACKS_ENABLED": "1", "AIBOX_LOCAL_SAMPLE_OUTPUT": "1"}
         if optional_worker is not None:
             workers.append({"name": name, "expected": [], "argv": optional_worker,
                             "sample_interval_ms": 750})
@@ -124,7 +130,8 @@ class AdaFaceLifecycleTest(unittest.TestCase):
             "startup_timeout_seconds": 5, "verify_seconds": 0,
             "cnn_progress_timeout_seconds": 2, "scene_progress_timeout_seconds": 2,
         }), encoding="utf-8")
-        environment = {**os.environ, "AIBOX_ADAFACE_SOCKET": "/tmp/stale.sock",
+        environment = {**os.environ, "AIBOX_LOCAL_SAMPLE_OUTPUT": "0" if local else "1",
+                       "AIBOX_ADAFACE_SOCKET": "/tmp/stale.sock",
                        "AIBOX_ADAFACE_SAMPLE_MS": "99", "AIBOX_ADAFACE_TRACE_RESULTS": "1"}
         with subprocess.Popen([sys.executable, str(ROOT / "tools/rtsp_supervisor.py"), "--serve", str(run)],
                               env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -150,6 +157,15 @@ class AdaFaceLifecycleTest(unittest.TestCase):
                     break
             time.sleep(0.05)
         self.fail(f"Supervisor did not reach expected state: {last}")
+
+    def test_local_output_cnn_environment_is_from_config(self):
+        for local in (False, True):
+            with tempfile.TemporaryDirectory() as path:
+                run = Path(path)
+                with self.run_supervisor(run, local=local):
+                    self.wait_for_state(run, lambda current: current["status"] == "ready")
+                    expected = "1" if local else "None"
+                    self.assertIn("local_sample_output=" + expected, (run / "cnn.log").read_text())
 
     def test_disabled_run_does_not_inherit_adaface_environment(self):
         with tempfile.TemporaryDirectory() as path:

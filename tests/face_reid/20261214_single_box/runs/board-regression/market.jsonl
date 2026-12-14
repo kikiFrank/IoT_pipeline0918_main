@@ -1,0 +1,6 @@
+{"case": "same_frames", "no_source": 343, "reuse": 2063, "total": 2406}
+{"case": "same_frames_first_three", "no_source": 58, "reuse": 1590, "total": 1648}
+{"case": "same_frames_first_two_control", "no_source": 240, "reuse": 1408, "total": 1648}
+{"case": "same_camera_other_frames", "new": 42, "no_source": 131, "pending": 268, "reuse": 586, "total": 1027}
+{"case": "different_camera_same_pid", "new": 128, "no_source": 341, "pending": 681, "reuse": 1230, "total": 2380}
+{"case": "same_camera_different_pid", "new": 1769, "no_source": 343, "pending": 292, "reuse": 2, "total": 2406}

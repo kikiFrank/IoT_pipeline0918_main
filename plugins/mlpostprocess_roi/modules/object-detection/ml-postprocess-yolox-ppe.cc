@@ -7,6 +7,7 @@
  * by class probability, and applies score-sorted class-wise NMS.
  */
 #include "ml-postprocess-yolox-ppe.h"
+#include "ppe-tracker-roi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,17 @@ constexpr uint32_t kClasses = 3;
 constexpr const char* kModuleName = "YOLOX-PPE";
 #endif
 
+bool IsTrackablePerson(uint32_t id) {
+#if defined(AIBOX_YOLOX_PPE_GESTURE1121) || defined(AIBOX_YOLOX_PPE_HEAD1210)
+  return IsPersonState(id);
+#elif defined(AIBOX_YOLOX_LIGHT1121) || defined(AIBOX_YOLOX_COLOR8) || defined(AIBOX_YOLOX_STACKLIGHT)
+  (void)id;
+  return false;  // Other models share this decoder, not the PPE thresholds.
+#else
+  return id == 0;  // Legacy three-class PPE.
+#endif
+}
+
 const std::string kModuleCaps = R"(
 {
   "type": "object-detection",
@@ -67,6 +79,7 @@ bool Module::Configure(const std::string& labels_file,
     LOG(logger_, kError, "%s requires exactly %u labels", kModuleName, kClasses);
     return false;
   }
+  tracker_threshold_ = 1.0f;
   if (!json_settings.empty()) {
     auto root = JsonValue::Parse(json_settings);
     if (!root || root->GetType() != JsonType::Object) {
@@ -79,6 +92,16 @@ bool Module::Configure(const std::string& labels_file,
       return false;
     }
     threshold_ = confidence / 100.0f;
+    const auto tracker = root->GetObject().find("tracker-confidence");
+    if (tracker != root->GetObject().end()) {
+      if (tracker->second->GetType() != JsonType::Number) return false;
+      const double low = tracker->second->AsNumber();
+      if (!std::isfinite(low) || low <= 0.0 || low > 100.0) {
+        LOG(logger_, kError, "%s invalid tracker-confidence percentage", kModuleName);
+        return false;
+      }
+      tracker_threshold_ = static_cast<float>(low / 100.0);
+    }
     const auto option = root->GetObject().find("nms-iou");
     if (option != root->GetObject().end()) {
       if (option->second->GetType() != JsonType::Number) return false;
@@ -196,7 +219,9 @@ bool Module::Process(const Tensors& tensors, Dictionary& mlparams,
         !std::isfinite(objectness) || !std::isfinite(class_probability) ||
         width <= 0.0f || height <= 0.0f) continue;
     const float score = objectness * class_probability;
-    if (!std::isfinite(score) || score < threshold_) continue;
+    if (!std::isfinite(score)) continue;
+    if (score < threshold_ &&
+        (!IsTrackablePerson(class_id) || score < tracker_threshold_)) continue;
     candidates.push_back({cx - width / 2.0f, cy - height / 2.0f,
                           cx + width / 2.0f, cy + height / 2.0f,
                           score, class_id});
@@ -243,8 +268,15 @@ bool Module::Process(const Tensors& tensors, Dictionary& mlparams,
     if (entry.right <= entry.left || entry.bottom <= entry.top) continue;
     TransformDimensions(entry, *region);
     entry.confidence = candidate.score * 100.0f;
-    entry.name = labels_parser_.GetLabel(candidate.class_id);
-    entry.color = labels_parser_.GetColor(candidate.class_id);
+    // Mark after score-sorted, person-group NMS so low scores cannot replace
+    // public boxes or displace them from the configured result limit.
+    if (candidate.score < threshold_) {
+      entry.name = kPpeTrackerOnlyRoi;
+      entry.color = 0u;
+    } else {
+      entry.name = labels_parser_.GetLabel(candidate.class_id);
+      entry.color = labels_parser_.GetColor(candidate.class_id);
+    }
     detections.emplace_back(std::move(entry));
   }
   LOG(logger_, kTrace, "%s candidates=%u kept=%u final=%u", kModuleName,

@@ -138,7 +138,10 @@ gst_objtracker_set_caps (GstBaseTransform * base, GstCaps * incaps,
   else
     structure = NULL;
 
-  if (!gst_objtracker_algo_set_opts (objtracker->algo, structure)) {
+  gboolean configured = gst_objtracker_algo_set_opts (objtracker->algo, structure);
+  if (structure != NULL)
+    gst_structure_free (structure);
+  if (!configured) {
     GST_ELEMENT_ERROR (objtracker, RESOURCE, FAILED, (NULL),
         ("Failed to set algo options!"));
     return FALSE;

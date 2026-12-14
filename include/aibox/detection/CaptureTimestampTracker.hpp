@@ -19,6 +19,7 @@ class CaptureTimestampTracker {
   static CaptureTimestampTracker* GetProcessInstance();
 
   void Record(const std::string& camera_id, uint64_t frame_id, uint64_t unix_ms);
+  uint64_t Lookup(const std::string& camera_id, uint64_t frame_id) const;
   uint64_t Take(const std::string& camera_id, uint64_t frame_id);
 
   uint64_t Misses() const;
@@ -36,6 +37,9 @@ class CaptureTimestampTracker {
 
   mutable std::mutex mu_;
   std::map<std::string, std::deque<Entry>> by_camera_;
+  // Tracking and detection can finish in either order. Take() consumes only
+  // the detection queue, never this short read-only history.
+  std::map<std::string, std::deque<Entry>> recent_;
   std::map<std::string, uint64_t> last_emitted_ms_;
   uint64_t misses_ = 0;
   uint64_t regress_fixes_ = 0;

@@ -50,6 +50,12 @@ BYTETracker::BYTETracker(const ByteTrackerConfig &config)
 
 BYTETracker::~BYTETracker()
 {
+    // update() frees removed tracks. A reconnect can also destroy a camera
+    // session while some tracks are still active or in the lost buffer.
+    for (auto *track : m_tracked_stracks)
+        delete track;
+    for (auto *track : m_lost_stracks)
+        delete track;
 }
 
 vector<STrack> BYTETracker::update(const vector<ByteTrackerObject>& objects)

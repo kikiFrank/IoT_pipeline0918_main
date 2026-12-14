@@ -568,7 +568,7 @@ struct QnnInferencer::Impl {
     }
 
 #ifdef AIBOX_ADAFACE_HTP_SHARED_INPUT
-    bool IsNativeFaceInputCompatible() const {
+    bool IsNativeFaceInputCompatible(uint32_t output_size = aibox::adaface::kFeatureSize) const {
         const auto& graph = *graph_infos[0];
         if (graph.numInputTensors != 1 || graph.numOutputTensors != 1 ||
             !graph.inputTensors || !graph.outputTensors ||
@@ -602,7 +602,7 @@ struct QnnInferencer::Impl {
                output.rank > 0 && output.dimensions &&
                output.dataType == QNN_DATATYPE_UFIXED_POINT_16 &&
                output.quantizeParams.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
-               tensor_element_count(graph.outputTensors) == aibox::adaface::kFeatureSize;
+               tensor_element_count(graph.outputTensors) == output_size;
     }
 #endif
 
@@ -705,6 +705,19 @@ bool QnnInferencer::Execute(const float* input_data, size_t input_bytes) {
 bool QnnInferencer::IsNativeFaceInputCompatible() const {
     return initialized_ && impl_ && impl_->IsNativeFaceInputCompatible();
 }
+
+#ifndef AIBOX_OSNET_WORKER
+bool QnnInferencer::IsNativeFiqaCompatible() const {
+    // Only the BGR-folded eDifFIQA-T graph accepts the AdaFace tensor as-is.
+    if (!initialized_ || !impl_ || !impl_->IsNativeFaceInputCompatible(1)) return false;
+    const auto& graph = *impl_->graph_infos[0];
+    const auto& output = QNN_GET_TENSOR(graph.outputTensors);
+    const auto& encoding = output.quantizeParams.scaleOffsetEncoding;
+    return output.rank == 2 && output.dimensions[0] == 1 && output.dimensions[1] == 1 &&
+           output.name && std::strcmp(output.name, "quality") == 0 &&
+           encoding.scale == 1.355454878648743e-05f && encoding.offset == -1594;
+}
+#endif
 
 bool QnnInferencer::ExecuteNativeInput(void* data, size_t bytes) {
     if (!initialized_ || !impl_ || !data || bytes != impl_->input_buf.size()) return false;

@@ -2,6 +2,7 @@
 """Start and stop the RTSP workers that belong to one local run."""
 
 import argparse
+import hashlib
 from contextlib import contextmanager
 from copy import deepcopy
 import json
@@ -19,7 +20,7 @@ import time
 import tomllib
 from urllib.parse import urlsplit
 
-from rtsp_config import load_committed_config, load_split_config, read_config_version, read_sections
+from rtsp_config import load_committed_config, load_split_config, read_config_version, read_sections, section_enabled
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +44,10 @@ EMBEDDING_DEFAULTS = {
 }
 EMBEDDING_SOCKET_NAME = "worker.sock"
 MAX_EMBEDDING_RETRY_SECONDS = 30
+FIQA_BIN = "ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin"
+FIQA_BGR_SHA256 = "fdc58328d418096e92357823434583ae0ec98f20e98b44360d8323c98dd30148"
+TRACKING_KEYS = ("AIBOX_TRACKS_ENABLED", "AIBOX_FACE_CAMERAS", "AIBOX_BODY_CAMERAS",
+                 "AIBOX_TRACKER_FPS", "AIBOX_EDIFFIQA_MODEL", "AIBOX_LOCAL_SAMPLE_OUTPUT")
 OSNET_POLICY = {
     "similarity": (float, 0.80, 0, 1),
     "new_person_ceiling": (float, 0.70, 0, 1),
@@ -117,6 +122,53 @@ def embedding_config(config, name):
     return result
 
 
+def tracking_environment(config):
+    tracking = config.get("tracking", {})
+    local = str(tracking.get("local_sample_output", "0"))
+    if local not in ("0", "1"):
+        raise ValueError("tracking local_sample_output must be 0 or 1")
+    if not section_enabled(config, "tracking", "0"):
+        if local == "1":
+            raise ValueError("tracking local_sample_output requires enabled tracking")
+        return {}
+    tracking = config["tracking"]
+    fps = str(tracking.get("fps", 8))
+    if fps not in ("6", "7", "8"):
+        raise ValueError("tracking fps must be 6, 7 or 8")
+    environment = {"AIBOX_TRACKS_ENABLED": "1", "AIBOX_TRACKER_FPS": fps}
+    if local == "1":
+        environment["AIBOX_LOCAL_SAMPLE_OUTPUT"] = "1"
+    slots = {**config.get("slot_profiles", {}), **config.get("dormant_cameras", {}), **config["cameras"]}
+    for kind in ("face", "body"):
+        field = f"{kind}_cameras"
+        raw = tracking.get(field, "")
+        if not isinstance(raw, str):
+            raise ValueError(f"tracking {field} must be a comma-separated camera list")
+        cameras = [item.strip() for item in raw.split(",")] if raw.strip() else []
+        if (len(cameras) != len(set(cameras))
+                or any(not re.fullmatch(r"cam-\d+", camera) or not slots.get(camera, {}).get("cnn")
+                       for camera in cameras)):
+            raise ValueError(f"tracking {field} requires distinct configured CNN camera IDs")
+        environment[f"AIBOX_{field.upper()}"] = ",".join(cameras)
+    if environment["AIBOX_FACE_CAMERAS"]:
+        adaface = embedding_config(config, "adaface")
+        if not adaface or adaface["mode"] != "in_process" or "face" not in config["cnn"]:
+            raise ValueError("tracking face_cameras requires face detection and in_process AdaFace")
+        model = tracking.get("ediffiqa_model", f"data/models/face/{FIQA_BIN}")
+        if not isinstance(model, str) or Path(model).name != FIQA_BIN:
+            raise ValueError(f"tracking ediffiqa_model requires {FIQA_BIN}")
+        environment["AIBOX_EDIFFIQA_MODEL"] = str((ROOT / model).resolve())
+    if environment["AIBOX_BODY_CAMERAS"] and not embedding_config(config, "osnet"):
+        raise ValueError("tracking body_cameras requires enabled osnet")
+    return environment
+
+
+def worker_settings(config):
+    return {**{name: embedding_config(config, name) for name in EMBEDDING_DEFAULTS},
+            "tracking": tracking_environment(config), "light": section_enabled(config, "light"),
+            "siglip2": section_enabled(config, "siglip2")}
+
+
 def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
     cnn = config["cnn"]
@@ -125,6 +177,7 @@ def validate(config, allow_empty=False):
     if embedding_config(config, "adaface") and "face" not in cnn:
         raise ValueError("AdaFace requires face detection")
     embedding_config(config, "osnet")
+    tracking_environment(config)
     if "face" in cnn:
         face = cnn["settings"]["face"]
         model = cnn["face"]["model"]
@@ -241,6 +294,8 @@ def worker_inputs(config):
 
 
 def rule_fragment(config, all_slots=False):
+    if not section_enabled(config, "siglip2"):
+        return ""
     fragments = []
     scenes = config["siglip2"]["scenes"]
     cameras = config.get("slot_profiles", {}) if all_slots else config["cameras"]
@@ -388,11 +443,16 @@ def render(config, run):
         for camera_id, path in frame_sockets.items():
             args.extend(["--scene-frame-socket", camera_id, str(path)])
         cnn_worker = {"name": "cnn", "expected": list(cnn_cameras), "argv": args}
+        tracking = tracking_environment(config)
+        if tracking:
+            cnn_worker["tracking"] = tracking
         if frame_sockets:
             workers.insert(0, cnn_worker)
         else:
             workers.append(cnn_worker)
         for name in EMBEDDING_DEFAULTS:
+            if tracking and not tracking["AIBOX_FACE_CAMERAS" if name == "adaface" else "AIBOX_BODY_CAMERAS"]:
+                continue
             if not (settings := embedding_config(config, name)):
                 continue
             if name == "adaface" and settings["mode"] == "in_process":
@@ -742,6 +802,8 @@ def serve(run, interrupt=None, environment=None, lease=None):
     stopping = False
     embeddings = []
     environment = dict(os.environ if environment is None else environment)
+    for key in TRACKING_KEYS:
+        environment.pop(key, None)
     for key in ("MODEL", "DEVICE", "SAMPLE_MS"):
         environment.pop(f"AIBOX_ADAFACE_INLINE_{key}", None)
     cnn_trace = {}
@@ -822,7 +884,7 @@ def serve(run, interrupt=None, environment=None, lease=None):
             if spec["name"] in EMBEDDING_DEFAULTS:
                 continue
             poll_all()
-            worker_environment = ({**cnn_environment, **spec.get("adaface_inline", {})}
+            worker_environment = ({**cnn_environment, **spec.get("adaface_inline", {}), **spec.get("tracking", {})}
                                   if spec["name"] == "cnn" else environment)
             worker = Worker(run, spec, worker_environment, lease)
             workers.append(worker)
@@ -888,10 +950,20 @@ def serve(run, interrupt=None, environment=None, lease=None):
 def preflight(config):
     runtime = config["runtime"]
     profiles = config["cnn"]["profiles"]
-    paths = [runtime["cnn_binary"], runtime["plugin_dir"], runtime["ml_modules_dir"],
-             config["siglip2"]["image_encoder"], config["siglip2"]["text_encoder"]]
+    paths = [runtime["cnn_binary"], runtime["plugin_dir"], runtime["ml_modules_dir"]]
+    tracking = tracking_environment(config)
+    if tracking.get("AIBOX_FACE_CAMERAS"):
+        # The RGB and BGR graphs have compatible tensor shapes. A renamed
+        # RGB file must not silently change the quality ranking.
+        path = Path(tracking["AIBOX_EDIFFIQA_MODEL"])
+        if hashlib.sha256(path.read_bytes()).hexdigest() != FIQA_BGR_SHA256:
+            raise ValueError(f"eDifFIQA BGR model SHA-256 mismatch: {path}")
+        paths.append(embedding_config(config, "adaface")["model"])
+    if tracking.get("AIBOX_BODY_CAMERAS"):
+        osnet = embedding_config(config, "osnet")
+        paths.extend([osnet["model"], osnet["binary"]])
     if any("scenes" in cam for cam in config["cameras"].values()):
-        paths.append(runtime["siglip_binary"])
+        paths.extend([runtime["siglip_binary"], config["siglip2"]["image_encoder"], config["siglip2"]["text_encoder"]])
     paths.extend(profile["model"]["model"]["model_path"] for profile in profiles.values())
     if "face" in config["cnn"]:
         model = config["cnn"]["face"]["model"]
@@ -1033,9 +1105,7 @@ def start_foreground(path, control, lease):
             version = observed
             return False
         version = observed
-        if worker_inputs(desired) == inputs and {
-                name: embedding_config(desired, name) for name in EMBEDDING_DEFAULTS
-        } == embedding_settings:
+        if worker_inputs(desired) == inputs and worker_settings(desired) == embedding_settings:
             return False
         pending = desired
         return True
@@ -1052,7 +1122,7 @@ def start_foreground(path, control, lease):
                 break
             config, pending = pending, None
             inputs = worker_inputs(config)
-            embedding_settings = {name: embedding_config(config, name) for name in EMBEDDING_DEFAULTS}
+            embedding_settings = worker_settings(config)
             if not inputs:
                 write_json(state_file, {"owner": owner, "status": "waiting_config"})
                 print("Pipeline waiting for committed camera configuration", flush=True)

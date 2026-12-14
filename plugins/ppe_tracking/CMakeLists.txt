@@ -33,3 +33,17 @@ target_link_libraries(aibox_qtiobjtracker PRIVATE
 set_target_properties(aibox_qtiobjtracker PROPERTIES
     OUTPUT_NAME gstqtiobjtracker LIBRARY_OUTPUT_DIRECTORY "${tracker_output}")
 add_dependencies(aibox_qtiobjtracker aibox_objtracker_bytetrack)
+
+if(BUILD_TESTING)
+    add_executable(ppe_tracking_test
+        tests/ppe_tracking_test.cpp
+        ../../src/pipeline/PpeTracking.cpp
+        ../aiboxframemeta_common/gstaiboxframemeta.cpp)
+    target_compile_definitions(ppe_tracking_test PRIVATE PACKAGE="aibox-tracking-test")
+    target_include_directories(ppe_tracking_test PRIVATE
+        ../../include ../aiboxframemeta_common ../mlpostprocess_roi/modules
+        ${GST_INCLUDE_DIRS} ${GST_VIDEO_INCLUDE_DIRS})
+    target_link_libraries(ppe_tracking_test PRIVATE ${GST_VIDEO_LIBRARIES} ${GST_LIBRARIES})
+    add_dependencies(ppe_tracking_test aibox_qtiobjtracker)
+    add_test(NAME ppe_tracking_test COMMAND ppe_tracking_test $<TARGET_FILE:aibox_qtiobjtracker>)
+endif()

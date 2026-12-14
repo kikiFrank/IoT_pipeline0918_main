@@ -1,6 +1,6 @@
 # 模块与项目目录映射
 
-> 源码核对日期 2026-11-26。基准为主工作区当前源码及配置。既有板端证据见 [验收索引](../validation/README.md)。
+> 2026-12-13 增量核对统一入口、Face 和 ReID，其余历史批次见 [验收索引](../validation/README.md)。
 
 ## 1. 源码职责（verified）
 
@@ -10,6 +10,11 @@
 | `src/config/` | IniParser、TxtSnapshotLoader | 快照格式、模型/流字段 |
 | `src/orchestrator/` | PipelineOrchestrator、PlanExporter | 分组、stage、ExecutionPlan 与图导出 |
 | `src/pipeline/` | GstPipelineBuilder、GstElementHelper、GstLinkHelper、AppSinkCallbacks、结构/DOT 导出 | 元素工厂、连接、探针、推理及媒体分支 |
+| [PpeTracking](../../src/pipeline/PpeTracking.cpp) 与 [TrackManager](../../src/pipeline/TrackManager.cpp) | 合帧跟踪探针、逐路状态、重接与按轨选优、异步发布 | [轨迹时序](face_reid.md) |
+| `plugins/ppe_tracking/`、`plugins/mlpostprocess_roi/` | 私有 ByteTrack 与低分候选的生成和移除 | 跟踪参数、常规告警隔离 |
+| `plugins/qtifaceinfer/`、`plugins/adaface/` | 全图隐私与原帧局部人脸、五点对齐、BGR FIQA 与 AdaFace | 信号、GPU 和 QNN 输入 |
+| `plugins/osnet/`、`src/adaface_worker/` | GPU 裁剪、共享槽交接、按构建目标区分 OSNet 与 AdaFace Worker | 人体模型和回调归属 |
+| [微服务转发](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/pipeline.rs) | 仓库外的相邻 Rust 组件，补设备序列号、检查两种消息并转 MQTT | 配置、主题、缓存、QoS |
 | `include/aibox/runtime/` | RuntimeRegistry 等运行句柄记录 | 元素、pads、probes、释放顺序 |
 | `src/aggregator/` | ResultAggregator | 每帧检测聚合 |
 | `src/detection/` | FrameEventBuilder、FrameEventPublisher、NatsFrameTransport、CaptureTimestampTracker、Uuid | Protobuf、时间、ID、发布语义 |
@@ -28,7 +33,7 @@
 
 ## 2. 构建与插件边界（verified）
 
-根 [CMakeLists.txt](../../CMakeLists.txt) 构建 CNN 主程序、SigLIP2 Scene、告警图片 Worker、共享库与可选测试；插件没有统一通过根 `add_subdirectory` 纳入，而由 [board_build_unified.sh](../../scripts/board_build_unified.sh) 遍历独立项目构建。插件名称及代码来源见 [插件目录](plugin_catalog.md)。
+根 [CMakeLists.txt](../../CMakeLists.txt) 按条件纳入 `ppe_tracking`、`faceblur`、`trackidoverlay` 和 `osnet`，也构建主程序及相关 Worker。其它插件仍有独立构建路径。用 [板端脚本](../../scripts/board_build_unified.sh) 时另核对实际产物，尤其是 `qtifaceinfer` 与后处理插件及其模块。[插件目录](plugin_catalog.md)
 
 FrameMeta common 是共享库与元数据注册插件，不是带 sink/src pad 的视频处理元素。QTI 系统元素如 qtimlqnn、qtimlvconverter、qtimetamux、qtivoverlay 的实际加载实现还依赖板端 SDK/runtime；不可把全部供应商源码归为本仓库实现。
 
@@ -50,7 +55,7 @@ FrameMeta common 是共享库与元数据注册插件，不是带 sink/src pad �
 
 ## 4. 当前测试与文档（verified）
 
-`tests/unit/` 保留缓存、媒体和控制相关测试。`tests/postprocess/` 保留现役 PPE／Gesture 和 Light 后处理回归。`tests/siglip_worker/` 保留告警图片 Worker 测试。当前 PPE 使用 1123 模型，后处理模块和对应回归仍沿用 `1121` 命名。入口和历史实验分别见 [测试 README](../../tests/README.md) 与 [实验归档](../../tests/EXPERIMENTS_ARCHIVE.md)。
+`tests/unit/` 保留缓存、媒体和控制相关测试。`tests/postprocess/` 保留现役 PPE／Gesture 和 Light 后处理回归。`tests/siglip_worker/` 保留告警图片 Worker 测试。统一入口使用五类 PPE 1210，算法标识保留 `ppe_gesture1121`，后处理使用 `yolox-ppe-head1210`。新增 [TrackManager 测试](../../tests/unit/track_manager_test.cpp)、[私有跟踪测试](../../plugins/ppe_tracking/tests/ppe_tracking_test.cpp) 和 [RTSP 配置测试](../../tests/test_rtsp_tracking.py)。入口和历史实验分别见 [测试 README](../../tests/README.md) 与 [实验归档](../../tests/EXPERIMENTS_ARCHIVE.md)。
 
 新需求/修复按功能任务目录组织脚本、日志和报告，具体规则沿用 tests README。架构、经验、ADR、正式验收分别由 [docs 总索引](../README.md) 定义，不移动现有业务目录来迁就文档。
 

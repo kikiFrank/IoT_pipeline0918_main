@@ -1,6 +1,6 @@
 # Pipeline 架构索引
 
-> 源码核对日期 2026-11-25。基准为主工作区当前源码及配置。既有板端证据见 [验收索引](../validation/README.md)。
+> 2026-12-13 增量核对统一 RTSP、Face 与 ReID。旧版场景与运行结果保留各自日期。[验收索引](../validation/README.md)
 
 ## 阅读顺序
 
@@ -10,7 +10,8 @@
 4. [插件目录](plugin_catalog.md)：factory、pads、关键属性、线程和共享 ABI。
 5. [运行生命周期](runtime_lifecycle.md)：启动、READY、停止、PID 与资源恢复。
 6. [数据契约](data_contracts.md)：FrameMeta、模型 Tensor、NATS、快照与 outbox。
-7. [迁入核对报告](REVIEW.md)：草稿修正、源码内部不一致及待审核事项。
+7. [人脸与人体 ReID](face_reid.md) 覆盖候选分离、同镜重接、五点对齐、按轨选优与生命周期。配套 [运行手册](../engineering-notes/08_face_reid_runbook.md)。
+8. [迁入核对报告](REVIEW.md) 保留当时的草稿修正、源码内部不一致及待审核事项。
 
 ## 文档与实现的关系
 

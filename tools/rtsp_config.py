@@ -8,6 +8,13 @@ import tomllib
 CONFIG_VERSION_FILE = ".pipeline-config-version"
 
 
+def section_enabled(root, name, default="1"):
+    value = str(root.get(name, {}).get("enabled", default)).lower()
+    if value not in ("0", "false", "1", "true"):
+        raise ValueError(f"{name} enabled must be 0 or 1")
+    return value in ("1", "true")
+
+
 def read_sections(path):
     sections = {}
     section = None
@@ -93,23 +100,29 @@ def load_committed_config(path, previous=None):
 def load_split_config(path):
     root = read_sections(path)
     disabled_file = path.resolve().parent / "disabled-cameras.txt"
+    light_enabled = section_enabled(root, "light")
+    siglip_enabled = section_enabled(root, "siglip2")
 
     def includes(section):
         return (path.parent / filename for filename in root[section]["include"])
 
     models = {}
     for child in includes("models"):
+        if child.stem == "light" and not light_enabled:
+            continue
         model, labels = read_model(child)
         models[model["model"]["model_id"]] = (model, labels)
 
     profiles = {}
     for child in includes("algorithms"):
+        if child.stem == "light" and not light_enabled:
+            continue
         algorithm = read_sections(child)
         header = algorithm["algorithm"]
         following = header.pop("then", None)
         model, labels = models[algorithm["stage.1"]["model_id"]]
         profile = {"algorithm": algorithm, "model": model, "labels": labels}
-        if following is not None:
+        if following is not None and (light_enabled or following != "light1121"):
             profile["then"] = following
         profiles[child.stem] = profile
 
@@ -134,15 +147,22 @@ def load_split_config(path):
         camera = {"source": stream.pop("rtsp_url"), "stream": stream, "inference": inference,
                   "input_version": stream.pop("input_version", "")}
         if "algorithm" in inference:
-            camera["cnn"] = profile_by_code[inference.pop("algorithm")]
+            code = inference.pop("algorithm")
+            if code == "light1121" and not light_enabled:
+                raise ValueError(f"{camera_id} uses Light as its primary algorithm while Light is disabled")
+            camera["cnn"] = profile_by_code[code]
         if "scenes" in inference:
-            camera["scenes"] = [name.strip() for name in inference.pop("scenes").split(",")]
+            scenes = inference.pop("scenes")
+            if siglip_enabled:
+                camera["scenes"] = [name.strip() for name in scenes.split(",")]
         camera_order.append(camera_id)
         (cameras if enabled else dormant_cameras)[camera_id] = camera
 
-    encoder_path, = includes("siglip2")
-    siglip = read_sections(encoder_path)["model"]
-    siglip["scenes"] = dict(read_scene(child) for child in includes("scenes"))
+    siglip = {"enabled": "0", "scenes": {}}
+    if siglip_enabled:
+        encoder_path, = includes("siglip2")
+        siglip = read_sections(encoder_path)["model"]
+        siglip["scenes"] = dict(read_scene(child) for child in includes("scenes"))
     runtime = root["runtime"]
     for key in ("startup_timeout_seconds", "cnn_progress_timeout_seconds", "scene_progress_timeout_seconds"):
         runtime[key] = int(runtime[key])
@@ -162,7 +182,7 @@ def load_split_config(path):
         with profiles_path.open("rb") as handle:
             slot_profiles = tomllib.load(handle)["profiles"]
     return {"runtime": runtime, "cnn": cnn,
-            **{name: root[name] for name in ("adaface", "osnet") if name in root},
+            **{name: root[name] for name in ("adaface", "osnet", "tracking", "light") if name in root},
             "siglip2": siglip, "cameras": cameras, "dormant_cameras": dormant_cameras,
             "camera_order": camera_order, "slot_profiles": slot_profiles,
             "disabled_file": str(disabled_file)}

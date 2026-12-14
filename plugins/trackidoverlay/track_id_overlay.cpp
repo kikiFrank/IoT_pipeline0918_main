@@ -123,7 +123,7 @@ class TrackIdOverlay {
 
       Draw(buffer);
       if (!reported_render_) {
-        g_printerr("[TRACK_ID_OVERLAY_GPU] group=%s labels=%zu device=%s\n",
+        g_printerr("[TRACK_ID_OVERLAY_GPU] source=box-person-id group=%s labels=%zu device=%s\n",
                    name_, labels_.size(), device_);
         reported_render_ = true;
       }
@@ -157,9 +157,9 @@ class TrackIdOverlay {
           roi->x >= width || roi->y >= height) continue;
       const auto* tracking = gst_video_region_of_interest_meta_get_param(
           roi, aibox::pipeline::kPpeTrackRoiParam);
-      guint id = 0;
-      if (!tracking || !gst_structure_get_uint(tracking, aibox::pipeline::kPpeTrackIdField, &id))
-        continue;
+      auto id = aibox::pipeline::DisplayPersonId(tracking);
+      // Packed decimal glyphs use four bits each in the 64-bit kernel argument.
+      if (!id || id >= 10'000'000'000'000'000ULL) continue;
 
       cl_ulong digits = 0;
       int count = 0;

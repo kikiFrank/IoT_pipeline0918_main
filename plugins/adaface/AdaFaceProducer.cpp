@@ -1,13 +1,13 @@
 #include "AdaFaceProducer.hpp"
 
 #include "AdaFaceClient.hpp"
+#include "FacePrecheck.hpp"
 #include "adaface_kernel_source.hpp"
 
 #include <CL/cl_ext_qcom.h>
+#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <fcntl.h>
 #include <iterator>
 #include <sys/mman.h>
@@ -78,9 +78,7 @@ struct Producer::Gpu {
     const cl_command_queue queue;
     cl_context context = nullptr;
     cl_program program = nullptr;
-    cl_kernel fit = nullptr;
     cl_kernel warp = nullptr;
-    cl_mem matrix = nullptr;
     cl_mem native_output = nullptr;
     bool ready = false;
     uint64_t session = 0;
@@ -92,8 +90,6 @@ struct Producer::Gpu {
     ~Gpu() {
         for (auto& slot : slots) slot.Reset();
         if (native_output) clReleaseMemObject(native_output);
-        if (matrix) clReleaseMemObject(matrix);
-        if (fit) clReleaseKernel(fit);
         if (warp) clReleaseKernel(warp);
         if (program) clReleaseProgram(program);
     }
@@ -123,11 +119,8 @@ struct Producer::Gpu {
             return false;
         }
 
-        fit = clCreateKernel(program, "fit_matrix", &status);
-        if (status == CL_SUCCESS) warp = clCreateKernel(program, "adaface_preprocess", &status);
-        if (status == CL_SUCCESS) matrix = clCreateBuffer(context, CL_MEM_READ_WRITE,
-                                                           6 * sizeof(float), nullptr, &status);
-        if (status != CL_SUCCESS || !fit || !warp || !matrix) {
+        warp = clCreateKernel(program, "adaface_preprocess", &status);
+        if (status != CL_SUCCESS || !warp) {
             fprintf(stderr, "[ADAFACE_GPU] kernel initialization failed: %d\n", status);
             return false;
         }
@@ -163,24 +156,23 @@ struct Producer::Gpu {
     }
 
     TensorWrite AlignInto(const FrameView& frame, const float (&landmarks)[5][2], cl_mem tensor) {
-        float points[16]{};
-        std::memcpy(points, landmarks, sizeof(landmarks));
+        const auto inverse = AlignmentFromLandmarks(landmarks);
+        if (!inverse) return TensorWrite::Unsubmitted;
+        cl_float8 matrix{};
+        std::copy(inverse->begin(), inverse->end(), matrix.s);
         constexpr uint32_t size = 112;
         const uint32_t geometry[]{frame.y_offset, frame.uv_offset, frame.y_stride, frame.uv_stride,
                                   frame.width, frame.height, size};
-        if (!SetArg(fit, 0, sizeof(points), points) || !SetArg(fit, 1, sizeof(matrix), &matrix) ||
-            !SetArg(warp, 0, sizeof(frame.nv12), &frame.nv12) ||
+        if (!SetArg(warp, 0, sizeof(frame.nv12), &frame.nv12) ||
             !SetArg(warp, 1, sizeof(tensor), &tensor)) return TensorWrite::Unsubmitted;
         for (cl_uint i = 0; i < std::size(geometry); ++i) {
             if (!SetArg(warp, i + 2, sizeof(geometry[i]), &geometry[i])) return TensorWrite::Unsubmitted;
         }
         if (!SetArg(warp, 9, sizeof(matrix), &matrix)) return TensorWrite::Unsubmitted;
 
-        const size_t one = 1, extent[]{size, size};
-        auto status = clEnqueueNDRangeKernel(queue, fit, 1, nullptr, &one, nullptr, 0, nullptr, nullptr);
-        if (status != CL_SUCCESS) return TensorWrite::Unsubmitted;
+        const size_t extent[]{size, size};
         cl_event event = nullptr;
-        status = clEnqueueNDRangeKernel(queue, warp, 2, nullptr, extent, nullptr, 0, nullptr, &event);
+        const auto status = clEnqueueNDRangeKernel(queue, warp, 2, nullptr, extent, nullptr, 0, nullptr, &event);
         if (status != CL_SUCCESS) {
             return clFinish(queue) == CL_SUCCESS ? TensorWrite::Unsubmitted : TensorWrite::Uncertain;
         }
@@ -215,12 +207,6 @@ TensorWrite Producer::WriteTensor(cl_command_queue queue, const FrameView& frame
                                    uint32_t slot, int fd, uint32_t bytes) {
     if (!queue || !frame.nv12 || frame.width < 2 || frame.height < 2)
         return TensorWrite::Unsubmitted;
-    for (const auto& xy : landmarks) {
-        if (!std::isfinite(xy[0]) || !std::isfinite(xy[1])) return TensorWrite::Unsubmitted;
-    }
-    const float eye_x = landmarks[1][0] - landmarks[0][0];
-    const float eye_y = landmarks[1][1] - landmarks[0][1];
-    if (eye_x * eye_x + eye_y * eye_y <= 1.0f) return TensorWrite::Unsubmitted;
     if (!gpu_ || gpu_->queue != queue) gpu_ = std::make_unique<Gpu>(queue);
     return gpu_->Align(frame, landmarks, session, slot, fd, bytes);
 }
@@ -231,7 +217,8 @@ void Producer::Reset() {
 
 TensorWrite Producer::ReadNativeTensor(cl_command_queue queue, const FrameView& frame,
                                        const float (&landmarks)[5][2], uint16_t* destination) {
-    if (!queue || !frame.nv12 || !destination) return TensorWrite::Unsubmitted;
+    if (!queue || !frame.nv12 || !destination || frame.width < 2 || frame.height < 2)
+        return TensorWrite::Unsubmitted;
     if (!gpu_ || gpu_->queue != queue) gpu_ = std::make_unique<Gpu>(queue);
     return gpu_->ReadNative(frame, landmarks, destination);
 }

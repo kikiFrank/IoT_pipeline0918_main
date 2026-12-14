@@ -40,6 +40,7 @@ set(MAIN_SOURCES
     src/pipeline/PipelineStructureDumper.cpp
     src/pipeline/FaceOcOverlay.cpp
     src/pipeline/PpeTracking.cpp
+    src/pipeline/TrackManager.cpp
     src/pipeline/GstElementHelper.cpp
     src/pipeline/GstLinkHelper.cpp
     src/pipeline/GstPipelineBuilder.cpp
@@ -135,8 +136,17 @@ pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
 target_include_directories(aibox_stream_pipeline_demo PRIVATE ${JSONGLIB_INCLUDE_DIRS})
 target_link_libraries(aibox_stream_pipeline_demo ${JSONGLIB_LIBRARIES} PkgConfig::CAIRO)
 pkg_check_modules(JPEG REQUIRED libjpeg)
+target_include_directories(aibox_stream_pipeline_demo PRIVATE ${JPEG_INCLUDE_DIRS})
+target_link_libraries(aibox_stream_pipeline_demo ${JPEG_LIBRARIES})
 pkg_check_modules(PNG REQUIRED libpng)
 find_package(OpenSSL REQUIRED)
+add_library(aibox_track_samples STATIC
+    src/reid/BodyIdentityManager.cpp
+    src/reid/BodyQuality.cpp
+    src/media/TrackSampleWriter.cpp)
+target_include_directories(aibox_track_samples PUBLIC include PRIVATE ${JPEG_INCLUDE_DIRS})
+target_link_libraries(aibox_track_samples PUBLIC ${JPEG_LIBRARIES} Threads::Threads)
+target_link_libraries(aibox_stream_pipeline_demo aibox_track_samples)
 add_library(aibox_siglip_core STATIC
     src/config/IniParser.cpp
     src/siglip_worker/SiglipConfigLoader.cpp
@@ -229,6 +239,21 @@ if(BUILD_TESTING)
     add_executable(adaface_precheck_test tests/unit/adaface_precheck_test.cpp)
     target_include_directories(adaface_precheck_test PRIVATE plugins/adaface)
     add_test(NAME adaface_precheck_test COMMAND adaface_precheck_test)
+    add_executable(track_manager_test tests/unit/track_manager_test.cpp
+        src/pipeline/TrackManager.cpp src/detection/CaptureTimestampTracker.cpp)
+    target_include_directories(track_manager_test PRIVATE include ${GST_VIDEO_INCLUDE_DIRS}
+        ${GST_INCLUDE_DIRS} ${NATS_INCLUDE_DIRS} ${JSONGLIB_INCLUDE_DIRS} ${JPEG_INCLUDE_DIRS})
+    target_link_libraries(track_manager_test PRIVATE ${GST_LIBRARIES} ${GST_VIDEO_LIBRARIES}
+        ${JSONGLIB_LIBRARIES} ${JPEG_LIBRARIES} Threads::Threads aibox_track_samples)
+    foreach(target body_quality_test body_identity_manager_test track_sample_writer_test)
+        add_executable(${target} tests/face_reid/regression/${target}.cpp)
+        target_link_libraries(${target} PRIVATE aibox_track_samples)
+        add_test(NAME ${target} COMMAND ${target})
+        set_tests_properties(${target} PROPERTIES TIMEOUT 20)
+    endforeach()
+    add_test(NAME track_manager_test COMMAND track_manager_test)
+    add_test(NAME track_replay_test COMMAND track_manager_test --replay)
+    set_tests_properties(track_manager_test track_replay_test PROPERTIES TIMEOUT 20)
     add_executable(person_association_test tests/unit/person_association_test.cpp
         plugins/osnet/PersonAssociation.cpp)
     target_include_directories(person_association_test PRIVATE include plugins/osnet)

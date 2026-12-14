@@ -1,6 +1,6 @@
 # Pipeline 拓扑与运行模式
 
-> 第 6 节源码与板端拓扑核对日期为 2026-11-30。各运行批次见 [验收索引](../validation/README.md)。
+> 2026-12-13 增量核对统一入口、Face 和 ReID，其余历史批次见 [验收索引](../validation/README.md)。
 
 ## 1. 构图入口与模式（verified）
 
@@ -53,11 +53,28 @@ Builder 可按 `AIBOX_WEBRTC_SPLITTER=camsplit` 使用 appsink/appsrc 拷贝式 
 
 ## 6. 统一 RTSP 当前拓扑
 
+12 路统一入口均从 PPE 开始。`[light] enabled=0` 时配置层移除串联的 Light，`[siglip2] enabled=0` 时不再为这些相机生成场景任务。与两个开关无关的跟踪探针装在 PPE 合帧后。人脸启用时，全图隐私推理在终端绘制之前。跟踪模式下识别分支另取同帧人体 ROI。[完整模块及信号时序](face_reid.md)
+
+```mermaid
+flowchart LR
+    I["多路源帧"] --> M["TimeMux · latest"]
+    M --> D["PPE → qtimetamux"]
+    D --> P["跟踪探针"]
+    P -->|"Light 开"| L["Light → qtimetamux"]
+    P -->|"Light 关"| E["末级原帧"]
+    L --> E
+    P -. "启用聚合" .-> T["TrackManager"]
+    E -. "场景开启" .-> S["Scene 共享帧"]
+    E --> F["可选 qtifaceinfer"]
+    F <-->|"按名单选 ROI 和回传"| T
+    F --> O["绘制和逐路输出"]
+```
+
 PPE 算法文件里的 `then=light1121` 生成两级全帧串联，每级经 `tee`、有界 `queue` 和同步 `qtimetamux` 合并该帧的检测结果。串联组在 `tee` 前最多排队两帧，队列满时丢最旧帧。分叉后的推理、旁路和 metadata 队列保留帧配对。串联组的 `qtivoverlay` 最多绘制 50 个 ROI，超出的检测会在绘制后恢复到帧元数据，供检测事件和规则继续使用。[PPE 算法配置](../../config_snapshots/unified_rtsp/algorithms/ppe.txt) · [GStreamer 构图器](../../src/pipeline/GstPipelineBuilder.cpp)
 
 同时配置 `algorithm` 与 `scenes` 的 TXT 相机，由 CNN 进程在最后一级 `qtimetamux` 后、绘制前复制 NV12，经各自的共享内存 socket 交给同一个 Scene 进程。每路接收队列保留最新帧，Scene 轮询各路，按目标频率每秒取一帧，每次向同一个 Image Encoder 提交一帧并等待对应 PTS 的结果。各相机独立维护 ROI、文本向量和取帧状态。`cam-004` 的两个场景复用同一帧的图像向量。[Supervisor](../../tools/rtsp_supervisor.py) · [场景主程序](../../src/siglip_worker/SceneMain.cpp) · [相机分配](system_overview.md)
 
-TimeMux 使用 `max_group_size=4` 切分 CNN 输入，SigLIP2 进程由 supervisor 根据启用了场景的相机生成。TimeMux 的 `canonical_raw` 组 caps 为 1920×1080 NV12、progressive。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
+TimeMux 使用 `max_group_size=6` 切分 CNN 输入，SigLIP2 进程由 supervisor 根据启用了场景的相机生成。TimeMux 的 `canonical_raw` 组 caps 为 1920×1080 NV12、progressive。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
 
 ## 7. 历史快照与运行证据
 

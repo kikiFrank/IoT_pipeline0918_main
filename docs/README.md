@@ -11,6 +11,12 @@
 
 架构描述以当前代码为依据；历史经验保留原时间与适用边界；正式验收必须链接对应任务证据。四者互相引用，不复制同一份内容。项目源码目录保持现有职责划分；本次调整的是文档信息架构。
 
+## 2026-12-13 · Face 与人体 ReID
+
+按目的查阅 [架构与时序](architecture/face_reid.md)、[启用与故障定位](engineering-notes/08_face_reid_runbook.md)、[轨迹和最佳人脸消息](architecture/data_contracts.md#7-轨迹与最佳人脸)、[设计选择](decisions/ADR-0001-local-track-best-face.md) 和 [165 板隔离验收](validation/2026-12-13-face-reid.md)。
+
+仓库快照默认 `tracking.enabled=0`，原有 Face 与 AdaFace 已开启。新增的轨迹聚合、OSNet 和微服务上行需要分别配置。165 板本轮 12 路 Mock 使用独立快照，正式服务未切换。
+
 ## 当前运行入口
 
 主工作区使用 `scripts/start_all/start_rtsp.sh` 和 `scripts/start_all/stop_rtsp.sh` 管理 12 路。默认读取 `config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt` 及其相机、算法、模型、标签和场景文件。进程、拓扑和跨服务契约见架构文档，既有板端记录见验收索引。[运行生命周期](architecture/runtime_lifecycle.md) · [系统总览](architecture/system_overview.md) · [板端验收](validation/README.md)

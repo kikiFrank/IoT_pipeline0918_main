@@ -38,6 +38,7 @@
 
 #include "mlpostprocess.h"
 #include "mlpostprocess-utils.h"
+#include "modules/ppe-tracker-roi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +99,10 @@ gboolean gst_query_parse_video_alignment (GstQuery *query, GstVideoAlignment *al
 GST_DEBUG_CATEGORY (gst_ml_post_process_debug);
 
 #define gst_ml_post_process_parent_class parent_class
-G_DEFINE_TYPE (GstMLPostProcess, gst_ml_post_process,
+// The system plugin registers GstMLPostProcess in the same scanner process.
+using GstAiboxMLPostProcess = GstMLPostProcess;
+using GstAiboxMLPostProcessClass = GstMLPostProcessClass;
+G_DEFINE_TYPE (GstAiboxMLPostProcess, gst_ml_post_process,
     GST_TYPE_BASE_TRANSFORM);
 
 #define GST_DETECTION_TYPE            "object-detection"
@@ -820,6 +824,8 @@ gst_ml_video_detection_fill_video_output (GstMLPostProcess * postprocess,
 
     for (num = 0; num < n_entries; num++) {
       ObjectDetection& entry = detections[num];
+      if (entry.name == kPpeTrackerOnlyRoi)
+        continue;  // Only the metadata route to the tracking probe uses this.
 
       // person-only-boxes: 跳过非-person 类别的整个 entry
       if (postprocess->person_only_boxes &&

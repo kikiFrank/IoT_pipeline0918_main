@@ -48,7 +48,8 @@ class CameraStateTest(unittest.TestCase):
             self.assertEqual(snapshot["face"]["draw"], "blur")
             self.assertEqual(snapshot["timemux"]["max_group_size"], "6")
             self.assertEqual(len(workers["cnn"]["expected"]), 12)
-            self.assertEqual([worker["name"] for worker in specs], ["cnn", "siglip2"])
+            self.assertEqual([worker["name"] for worker in specs], ["cnn", "siglip2", "osnet"])
+            self.assertEqual(workers["osnet"]["argv"][-2:], ["--device", "1"])
             self.assertEqual(workers["cnn"]["adaface_inline"]["AIBOX_ADAFACE_INLINE_DEVICE"], "1")
             for camera_id in workers["cnn"]["expected"]:
                 stream = read_sections(native / f"{camera_id}.txt")

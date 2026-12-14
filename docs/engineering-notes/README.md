@@ -9,8 +9,9 @@
 | `03_siglip_worker_webrtc_debug.md` | SigLIP2 Worker 运行/停止 Runbook、预处理实测、幂等与 ACK、WebRTC/RTSP 冻结、GPU/Weston 排障 |
 | [04 · 事件、媒体与 Andon](04_events_nats_media_andon.md) | 事件契约、逐事件图片可追溯、Events 截图 Zone 热更新、灯色和手势业务时序 |
 | `05_validation_failures_and_checklists.md` | 已验收实验边界、已知失败/未闭环状态、回归矩阵和检查清单 |
-| [06 · Face 复接手册](06_face_unified_pipeline_reintegration.md) | Face 的代码、插件、模型和配置依赖，以及接回统一 Pipeline 的步骤 |
+| [06 · Face 复接历史](06_face_unified_pipeline_reintegration.md) | 11 月 26 日的接入前核对记录，现行操作请看 08 |
 | [07 · 旧版分段时延测量](07_legacy_pipeline_latency_measurement.md) | 解码、PRE、双阶段 YOLO、Mosaic 与编码的测点、逐样本统计及现版覆盖差异 |
+| [08 · Face 与 ReID 运行手册](08_face_reid_runbook.md) | 配置开关、BGR 模型校验、测试与排障、停止和回退 |
 
 ## 原始 docs 的处理
 
@@ -18,7 +19,9 @@
 
 六组实验输出目录中的原始日志、截图、probe、DOT 和 JSON 已提炼关键结论，原目录已删除。文中引用的本仓库已清理路径标为“历史来源（整理前文件，已删除）”，不是当前工作区文件或可打开的证据链接；需要查阅整理前内容时，可使用 `git show b993627:<原仓库相对路径>`。旧仓库路径另标历史来源，不属于本仓库当前文件树。
 
-## tests 的原则
+## 历史清理时的 tests 原则
+
+2026-12-13 新增与改动的回归入口见 [运行手册](08_face_reid_runbook.md)。下列数量保留当次归档口径。
 
 本次清理最终结果：原 50 个测试文件中，**38 个已删除、12 个测试源文件/脚本保留**，另新增 2 篇 Markdown。一次性部署、现场协议/组合验收、运行观测、Tensor 探针、抓帧抓包与故障复现工具均已退役，方法已归档；保留的是核心回归与现役 SigLIP 测试依赖。
 
