@@ -25,6 +25,7 @@
 #include "../mem_management/dma_sync_guard.hpp"
 #include "aibox/face/DetectedFrameView.hpp"
 #include "FacePrecheck.hpp"
+#include "aibox/util/TimingStats.hpp"
 #include "PersonRoi.hpp"
 
 #include <gst/allocators/gstfdmemory.h>
@@ -209,11 +210,31 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         }
     }
     const bool local = tracked && g_strcmp0 (g_getenv ("AIBOX_LOCAL_SAMPLE_OUTPUT"), "1") == 0;
+    struct GeometryTiming {
+        aibox::TimingStats timing;
+        ~GeometryTiming () { timing.Report ("face_geometry"); }
+    };
+    static thread_local GeometryTiming geometry_timing;
     double geometry = 0;
     if (local && !roi_faces.empty ()) {
+        const auto started = g_get_monotonic_time ();
         const auto& box = roi_faces.front ().det;
-        geometry = aibox::adaface::GeometryFaceScore (box.x2 - box.x1, box.score, box.landmarks);
+        const auto number = [] (const char* key, double fallback, double max) {
+            const auto* text = g_getenv (key);
+            if (!text) return fallback;
+            char* end = nullptr;
+            const double value = g_ascii_strtod (text, &end);
+            return end != text && !*end && value >= 0 && value <= max ? value : fallback;
+        };
+        static const double height = number ("AIBOX_TRACK_FACE_MIN_HEIGHT", 40, 4096);
+        static const double confidence = number ("AIBOX_TRACK_FACE_MIN_CONFIDENCE", .50, 1);
+        static const double side = number ("AIBOX_TRACK_FACE_SIDE_EYE_RATIO", .10, 1);
+        static const double front = number ("AIBOX_TRACK_FACE_FRONT_EYE_RATIO", .18, 1);
+        if (aibox::adaface::MeetsFaceCropHeight (box.y1, box.y2, height))
+            geometry = aibox::adaface::GeometryFaceScore (box.x2 - box.x1, box.score, box.landmarks,
+                                                         confidence, side, front);
         if (geometry <= 0) roi_faces.clear ();
+        geometry_timing.timing.Add (g_get_monotonic_time () - started);
     }
     const auto& identity_faces = tracked ? roi_faces : faces;
     if (!identity_faces.empty () && (priv->adaface_inline || aibox::adaface::Producer::Enabled ())) {

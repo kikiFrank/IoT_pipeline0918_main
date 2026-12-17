@@ -1,6 +1,7 @@
 #include "AdaFaceClient.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -241,16 +242,21 @@ struct AdaFaceClient::State {
         std::lock_guard lock(mutex);
         auto sorted = latency;
         std::sort(sorted.begin(), sorted.begin() + latency_count);
-        const double p95 = latency_count ? sorted[(latency_count - 1) * 95 / 100] / 1000.0 : 0.0;
+        const auto percentile = [&](unsigned percent) {
+            return latency_count ? sorted[((latency_count * percent + 99) / 100) - 1] / 1000.0 : 0.0;
+        };
+        const auto mean = latency_count ?
+            std::accumulate(sorted.begin(), sorted.begin() + latency_count, 0.0) / latency_count / 1000.0 : 0.0;
         fprintf(stderr, "[%s] mono_us=%lld accepted=%llu sent=%llu done=%llu pool_full=%llu "
                         "replaced=%llu contention=%llu gpu_errors=%llu failed=%llu mismatch=%llu "
-                        "disconnects=%llu peak=%u p95_ms=%.2f\n",
+                        "disconnects=%llu peak=%u mean_ms=%.2f p95_ms=%.2f p99_ms=%.2f max_ms=%.2f\n",
                 tag, static_cast<long long>(now), static_cast<unsigned long long>(accepted),
                 static_cast<unsigned long long>(sent), static_cast<unsigned long long>(completed),
                 static_cast<unsigned long long>(full), static_cast<unsigned long long>(replaced),
                 static_cast<unsigned long long>(contention.load()), static_cast<unsigned long long>(gpu_errors),
                 static_cast<unsigned long long>(failed), static_cast<unsigned long long>(mismatch),
-                static_cast<unsigned long long>(disconnected), peak, p95);
+                static_cast<unsigned long long>(disconnected), peak, mean, percentile(95),
+                percentile(99), percentile(100));
     }
 
     void Serve(int fd, const std::shared_ptr<Session>& pool) {
@@ -344,22 +350,44 @@ AdaFaceClient* AdaFaceClient::Get(Model model) {
     return adaface.get();
 }
 
-void AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts,
-                          int64_t sample_us, uint32_t face, Writer writer, ResultCallback result) {
-    if (camera.empty() || camera.size() >= kCameraIdSize) return;
+namespace {
+bool HasAdaptiveCapacity(const Session& pool, std::string_view camera) {
+    // Batch 1 can send two requests ahead. Keep a small backlog so submitted
+    // crops can finish before tracks close and cameras don't replace each other.
+    unsigned occupied = 0;
+    for (const auto& slot : pool.slots) {
+        if (slot.phase != Phase::Free) ++occupied;
+        if ((slot.phase == Phase::Writing || slot.phase == Phase::Pending) &&
+            camera == slot.request.camera_id) return false;
+    }
+    return occupied < 4;
+}
+}  // namespace
+
+bool AdaFaceClient::CanSubmit(std::string_view camera) {
+    auto& state = *state_;
+    std::unique_lock lock(state.mutex, std::try_to_lock);
+    return lock && state.active && HasAdaptiveCapacity(*state.active, camera);
+}
+
+bool AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts,
+                          int64_t sample_us, uint32_t face, Writer writer, ResultCallback result,
+                          bool adaptive) {
+    if (camera.empty() || camera.size() >= kCameraIdSize) return false;
     auto& state = *state_;
     Request request{};
     std::shared_ptr<Session> pool;
     {
         std::unique_lock lock(state.mutex, std::try_to_lock);
-        if (!lock) { ++state.contention; return; }
-        if (!(pool = state.active)) return;
+        if (!lock) { ++state.contention; return false; }
+        if (!(pool = state.active)) return false;
+        if (adaptive && !HasAdaptiveCapacity(*pool, camera)) return false;
         auto& last = state.last_sample[std::string(camera)];
-        if (sample_us >= last && sample_us - last < state.interval_us) return;
-        last = sample_us;
+        if (!adaptive && sample_us >= last && sample_us - last < state.interval_us) return false;
         const auto free = std::find_if(pool->slots.begin(), pool->slots.end(),
                                       [](const Slot& slot) { return slot.phase == Phase::Free; });
-        if (free == pool->slots.end()) { ++state.full; return; }
+        if (free == pool->slots.end()) { ++state.full; return false; }
+        last = sample_us;
         request.session_id = pool->hello.session_id;
         request.generation = ++pool->generation;
         request.frame_id = frame;
@@ -388,14 +416,15 @@ void AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts
             ++state.gpu_errors;
             if (written == TensorWrite::Uncertain) slot.phase = Phase::Poisoned;
             else slot.Release();
-            return;
+            return false;
         }
         if (pool != state.active) {
             slot.Release();
-            return;
+            return false;
         }
         for (auto& older : pool->slots) {
-            if (older.phase == Phase::Pending && std::strcmp(older.request.camera_id, request.camera_id) == 0) {
+            if (!adaptive && older.phase == Phase::Pending &&
+                std::strcmp(older.request.camera_id, request.camera_id) == 0) {
                 older.Release();
                 ++state.replaced;
             }
@@ -405,6 +434,7 @@ void AdaFaceClient::Submit(std::string_view camera, uint64_t frame, uint64_t pts
         ++state.accepted;
     }
     state.Wake();
+    return true;
 }
 
 }  // namespace aibox::adaface

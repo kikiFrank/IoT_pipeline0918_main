@@ -18,8 +18,10 @@ public:
     static AdaFaceClient* Get(Model model = Model::AdaFace);
     ~AdaFaceClient();
 
-    void Submit(std::string_view camera, uint64_t frame, uint64_t pts,
-                int64_t sample_us, uint32_t face, Writer writer, ResultCallback result);
+    bool CanSubmit(std::string_view camera);
+    bool Submit(std::string_view camera, uint64_t frame, uint64_t pts,
+                int64_t sample_us, uint32_t face, Writer writer, ResultCallback result,
+                bool adaptive = false);
 
 private:
     AdaFaceClient(const char* socket, int interval_ms, Model model);

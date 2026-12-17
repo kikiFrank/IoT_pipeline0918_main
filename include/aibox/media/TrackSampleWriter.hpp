@@ -18,7 +18,9 @@ struct SampleImage {
 struct TrackSample {
     bool face = false;
     std::string camera, session, track, box_run;
-    uint64_t person = 0, timestamp_ms = 0, frame = 0;
+    uint64_t person = 0, temporary = 0, timestamp_ms = 0, frame = 0;
+    reid::IdentityDecision identity;
+    unsigned identity_samples = 0;
     unsigned frame_width = 0, frame_height = 0;
     std::array<double, 4> bbox{};
     reid::BodyFeature feature{};

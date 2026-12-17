@@ -1,0 +1,58 @@
+[osnet]
+# 共享身份匹配阈值。余弦分数和候选分差都通过才可复用已有编号。
+similarity=0.70
+# 最佳候选领先第二候选的最小分差。
+margin=0.02
+# 不确定区间宽度。0.70 - 0.04 = 0.66，低于下界可直接建新号。
+uncertain_margin=0.04
+# 同一轨迹近期特征之间的最低余弦相似度。
+track_consistency=0.75
+# 同镜短期重连的最低余弦相似度，独立于身份匹配阈值。
+reconnect_similarity=0.80
+# 同镜短期重连的候选分差，独立于跨镜分差。
+reconnect_margin=0.06
+# 启用最近可信样本复核、单样本保护和超时或关轨结算。
+evidence_policy=1
+# 单样本复用已有身份，以及刚建立的保护身份被复用时的最低相似度。
+single_match_similarity=0.76
+# 允许单样本参与身份判定的最低人体综合质量。
+single_min_quality=0.70
+# 歧义轨迹或单样本关轨创建独立身份前，首末有效观察之间的最短时间（毫秒）。
+independent_min_observed_ms=1500
+# 身份图库入库相似度。-1 表示采用不确定区间下界。
+learn_similarity=-1
+# 允许入库的人体综合质量下界。0 表示仅使用现有裁剪和相似度门槛。
+learn_min_quality=0
+# 同一身份图库中判定近重复特征的余弦阈值。
+duplicate_similarity=0.985
+# 每个身份的总模板上限。
+max_embeddings_per_identity=20
+# 每条来源轨迹最多贡献的模板数。
+max_embeddings_per_track=5
+# 两层匹配分别取最高的 K 个分数求平均。
+top_k=3
+# 每轨保留的最近有效特征数，不缓存视频图像。
+embedding_history=32
+# 进入完整身份判断所需的待决有效特征数。
+max_pending_embeddings=2
+# 等待有效特征的最长时间（毫秒）。已有有效特征但仍无结论时退出高频采样。
+pending_timeout_ms=5000
+# 连续多少个近期一致且与当前身份不符的样本触发纠错。
+correction_samples=3
+# 共享图库最多保留多少身份。0 表示不设上限，仅当前进程内保留。
+gallery_capacity=0
+# 身份闲置过期秒数。0 表示关闭。
+gallery_ttl_seconds=0
+# 同镜历史访问记录保留秒数，独立于身份 TTL。
+visit_history_seconds=120
+# 优先补齐证据，根据推理槽和质量队列的余量接纳请求。
+adaptive_sampling=1
+# 关闭自适应时的相机节流，以及各轨迹状态的最短采样间隔（毫秒）。
+camera_sample_ms=350
+pending_sample_ms=600
+uncertain_sample_ms=2000
+bound_sample_ms=5000
+# 人体框最小宽、高（原始帧像素）与检测置信度，独立于 ByteTrack 候选。
+min_body_width=24
+min_body_height=60
+min_body_confidence=0.50

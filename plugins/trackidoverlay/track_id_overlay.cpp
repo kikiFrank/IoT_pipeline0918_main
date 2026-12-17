@@ -123,7 +123,7 @@ class TrackIdOverlay {
 
       Draw(buffer);
       if (!reported_render_) {
-        g_printerr("[TRACK_ID_OVERLAY_GPU] source=box-person-id group=%s labels=%zu device=%s\n",
+        g_printerr("[TRACK_ID_OVERLAY_GPU] source=box-person-id,box-temporary-id group=%s labels=%zu device=%s\n",
                    name_, labels_.size(), device_);
         reported_render_ = true;
       }
@@ -158,7 +158,9 @@ class TrackIdOverlay {
       const auto* tracking = gst_video_region_of_interest_meta_get_param(
           roi, aibox::pipeline::kPpeTrackRoiParam);
       auto id = aibox::pipeline::DisplayPersonId(tracking);
-      // Packed decimal glyphs use four bits each in the 64-bit kernel argument.
+      const bool temporary = !id;
+      if (temporary) id = aibox::pipeline::DisplayTemporaryId(tracking);
+      // Packed glyphs use four bits each, including the optional T prefix.
       if (!id || id >= 10'000'000'000'000'000ULL) continue;
 
       cl_ulong digits = 0;
@@ -168,6 +170,10 @@ class TrackIdOverlay {
         ++count;
         id /= 10;
       } while (id != 0);
+      if (temporary) {
+        digits = (digits << 4) | 10;
+        ++count;
+      }
 
       const int available_width = std::min(roi->w, width - roi->x);
       const int available_height = std::min(roi->h, height - roi->y);
@@ -177,7 +183,10 @@ class TrackIdOverlay {
           (available_height - margins) / kDigitHeight});
       if (scale < 1) continue;
       const cl_int x = static_cast<cl_int>(roi->x) + kPadding;
-      const cl_int y = static_cast<cl_int>(roi->y) + kPadding;
+      // Below the detector captions, near the upper third of the person box.
+      const int shift = std::min(available_height / 3, available_height -
+                                scale * kDigitHeight - kPadding - kOutline);
+      const cl_int y = static_cast<cl_int>(roi->y) + std::max(kPadding, shift);
       labels_.push_back({{{x, y, scale, count}}, digits});
     }
   }

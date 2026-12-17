@@ -48,7 +48,18 @@ class TrackingConfigTest(unittest.TestCase):
             "AIBOX_TRACKS_ENABLED": "1", "AIBOX_FACE_CAMERAS": "cam-005",
             "AIBOX_BODY_CAMERAS": "cam-005,cam-001", "AIBOX_TRACKER_FPS": "8",
             "AIBOX_EDIFFIQA_MODEL": str(ROOT / "data/models/face" / supervisor.FIQA_BIN),
+            "AIBOX_TRACK_METADATA_HISTORY": "30", "AIBOX_TRACK_CONFIRM_OBSERVATIONS": "5",
+            "AIBOX_TRACK_RECONNECT_MS": "3000", "AIBOX_TRACK_FACE_CAMERA_MS": "200",
+            "AIBOX_TRACK_FACE_TRACK_MS": "300", "AIBOX_TRACK_FACE_MIN_HEIGHT": "40",
+            "AIBOX_TRACK_FACE_MIN_CONFIDENCE": "0.5", "AIBOX_TRACK_FACE_SIDE_EYE_RATIO": "0.1",
+            "AIBOX_TRACK_FACE_FRONT_EYE_RATIO": "0.18",
         })
+        policy = workers["osnet"]["policy"]
+        self.assertEqual((policy["gallery_capacity"], policy["gallery_ttl_seconds"]), (0, 0))
+        self.assertEqual((policy["similarity"], policy["new_person_ceiling"]), (0.70, 0.66))
+        self.assertEqual((policy["margin"], policy["reconnect_margin"]), (0.02, 0.06))
+        self.assertEqual((policy["adaptive_sampling"], policy["evidence_policy"]), (1, 1))
+        self.assertEqual((policy["max_embeddings_per_identity"], policy["embedding_history"]), (20, 32))
         self.assertNotIn("tracking", workers["osnet"])
         self.assertIn("adaface_inline", workers["cnn"])
         self.assertNotIn("--scene-frame-socket", workers["cnn"]["argv"])

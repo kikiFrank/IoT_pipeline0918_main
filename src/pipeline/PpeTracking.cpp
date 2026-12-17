@@ -1,4 +1,5 @@
 #include "aibox/pipeline/PpeTracking.hpp"
+#include "aibox/util/TimingStats.hpp"
 #include <cinttypes>
 
 #include <gst/video/video.h>
@@ -189,12 +190,16 @@ struct TrackingProbe {
   unsigned gap_logs = 0;
   uint64_t private_candidates = 0;
   uint64_t private_matches = 0;
+  TimingStats callback_timing;
+  std::unordered_map<std::string, TimingStats> tracker_timing;
   int width = 0;
   int height = 0;
 #ifdef AIBOX_OSNET_PRODUCER
   std::unique_ptr<reid::OsNetProducer> reid_producer;
 #endif
   ~TrackingProbe() {
+    callback_timing.Report("ppe_probe");
+    for (const auto& [camera, timing] : tracker_timing) timing.Report("bytetrack", camera.c_str());
     if (callback)
       std::fprintf(stderr, "[PPE_TRACK_SUMMARY] low_candidates=%" PRIu64 " low_matches=%" PRIu64 "\n",
                    private_candidates, private_matches);
@@ -485,7 +490,9 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
       GST_BUFFER_PTS(sidecar.get()) = GST_BUFFER_PTS(buffer);
       GST_BUFFER_DURATION(sidecar.get()) = GST_BUFFER_DURATION(buffer);
       BufferPtr result(nullptr, gst_buffer_unref);
+      const auto begin = g_get_monotonic_time();
       const GstFlowReturn flow = session.tracker->Track(std::move(sidecar), result);
+      probe.tracker_timing[camera->first].Add(g_get_monotonic_time() - begin);
       if (flow == GST_FLOW_OK && result) {
         matched = ReadTrackIds(result.get(), first_token, detections);
       } else {
@@ -547,7 +554,7 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
     const std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> caps(
         gst_pad_get_current_caps(pad), gst_caps_unref);
     if (!probe.reid_producer->Process(buffer, caps.get(), camera->first, session.reid_epoch,
-                                     frame_id, pts, people)) {
+                                     frame_id, GST_BUFFER_PTS(buffer), people)) {
       return GST_PAD_PROBE_DROP;
     }
     if (matched) {
@@ -577,7 +584,10 @@ GstPadProbeReturn OnPpeFrame(GstPad* pad, GstPadProbeInfo* info, gpointer data) 
   auto& probe = *static_cast<TrackingProbe*>(data);
   if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
     try {
-      return TrackFrame(pad, info, probe);
+      const auto begin = g_get_monotonic_time();
+      const auto result = TrackFrame(pad, info, probe);
+      probe.callback_timing.Add(g_get_monotonic_time() - begin);
+      return result;
     } catch (const std::exception& e) {
       std::fprintf(stderr, "[PPE_TRACK_ERROR] %s\n", e.what());
     }

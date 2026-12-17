@@ -13,8 +13,14 @@ namespace aibox::pipeline {
 // would render with the track ID appended to the category label.
 inline constexpr char kPpeTrackRoiParam[] = "AiboxPersonTracking";
 inline constexpr char kPpeTrackIdField[] = "tracking-id";
-// Only a confirmed identity from this box's gallery is a display label.
+// The tracking ID stays internal. Confirmed and provisional ReID labels have separate fields.
 inline constexpr char kBoxPersonIdField[] = "box-person-id";
+inline constexpr char kBoxTemporaryIdField[] = "box-temporary-id";
+inline guint64 DisplayTemporaryId(const GstStructure* tracking) {
+  guint64 person = 0;
+  if (tracking) gst_structure_get_uint64(tracking, kBoxTemporaryIdField, &person);
+  return person;
+}
 inline guint64 DisplayPersonId(const GstStructure* tracking) {
   guint64 person = 0;
   if (tracking) gst_structure_get_uint64(tracking, kBoxPersonIdField, &person);

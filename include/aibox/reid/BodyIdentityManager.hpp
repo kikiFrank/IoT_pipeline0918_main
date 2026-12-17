@@ -3,6 +3,7 @@
 #include "aibox/face/AdaFaceProtocol.hpp"
 
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -18,69 +19,96 @@ struct BodyTemplate {
     BodyFeature feature{};
     double quality = 0;
     uint64_t frame = 0;
+    uint64_t timestamp_ms = 0;
+    double detection = 0;
 };
 
 class BodySamples {
 public:
-    bool Add(BodyTemplate sample, float similarity);
-    BodyFeature Query() const;
-    const std::vector<BodyTemplate>& Templates() const { return templates_; }
-    unsigned Support() const { return support_; }
+    bool Add(BodyTemplate sample, size_t capacity, float diversity_threshold = 2.f);
+    // Only recent, mutually consistent observations enter the query.
+    std::vector<BodyTemplate> Consensus(size_t count, float similarity) const;
+    std::vector<BodyTemplate> Evidence(size_t count, float similarity) const;
+    void DiscardBefore(uint64_t frame);
+    const std::deque<BodyTemplate>& History() const { return history_; }
 
 private:
-    std::vector<BodyTemplate> templates_;
-    std::vector<BodyTemplate> alternate_;  // At most one provisional observation.
-    uint64_t last_frame_ = 0;
-    unsigned support_ = 0;
+    std::deque<BodyTemplate> history_;
 };
 
 struct BodyIdentityPolicy {
-    float similarity = .80f;
+    float similarity = .70f;
     float margin = .06f;
-    float new_person_ceiling = .70f;
-    size_t capacity = 256;
-    std::chrono::seconds ttl{120};
+    float uncertain_margin = .08f;
+    // Negative uses similarity minus uncertain_margin.
+    float learn_similarity = -1;
+    float duplicate_similarity = .985f;
+    double learn_min_quality = 0;
+    size_t capacity = 0;
+    std::chrono::seconds ttl{0};
+    size_t max_per_identity = 20;
+    size_t max_per_track = 5;
+    size_t top_k = 3;
+    size_t pending_samples = 3;
+    bool evidence_policy = false;
+    float single_match_similarity = .76f;
+    double single_min_quality = .70;
+    std::chrono::milliseconds independent_min_observed{1500};
+    float NewPersonCeiling() const;
+    float LearnFloor() const;
 };
+
+enum class IdentityStatus { Pending, Matched, New, Uncertain, Short, NoEmbedding };
+const char* StatusName(IdentityStatus status);
 
 struct IdentityObservation {
     std::string track;
-    BodySamples samples;
+    std::vector<BodyTemplate> samples;
     std::set<uint64_t> excluded;
     std::set<uint64_t> active;
-    uint64_t assigned = 0;
+    bool final = false;
+    bool budget_spent = false;
+    size_t history_count = 0;
+    bool settle = false;
+    std::chrono::milliseconds observed_for{0};
 };
 
 struct IdentityDecision {
     uint64_t id = 0;
-    bool created = false;
+    IdentityStatus status = IdentityStatus::Pending;
     float score = -1;
     float margin = 0;
+    const char* reason = "insufficient_evidence";
 };
 
-// A single background consumer owns this object. It commits a proposal only
-// after TrackManager confirms that its track and evidence are still current.
+// Accessed only by the identity worker.
 class BodyIdentityManager {
 public:
     using Time = std::chrono::steady_clock::time_point;
 
     explicit BodyIdentityManager(BodyIdentityPolicy policy) : policy_(policy) {}
-    IdentityDecision Decide(const IdentityObservation& observation, Time now);
-    void Commit(const IdentityObservation& observation, IdentityDecision decision, Time now);
+    IdentityDecision Decide(const IdentityObservation& observation, Time now) const;
+    bool Bind(const IdentityObservation& observation, const IdentityDecision& decision, Time now);
+    void Learn(uint64_t id, const std::string& track, const BodyTemplate& sample, Time now);
+    void Revoke(uint64_t id, const std::string& track);
+    float Score(uint64_t id, const BodyFeature& query) const;
     void Expire(Time now, const std::set<uint64_t>& active);
     size_t Size() const { return identities_.size(); }
+    size_t TemplateCount() const { return template_count_; }
 
 private:
-    struct Source {
-        std::vector<BodyTemplate> templates;
-        Time seen;
-    };
+    using Samples = std::vector<BodyTemplate>;
     struct Identity {
-        std::map<std::string, Source> sources;
+        std::map<std::string, Samples> sources;
         Time seen;
+        size_t size = 0;
+        bool guarded = false;
     };
-
+    float Score(const Identity& identity, const BodyFeature& query, const std::string& excluded) const;
+    void Insert(Identity& identity, const std::string& track, const BodyTemplate& sample);
     BodyIdentityPolicy policy_;
     std::map<uint64_t, Identity> identities_;
+    size_t template_count_ = 0;
     uint64_t next_id_ = 1;
 };
 

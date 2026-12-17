@@ -285,7 +285,13 @@ void Replay(GstElement* element, CaptureTimestampTracker& stamps,
   frame("C", 4, 1, 1);
   body("C", 4, 1, 1, 1);
   std::this_thread::sleep_for(100ms);
-  frame("C", 5, 1, 1);  // fifth hit must bind even without a third sample
+  frame("C", 5, 1, 1);  // first decision at the fifth observation
+  std::this_thread::sleep_for(650ms);
+  body("C", 5, 1, 1, 1);  // new identities require a third sample
+  for (const auto name : {"A", "B"}) {
+    frame(name, 7, 1, 1);
+    body(name, 7, 1, 1, 0);
+  }
   Check(Roi(element, "F", 5) == 1, "second face ROI");
   Face(element, "F", 5, 1, -.1, 4);
   Face(element, "F", 1, 1, -.5, 3);
@@ -352,6 +358,74 @@ void Replay(GstElement* element, CaptureTimestampTracker& stamps,
         same.size() == 1 && other.size() == 1 && same != other, "replay and cross-camera identity");
   if (keep) std::printf("replay_path=%s\n", path.c_str());
   else fs::remove_all(path);
+}
+
+void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::NatsAdapter& bus) {
+  g_setenv("AIBOX_BODY_CAMERAS", "A,B,C", TRUE);
+  g_setenv("AIBOX_OSNET_CAMERA_SAMPLE_MS", "1", TRUE);
+  g_setenv("AIBOX_OSNET_PENDING_SAMPLE_MS", "1", TRUE);
+  g_setenv("AIBOX_OSNET_BOUND_SAMPLE_MS", "1", TRUE);
+  g_setenv("AIBOX_OSNET_UNCERTAIN_SAMPLE_MS", "1", TRUE);
+  g_setenv("AIBOX_OSNET_PENDING_TIMEOUT_MS", "100", TRUE);
+  TrackingRun run(bus);
+  auto callback = TrackFrames();
+  auto image = std::make_shared<aibox::media::SampleImage>();
+  image->width = 80;
+  image->height = 200;
+  image->rgb.resize(80*200*3, 128);
+  std::map<std::string, unsigned> frames;
+  const auto push = [&](const char* camera, const std::array<float, 512>* embedding = nullptr) {
+    using Buffer = std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)>;
+    const unsigned number = ++frames[camera];
+    const auto pts = number * GST_SECOND/8;
+    stamps.Record(camera, number, kBase + number*125);
+    Buffer buffer(gst_buffer_new(), gst_buffer_unref);
+    GST_BUFFER_PTS(buffer.get()) = pts;
+    auto* roi = gst_buffer_add_video_region_of_interest_meta(buffer.get(), "human", 100, 50, 80, 200);
+    auto* tracking = gst_structure_new(kPpeTrackRoiParam, kPpeTrackIdField, G_TYPE_UINT, 1, nullptr);
+    gst_video_region_of_interest_meta_add_param(roi, tracking);
+    callback(camera, number, pts, kWidth, kHeight, {{1, 100, 50, 80, 200, .92f}}, buffer.get(), 8);
+    if (embedding) {
+      uint64_t token = 0;
+      for (unsigned attempt = 0; attempt < 20 && !token; ++attempt) {
+        if (SelectBody(camera, 8, number, pts, &token)) break;
+        std::this_thread::sleep_for(5ms);
+      }
+      Check(token != 0, "obtain provisional-test sample slot");
+      aibox::adaface::Result result{};
+      result.request.face_index = 1;
+      result.request.frame_id = number;
+      result.request.pts_ns = pts;
+      g_strlcpy(result.request.camera_id, camera, sizeof(result.request.camera_id));
+      result.embedding = *embedding;
+      AcceptBody(camera, 8, result, token, image);
+      std::this_thread::sleep_for(8ms);
+    }
+    return std::pair(DisplayPersonId(tracking), DisplayTemporaryId(tracking));
+  };
+  const auto identify = [&](const char* camera, const std::array<float, 512>& feature) {
+    for (unsigned i = 0; i < 5; ++i) push(camera);
+    for (unsigned i = 0; i < 3; ++i) push(camera, &feature);
+    return push(camera);
+  };
+  std::array<float, 512> first{}, second{}, ambiguous{};
+  first[0] = 1;
+  second[1] = 1;
+  ambiguous[0] = .66f;
+  ambiguous[2] = std::sqrt(1.f - .66f*.66f);
+  const auto a = identify("A", first), b = identify("B", second);
+  Check(a.first && b.first && a.first != b.first, "two distinct confirmed identities");
+  const auto c = identify("C", ambiguous);
+  Check(!c.first && c.second, "uncertain track displays only a provisional ReID label");
+  push("C", &first);
+  push("C", &first);
+  Check(push("C").first == a.first && !push("C").second, "consistent recent evidence confirms provisional");
+  push("C", &second);
+  push("C", &second);
+  Check(push("C").first == a.first, "two conflicting samples cannot change a confirmed identity");
+  push("C", &second);
+  Check(push("C").first == b.first, "three coherent contradictions correct the binding");
+  run.Stop();
 }
 
 struct Life {
@@ -480,6 +554,7 @@ int main(int argc, char** argv) {
   CaptureTimestampTracker::SetProcessInstance(&stamps);
   if (local) {
     Replay(element, stamps, bus, argc == 3 ? argv[2] : nullptr);
+    ProvisionalAndCorrection(stamps, bus);
     CaptureTimestampTracker::SetProcessInstance(nullptr);
     gst_object_unref(element);
     return 0;

@@ -85,6 +85,7 @@ include=models/light.txt
 enabled=1
 
 [tracking]
+include=tracking/face_policy.txt
 # Camera lists are explicit, comma-separated slot IDs. An empty list enables none.
 # Face requires in-process AdaFace. Body requires OSNet enabled.
 enabled=1
@@ -114,11 +115,7 @@ binary=build_unified/aibox_osnet_worker
 slots=14
 sample_interval_ms=200
 device_id=1
-similarity=0.80
-new_person_ceiling=0.70
-margin=0.06
-gallery_ttl_seconds=120
-gallery_capacity=256
+include=tracking/reid_policy.txt
 
 [siglip2]
 enabled=1

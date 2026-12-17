@@ -49,11 +49,48 @@ FIQA_BGR_SHA256 = "fdc58328d418096e92357823434583ae0ec98f20e98b44360d8323c98dd30
 TRACKING_KEYS = ("AIBOX_TRACKS_ENABLED", "AIBOX_FACE_CAMERAS", "AIBOX_BODY_CAMERAS",
                  "AIBOX_TRACKER_FPS", "AIBOX_EDIFFIQA_MODEL", "AIBOX_LOCAL_SAMPLE_OUTPUT")
 OSNET_POLICY = {
-    "similarity": (float, 0.80, 0, 1),
-    "new_person_ceiling": (float, 0.70, 0, 1),
+    "similarity": (float, 0.70, 0, 1),
     "margin": (float, 0.06, 0, 1),
-    "gallery_ttl_seconds": (int, 120, 1, 86400),
-    "gallery_capacity": (int, 256, 1, 4096),
+    "uncertain_margin": (float, 0.08, 0, 1),
+    "learn_similarity": (float, -1, -1, 1),
+    "duplicate_similarity": (float, 0.985, 0, 1),
+    "learn_min_quality": (float, 0, 0, 1),
+    "track_consistency": (float, 0.80, 0, 1),
+    "reconnect_similarity": (float, 0.80, 0, 1),
+    "reconnect_margin": (float, 0.06, 0, 1),
+    "evidence_policy": (int, 0, 0, 1),
+    "single_match_similarity": (float, 0.76, 0, 1),
+    "single_min_quality": (float, 0.70, 0, 1),
+    "independent_min_observed_ms": (int, 1500, 0, 60000),
+    "adaptive_sampling": (int, 0, 0, 1),
+    "gallery_ttl_seconds": (int, 0, 0, 86400),
+    "gallery_capacity": (int, 0, 0, 1000000),
+    "max_embeddings_per_identity": (int, 20, 1, 256),
+    "max_embeddings_per_track": (int, 5, 1, 256),
+    "top_k": (int, 3, 1, 20),
+    "embedding_history": (int, 32, 3, 128),
+    "max_pending_embeddings": (int, 3, 2, 32),
+    "pending_timeout_ms": (int, 5000, 100, 60000),
+    "correction_samples": (int, 3, 2, 32),
+    "visit_history_seconds": (int, 120, 1, 86400),
+    "camera_sample_ms": (int, 350, 1, 60000),
+    "pending_sample_ms": (int, 600, 1, 60000),
+    "uncertain_sample_ms": (int, 2000, 1, 60000),
+    "bound_sample_ms": (int, 5000, 1, 60000),
+    "min_body_width": (int, 24, 1, 4096),
+    "min_body_height": (int, 60, 1, 4096),
+    "min_body_confidence": (float, 0.50, 0, 1),
+}
+TRACKING_POLICY = {
+    "metadata_history": (int, 30, 1, 128),
+    "confirm_observations": (int, 5, 1, 120),
+    "reconnect_ms": (int, 3000, 100, 60000),
+    "face_camera_ms": (int, 200, 1, 60000),
+    "face_track_ms": (int, 300, 1, 60000),
+    "face_min_height": (int, 40, 0, 4096),
+    "face_min_confidence": (float, 0.50, 0, 1),
+    "face_side_eye_ratio": (float, 0.10, 0, 1),
+    "face_front_eye_ratio": (float, 0.18, 0, 1),
 }
 RETAIN_PREVIOUS_RUNS = 2
 WORKER_LOG_LIMIT = 32 * 1024 * 1024
@@ -109,16 +146,33 @@ def embedding_config(config, name):
     if name == "adaface":
         result["mode"] = mode
     if name == "osnet":
-        for key, (kind, default, low, high) in OSNET_POLICY.items():
-            try:
-                value = kind(str(settings.get(key, default)))
-            except ValueError:
-                raise ValueError(f"osnet {key} must be a number") from None
-            if not low <= value <= high:
-                raise ValueError(f"osnet {key} must be between {low} and {high}")
-            result[key] = value
-        if result["new_person_ceiling"] > result["similarity"]:
-            raise ValueError("osnet new_person_ceiling must not exceed similarity")
+        result.update(numeric_policy("osnet", settings, OSNET_POLICY))
+        # Older snapshots can still specify an explicit new-person ceiling.
+        if "new_person_ceiling" in settings:
+            ceiling = numeric_policy("osnet", settings, {"new_person_ceiling": (float, .70, 0, 1)})
+            result["uncertain_margin"] = round(result["similarity"] - ceiling["new_person_ceiling"], 9)
+        if not 0 <= result["uncertain_margin"] <= result["similarity"]:
+            raise ValueError("osnet uncertain range must lie below similarity")
+        if -1 < result["learn_similarity"] < 0:
+            raise ValueError("osnet learn_similarity must be -1 or between 0 and 1")
+        if max(result["max_pending_embeddings"], result["correction_samples"], 3) > result["embedding_history"]:
+            raise ValueError("osnet embedding_history must cover pending, correction and reconnect")
+        if result["max_embeddings_per_track"] > result["max_embeddings_per_identity"]:
+            raise ValueError("osnet per-track quota must not exceed per-identity quota")
+        result["new_person_ceiling"] = round(result["similarity"] - result["uncertain_margin"], 9)
+    return result
+
+
+def numeric_policy(section, settings, schema):
+    result = {}
+    for key, (kind, default, low, high) in schema.items():
+        try:
+            value = kind(str(settings.get(key, default)))
+        except ValueError:
+            raise ValueError(f"{section} {key} must be a number") from None
+        if not low <= value <= high:
+            raise ValueError(f"{section} {key} must be between {low} and {high}")
+        result[key] = value
     return result
 
 
@@ -135,7 +189,11 @@ def tracking_environment(config):
     fps = str(tracking.get("fps", 8))
     if fps not in ("6", "7", "8"):
         raise ValueError("tracking fps must be 6, 7 or 8")
+    face_policy = numeric_policy("tracking", tracking, TRACKING_POLICY)
+    if face_policy["face_front_eye_ratio"] <= face_policy["face_side_eye_ratio"]:
+        raise ValueError("tracking face_front_eye_ratio must exceed face_side_eye_ratio")
     environment = {"AIBOX_TRACKS_ENABLED": "1", "AIBOX_TRACKER_FPS": fps}
+    environment.update({f"AIBOX_TRACK_{key.upper()}": str(value) for key, value in face_policy.items()})
     if local == "1":
         environment["AIBOX_LOCAL_SAMPLE_OUTPUT"] = "1"
     slots = {**config.get("slot_profiles", {}), **config.get("dormant_cameras", {}), **config["cameras"]}
@@ -466,7 +524,7 @@ def render(config, run):
                             "argv": [str(ROOT / settings["binary"]), "--model", str(ROOT / settings["model"]),
                                      "--slots", str(settings["slots"]), "--device", str(settings["device_id"])],
                             "sample_interval_ms": settings["sample_interval_ms"],
-                            "policy": {key: settings[key] for key in OSNET_POLICY} if name == "osnet" else {}})
+                            "policy": {key: settings[key] for key in (*OSNET_POLICY, "new_person_ceiling")} if name == "osnet" else {}})
     (native / "rule_engine.fragment.toml").write_text(rule_fragment(config), encoding="utf-8")
     return workers
 

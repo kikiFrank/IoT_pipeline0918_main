@@ -1,5 +1,5 @@
 // Each row uses five bits, with the leftmost pixel in the highest bit.
-constant uchar digit_rows[10][7] = {
+constant uchar digit_rows[11][7] = {
     {14, 17, 19, 21, 25, 17, 14},
     { 4, 12,  4,  4,  4,  4, 14},
     {14, 17,  1,  2,  4,  8, 31},
@@ -10,6 +10,7 @@ constant uchar digit_rows[10][7] = {
     {31,  1,  2,  4,  8,  8,  8},
     {14, 17, 17, 14, 17, 17, 14},
     {14, 17, 17, 15,  1,  1, 14},
+    {31,  4,  4,  4,  4,  4,  4},
 };
 
 static bool glyph_pixel(int x, int y, int scale, int count, ulong digits) {

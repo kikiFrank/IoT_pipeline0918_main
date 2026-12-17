@@ -17,16 +17,22 @@ inline bool ValidFaceBox(float x1, float y1, float x2, float y2,
            x1 < x2 && y1 < y2 && x1 < width && y1 < height && x2 > 0 && y2 > 0;
 }
 
-// EutHRIFaces e3986f7 default geometry. The face-height limit is disabled.
-inline double GeometryFaceScore(double width, double confidence, const float (&points)[5][2]) {
-    if (!std::isfinite(width) || width <= 0 || !std::isfinite(confidence) || confidence < .50)
+inline bool MeetsFaceCropHeight(double y1, double y2, double min_height) {
+    return std::isfinite(y1) && std::isfinite(y2) && y2 > y1 && y2 - y1 >= min_height;
+}
+
+// EutHRIFaces geometry applied to the original-frame landmarks.
+inline double GeometryFaceScore(double width, double confidence, const float (&points)[5][2],
+                                double min_confidence = .50, double side = .10, double front = .18) {
+    if (!std::isfinite(width) || width <= 0 || !std::isfinite(confidence) ||
+        confidence < min_confidence || !(front > side))
         return 0;
     for (const auto& point : points)
         if (!std::isfinite(point[0]) || !std::isfinite(point[1])) return 0;
     const double ratio = std::abs(double(points[1][0]) - points[0][0]) / width;
-    if (ratio <= .10) return 0;
-    if (ratio >= .18) return 1;
-    return (ratio - .10) / .08;
+    if (ratio <= side) return 0;
+    if (ratio >= front) return 1;
+    return (ratio - side) / (front - side);
 }
 
 // UniFace 112x112 similarity alignment. The sampling kernel needs the inverse

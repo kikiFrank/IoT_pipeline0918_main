@@ -99,6 +99,20 @@ def load_committed_config(path, previous=None):
 
 def load_split_config(path):
     root = read_sections(path)
+    for name in ("osnet", "tracking"):
+        if name not in root:
+            continue
+        inline = root[name]
+        included = {}
+        for filename in inline.pop("include", []):
+            sections = read_sections(path.parent / filename)
+            if sections.keys() != {name}:
+                raise ValueError(f"{filename} must contain only [{name}]")
+            overlap = included.keys() & sections[name].keys()
+            if overlap or "include" in sections[name]:
+                raise ValueError(f"{filename}: duplicate parameters or nested include")
+            included.update(sections[name])
+        root[name] = {**included, **inline}
     disabled_file = path.resolve().parent / "disabled-cameras.txt"
     light_enabled = section_enabled(root, "light")
     siglip_enabled = section_enabled(root, "siglip2")

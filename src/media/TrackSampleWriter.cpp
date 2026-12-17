@@ -124,6 +124,16 @@ std::string Json(const TrackSample& s) {
         << "\",\"track_id\":\"" << s.track << "\",\"box_run_id\":\"" << s.box_run << "\",\"box_person_id\":";
     if (s.person && !s.face) out << "\"P" << std::setfill('0') << std::setw(6) << s.person << '"';
     else out << "null";
+    if (!s.face) {
+        out << ",\"identity_status\":\"" << reid::StatusName(s.identity.status)
+            << "\",\"identity_reason\":\"" << s.identity.reason << "\",\"temporary_reid_id\":";
+        if (s.temporary) out << "\"T" << s.temporary << '"';
+        else out << "null";
+        out << ",\"similarity\":";
+        if (s.identity.score > -1) out << s.identity.score;
+        else out << "null";
+        out << ",\"margin\":" << s.identity.margin << ",\"sample_count\":" << s.identity_samples;
+    }
     out << ",\"frame_id\":" << s.frame << ",\"timestamp_ms\":" << s.timestamp_ms
         << ",\"frame_size\":[" << s.frame_width << ',' << s.frame_height << "],\"bbox\":["
         << s.bbox[0] << ',' << s.bbox[1] << ',' << s.bbox[2] << ',' << s.bbox[3]

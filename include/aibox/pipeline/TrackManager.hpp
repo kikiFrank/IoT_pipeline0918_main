@@ -26,6 +26,7 @@ class TrackingRun {
 
 bool TracksEnabled();
 bool LocalTrackSamplesEnabled();
+bool AdaptiveBodySampling();
 unsigned TrackerFps();
 PpeFrameCallback TrackFrames();
 bool AttachTrackSignals(GstElement* faceinfer);
@@ -33,5 +34,6 @@ uint32_t SelectBody(const std::string& camera, uint64_t epoch, uint64_t frame,
                     GstClockTime pts = GST_CLOCK_TIME_NONE, uint64_t* request_id = nullptr);
 void AcceptBody(const std::string& camera, uint64_t epoch, const adaface::Result& result,
                 uint64_t request_id = 0, std::shared_ptr<const media::SampleImage> image = {});
+void CancelBody(const std::string& camera, uint64_t epoch, uint32_t local_id, uint64_t request_id);
 
 }  // namespace aibox::pipeline

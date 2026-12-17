@@ -4,8 +4,10 @@
 #include "FacePrecheck.hpp"
 #include "arcface_infer/QnnInferencer.hpp"
 #include "aibox/face/EmbeddingTensor.hpp"
+#include "aibox/util/TimingStats.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -60,6 +62,12 @@ struct InlineAdaFace::State {
     bool preparing = false;
     bool trace = false;
     std::atomic_bool stopped{false};
+    TimingStats fiqa_timing, adaface_timing;
+
+    static uint64_t Us() {
+        using namespace std::chrono;
+        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    }
 
     ~State() {
         {
@@ -68,6 +76,8 @@ struct InlineAdaFace::State {
         }
         wake.notify_one();
         if (worker.joinable()) worker.join();
+        fiqa_timing.Report("face_fiqa");
+        adaface_timing.Report("face_adaface");
     }
 
     bool Start(const char* model, uint32_t device, int sample_ms) {
@@ -135,8 +145,10 @@ struct InlineAdaFace::State {
                 result.request.face_index = tensor.face_index;
                 result.aligned_bgr = tensor.data.get();
                 if (fiqa) {
+                    const auto began = Us();
                     const auto* raw = fiqa->ExecuteNativeInput(tensor.data.get(), kTensorBytes)
                         ? fiqa->GetOutputData(0) : nullptr;
+                    fiqa_timing.Add(Us() - began);
                     if (!raw || !std::isfinite(*raw)) {
                         if (quality_failures++ == 0)
                             std::fprintf(stderr, "[EDIFFIQA_ERROR] inference failed or non-finite score\n");
@@ -145,8 +157,11 @@ struct InlineAdaFace::State {
                     result.quality = *raw;
                 }
                 if (batch.admit && (!fiqa || !batch.admit(result))) continue;
-                if (qnn.ExecuteNativeInput(tensor.data.get(), kTensorBytes) &&
-                    NormalizeEmbedding(qnn.GetOutputData(0), result)) {
+                const auto began = Us();
+                const bool valid = qnn.ExecuteNativeInput(tensor.data.get(), kTensorBytes) &&
+                    NormalizeEmbedding(qnn.GetOutputData(0), result);
+                adaface_timing.Add(Us() - began);
+                if (valid) {
                     try {
                         if (stopped || !batch.current()) break;
                         if (trace && fiqa)

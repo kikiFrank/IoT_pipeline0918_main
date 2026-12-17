@@ -139,13 +139,15 @@ pkg_check_modules(JPEG REQUIRED libjpeg)
 target_include_directories(aibox_stream_pipeline_demo PRIVATE ${JPEG_INCLUDE_DIRS})
 target_link_libraries(aibox_stream_pipeline_demo ${JPEG_LIBRARIES})
 pkg_check_modules(PNG REQUIRED libpng)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc)
 find_package(OpenSSL REQUIRED)
 add_library(aibox_track_samples STATIC
     src/reid/BodyIdentityManager.cpp
     src/reid/BodyQuality.cpp
     src/media/TrackSampleWriter.cpp)
 target_include_directories(aibox_track_samples PUBLIC include PRIVATE ${JPEG_INCLUDE_DIRS})
-target_link_libraries(aibox_track_samples PUBLIC ${JPEG_LIBRARIES} Threads::Threads)
+target_include_directories(aibox_track_samples PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(aibox_track_samples PUBLIC ${JPEG_LIBRARIES} Threads::Threads PRIVATE ${OpenCV_LIBS})
 target_link_libraries(aibox_stream_pipeline_demo aibox_track_samples)
 add_library(aibox_siglip_core STATIC
     src/config/IniParser.cpp

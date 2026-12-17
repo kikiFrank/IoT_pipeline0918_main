@@ -1,0 +1,16 @@
+[tracking]
+# 同帧回包匹配所保留的轨迹元数据数量。
+metadata_history=30
+# 发布 start 前所需的有效 ByteTrack 观测次数。
+confirm_observations=5
+# 同镜短期失踪、重连和关轨窗口（毫秒）。
+reconnect_ms=3000
+# 人脸抓拍的相机、轨迹最短采样间隔（毫秒）。
+face_camera_ms=200
+face_track_ms=300
+# 抓拍流程中原图的人脸框最低高度（像素），不影响隐私打码。
+face_min_height=40
+# 几何预检的检测置信度和侧脸、正脸眼距比。
+face_min_confidence=0.50
+face_side_eye_ratio=0.10
+face_front_eye_ratio=0.18
