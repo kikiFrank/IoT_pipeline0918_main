@@ -1,3 +1,4 @@
+#include "aibox/pipeline/DmaTrace.hpp"
 #include "OsNetProducer.hpp"
 #include "aibox/media/TrackSampleWriter.hpp"
 #include "aibox/pipeline/TrackManager.hpp"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <list>
 #include <cstdio>
 
 namespace aibox::reid {
@@ -41,8 +43,10 @@ AssociationPolicy ReadPolicy() {
 }
 
 struct Imported {
+    aibox::dma_trace::Key trace{};
     ~Imported() {
         if (memory) clReleaseMemObject(memory);
+        aibox::dma_trace::Leave(trace, true);
         if (address != MAP_FAILED) munmap(address, size);
         if (owned_fd >= 0) close(owned_fd);
     }
@@ -53,7 +57,7 @@ struct Imported {
     bool Load(cl_context context, int fd, size_t bytes, bool write) {
         // Tensor imports can outlive an IPC session. Give OpenCL a descriptor
         // whose lifetime is tied to the import, like the AdaFace producer.
-        if (write) {
+        if (write || g_strcmp0(g_getenv("AIBOX_OSNET_KEEP_IMPORTS"), "1") == 0) {
             owned_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
             if (owned_fd < 0) return false;
             fd = owned_fd;
@@ -68,6 +72,7 @@ struct Imported {
         descriptor.dmabuf_filedesc = fd;
         descriptor.dmabuf_hostptr = address;
         cl_int status = CL_SUCCESS;
+        if (!write) trace = aibox::dma_trace::Enter(fd, true);
         memory = clCreateBuffer(context, (write ? CL_MEM_WRITE_ONLY : CL_MEM_READ_ONLY) |
                                CL_MEM_USE_HOST_PTR | CL_MEM_EXT_HOST_PTR_QCOM, size, &descriptor, &status);
         return status == CL_SUCCESS && memory;
@@ -109,8 +114,7 @@ std::optional<Plane> FindPlane(GstBuffer* frame, const GstVideoInfo& info,
 }
 
 struct CropInputs {
-    Imported y;
-    Imported uv;
+    std::shared_ptr<Imported> y, uv;
     cl_event ended = nullptr;
     GstBuffer* retained = nullptr;
     ~CropInputs() {
@@ -132,6 +136,35 @@ struct OsNetProducer::Gpu {
     std::unique_ptr<CropInputs> quarantined;
     std::array<std::unique_ptr<Imported>, adaface::kSlotCount> slots;
 
+    // Keep the CL mapping and its own descriptor, never the decoder frame.
+    // A retained fd keeps the inode valid. Each GPU context owns its cache.
+    struct Mapping {
+        dev_t dev;
+        ino_t ino;
+        std::shared_ptr<Imported> input;
+    };
+    std::list<Mapping> mappings;
+    std::shared_ptr<Imported> ReadInput(int fd, size_t bytes) {
+        struct stat st{};
+        const bool keep = g_strcmp0(g_getenv("AIBOX_OSNET_KEEP_IMPORTS"), "1") == 0;
+        if (keep) {
+            if (fstat(fd, &st) || !st.st_ino) return {};
+            for (auto it = mappings.begin(); it != mappings.end(); ++it) {
+                if (it->dev == st.st_dev && it->ino == st.st_ino && it->input->size == bytes) {
+                    mappings.splice(mappings.begin(), mappings, it);
+                    return mappings.front().input;
+                }
+            }
+        }
+        auto input = std::make_shared<Imported>();
+        if (!input->Load(context, fd, bytes, false)) return {};
+        if (keep) {
+            mappings.push_front({st.st_dev, st.st_ino, input});
+            if (mappings.size() > 96) mappings.pop_back();
+        }
+        return input;
+    }
+
     ~Gpu() {
         // If the driver still cannot establish completion, leave this single
         // frame, event and mapping quarantined until process exit.
@@ -140,6 +173,7 @@ struct OsNetProducer::Gpu {
             for (auto& slot : slots) slot.release();
         }
         quarantined.reset();
+        mappings.clear();
         for (auto& slot : slots) slot.reset();
         crop.Report("osnet_crop");
         kernel_wait.Report("osnet_kernel_wait");
@@ -168,7 +202,7 @@ struct OsNetProducer::Gpu {
         status = clBuildProgram(program, 1, &device, nullptr, nullptr, nullptr);
         if (status == CL_SUCCESS) {
             kernel = clCreateKernel(program, "osnet_crop", &status);
-            if (status == CL_SUCCESS && pipeline::LocalTrackSamplesEnabled()) {
+            if (status == CL_SUCCESS && (pipeline::LocalTrackSamplesEnabled() || pipeline::TrackWireEnabled())) {
                 thumbnail = clCreateKernel(program, "osnet_thumbnail", &status);
                 if (status == CL_SUCCESS)
                     pixels = clCreateBuffer(context, CL_MEM_WRITE_ONLY, 256*256*3, nullptr, &status);
@@ -204,12 +238,12 @@ struct OsNetProducer::Gpu {
         const auto y = FindPlane(frame, info, meta, 0);
         const auto uv = FindPlane(frame, info, meta, 1);
         auto inputs = std::make_unique<CropInputs>();
-        if (!y || !uv || !inputs->y.Load(context, y->fd, y->bytes, false))
+        if (!y || !uv || !(inputs->y = ReadInput(y->fd, y->bytes)))
             return TensorWrite::Unsubmitted;
-        cl_mem chroma = inputs->y.memory;
+        cl_mem chroma = inputs->y->memory;
         if (uv->fd != y->fd || uv->bytes != y->bytes) {
-            if (!inputs->uv.Load(context, uv->fd, uv->bytes, false)) return TensorWrite::Unsubmitted;
-            chroma = inputs->uv.memory;
+            if (!(inputs->uv = ReadInput(uv->fd, uv->bytes))) return TensorWrite::Unsubmitted;
+            chroma = inputs->uv->memory;
         }
         const cl_int4 planes{{y->offset, y->stride, uv->offset, uv->stride}};
         const cl_int4 box{{cl_int(person.x), cl_int(person.y), cl_int(person.width), cl_int(person.height)}};
@@ -231,7 +265,7 @@ struct OsNetProducer::Gpu {
             const auto arg = [op](cl_uint index, const auto& value) {
                 return clSetKernelArg(op, index, sizeof(value), &value) == CL_SUCCESS;
             };
-            return op && output && arg(0, inputs->y.memory) && arg(1, chroma) && arg(2, output) &&
+            return op && output && arg(0, inputs->y->memory) && arg(1, chroma) && arg(2, output) &&
                    arg(3, planes) && arg(4, box) && arg(5, matrix) && arg(6, gains);
         };
         if (!setup(kernel, target->memory)) return TensorWrite::Unsubmitted;

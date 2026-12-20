@@ -26,8 +26,10 @@ class TrackingRun {
 
 bool TracksEnabled();
 bool LocalTrackSamplesEnabled();
+bool TrackWireEnabled();
 bool AdaptiveBodySampling();
 unsigned TrackerFps();
+unsigned TrackingInputFps(const std::string& camera_id);
 PpeFrameCallback TrackFrames();
 bool AttachTrackSignals(GstElement* faceinfer);
 uint32_t SelectBody(const std::string& camera, uint64_t epoch, uint64_t frame,

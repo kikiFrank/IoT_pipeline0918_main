@@ -6,6 +6,7 @@ import hashlib
 from contextlib import contextmanager
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -47,7 +48,9 @@ MAX_EMBEDDING_RETRY_SECONDS = 30
 FIQA_BIN = "ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin"
 FIQA_BGR_SHA256 = "fdc58328d418096e92357823434583ae0ec98f20e98b44360d8323c98dd30148"
 TRACKING_KEYS = ("AIBOX_TRACKS_ENABLED", "AIBOX_FACE_CAMERAS", "AIBOX_BODY_CAMERAS",
-                 "AIBOX_TRACKER_FPS", "AIBOX_EDIFFIQA_MODEL", "AIBOX_LOCAL_SAMPLE_OUTPUT")
+                 "AIBOX_TRACKER_FPS", "AIBOX_EDIFFIQA_MODEL", "AIBOX_LOCAL_SAMPLE_OUTPUT",
+                 "AIBOX_GROUND_CAMERAS", "AIBOX_TRACK_WIRE", "AIBOX_TRACK_FACE_CROP",
+                 "AIBOX_TRACK_FACE_ONLY_CAMERAS", "AIBOX_TRACK_OCCUPANCY_CAMERAS")
 OSNET_POLICY = {
     "similarity": (float, 0.70, 0, 1),
     "margin": (float, 0.06, 0, 1),
@@ -63,8 +66,14 @@ OSNET_POLICY = {
     "single_min_quality": (float, 0.70, 0, 1),
     "independent_min_observed_ms": (int, 1500, 0, 60000),
     "adaptive_sampling": (int, 0, 0, 1),
-    "gallery_ttl_seconds": (int, 0, 0, 86400),
-    "gallery_capacity": (int, 0, 0, 1000000),
+    "ground_sync_ms": (int, 160, 40, 300),
+    "ground_radius_cm": (int, 65, 20, 120),
+    "ground_min_cosine": (float, .50, .30, 1),
+    "ground_seed_cosine": (float, .70, .30, 1),
+    "ground_appearance_floor": (float, .88, 0, 1),
+    "ground_review": (int, 0, 0, 1),
+    "gallery_ttl_seconds": (int, 600, 0, 86400),
+    "gallery_capacity": (int, 4096, 0, 1000000),
     "max_embeddings_per_identity": (int, 20, 1, 256),
     "max_embeddings_per_track": (int, 5, 1, 256),
     "top_k": (int, 3, 1, 20),
@@ -176,19 +185,51 @@ def numeric_policy(section, settings, schema):
     return result
 
 
+def ground_cameras(config):
+    profile = config.get("osnet", {}).get("ground_profile", "off")
+    if profile == "off":
+        return ""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
+        raise ValueError("Invalid ground_profile")
+    path = ROOT / CONFIG.parent / "tracking" / (profile + ".txt")
+    rows = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        camera, source, *values = line.split()
+        if (not re.fullmatch(r"cam-\d+", camera) or camera in rows or len(values) != 18
+                or not all(math.isfinite(float(v)) for v in values)
+                or min(map(float, values[:2])) <= 0):
+            raise ValueError(f"Invalid calibration for {camera}")
+        rows[camera] = (source, values)
+    # Camera numbers are reused on other sites. Never transfer a calibration by slot alone.
+    active = {k: v["source"] for k, v in config["cameras"].items()
+              if k not in config.get("inactive_cameras", ()) and k in rows}
+    if len(active) < 2 or any(rows[k][0] != source for k, source in active.items()):
+        return ""
+    return "\n".join(" ".join([k, *rows[k][1]]) for k in sorted(active))
+
+
 def tracking_environment(config):
     tracking = config.get("tracking", {})
     local = str(tracking.get("local_sample_output", "0"))
     if local not in ("0", "1"):
         raise ValueError("tracking local_sample_output must be 0 or 1")
+    wire = str(tracking.get("uplink_16dec", "0"))
+    crop = str(tracking.get("face_crop", "0"))
+    if wire not in ("0", "1") or crop not in ("0", "1"):
+        raise ValueError("tracking uplink_16dec and face_crop must be 0 or 1")
     if not section_enabled(config, "tracking", "0"):
         if local == "1":
             raise ValueError("tracking local_sample_output requires enabled tracking")
+        if wire == "1":
+            raise ValueError("tracking uplink_16dec requires enabled tracking")
         return {}
     tracking = config["tracking"]
     fps = str(tracking.get("fps", 8))
-    if fps not in ("6", "7", "8"):
-        raise ValueError("tracking fps must be 6, 7 or 8")
+    allowed_fps = range(8, 16) if wire == "1" else range(6, 9)
+    if not fps.isdecimal() or int(fps) not in allowed_fps:
+        raise ValueError("tracking fps must be 8–15 for uplink_16dec or 6–8 otherwise")
     face_policy = numeric_policy("tracking", tracking, TRACKING_POLICY)
     if face_policy["face_front_eye_ratio"] <= face_policy["face_side_eye_ratio"]:
         raise ValueError("tracking face_front_eye_ratio must exceed face_side_eye_ratio")
@@ -197,17 +238,33 @@ def tracking_environment(config):
     if local == "1":
         environment["AIBOX_LOCAL_SAMPLE_OUTPUT"] = "1"
     slots = {**config.get("slot_profiles", {}), **config.get("dormant_cameras", {}), **config["cameras"]}
-    for kind in ("face", "body"):
-        field = f"{kind}_cameras"
+
+    def camera_list(field):
         raw = tracking.get(field, "")
         if not isinstance(raw, str):
             raise ValueError(f"tracking {field} must be a comma-separated camera list")
-        cameras = [item.strip() for item in raw.split(",")] if raw.strip() else []
-        if (len(cameras) != len(set(cameras))
-                or any(not re.fullmatch(r"cam-\d+", camera) or not slots.get(camera, {}).get("cnn")
-                       for camera in cameras)):
+        ids = [item.strip() for item in raw.split(",")] if raw.strip() else []
+        if len(ids) != len(set(ids)) or any(camera not in slots or not re.fullmatch(r"cam-\d+", camera)
+                                             or not slots[camera].get("cnn") for camera in ids):
             raise ValueError(f"tracking {field} requires distinct configured CNN camera IDs")
-        environment[f"AIBOX_{field.upper()}"] = ",".join(cameras)
+        return ids
+
+    if wire == "1":
+        closeups = set(camera_list("face_only_cameras"))
+        occupancy = set(camera_list("occupancy_cameras"))
+        face = set(camera_list("face_cameras"))
+        body = set(camera_list("body_cameras"))
+        if not closeups <= face or occupancy & (face | body):
+            raise ValueError("face_only_cameras must be face cameras and occupancy_cameras must be separate")
+        environment.update({
+            "AIBOX_TRACK_WIRE": "1",
+            "AIBOX_TRACK_FACE_CROP": crop,
+            "AIBOX_TRACK_FACE_ONLY_CAMERAS": ",".join(sorted(closeups)),
+            "AIBOX_TRACK_OCCUPANCY_CAMERAS": ",".join(sorted(occupancy)),
+        })
+    for kind in ("face", "body"):
+        field = f"{kind}_cameras"
+        environment[f"AIBOX_{field.upper()}"] = ",".join(camera_list(field))
     if environment["AIBOX_FACE_CAMERAS"]:
         adaface = embedding_config(config, "adaface")
         if not adaface or adaface["mode"] != "in_process" or "face" not in config["cnn"]:
@@ -218,12 +275,15 @@ def tracking_environment(config):
         environment["AIBOX_EDIFFIQA_MODEL"] = str((ROOT / model).resolve())
     if environment["AIBOX_BODY_CAMERAS"] and not embedding_config(config, "osnet"):
         raise ValueError("tracking body_cameras requires enabled osnet")
+    if local == "1" and environment["AIBOX_BODY_CAMERAS"]:
+        environment["AIBOX_GROUND_CAMERAS"] = ground_cameras(config)
     return environment
 
 
 def worker_settings(config):
     return {**{name: embedding_config(config, name) for name in EMBEDDING_DEFAULTS},
             "tracking": tracking_environment(config), "light": section_enabled(config, "light"),
+            "face_draw": config["cnn"]["settings"].get("face", {}).get("draw", "mask_white"),
             "siglip2": section_enabled(config, "siglip2")}
 
 
@@ -471,6 +531,9 @@ def render(config, run):
             models.append("face-model.txt")
 
         streams = []
+        tracking = tracking_environment(config)
+        wire = tracking.get("AIBOX_TRACK_WIRE") == "1"
+        occupancy_cameras = set(tracking.get("AIBOX_TRACK_OCCUPANCY_CAMERAS", "").split(","))
         for camera_id, row in cnn_cameras.items():
             algorithm = cnn["profiles"][row["cnn"]]["algorithm"]["algorithm"]["code"]
             filename = f"{camera_id}.txt"
@@ -483,12 +546,12 @@ def render(config, run):
                 "depay": "rtph264depay", "parse": "h264parse", "decoder": "v4l2h264dec",
                 "output_caps": "video/x-raw,format=NV12",
             })
-            write_ini(native / filename, {
-                "stream": stream,
-                "decode": decode,
-                "inference": {"algorithm": algorithm, "frequency": settings["global"]["interval_ms"],
-                              "thresh": 0.5, "drop_policy": "latest", **row.get("inference", {})},
-            })
+            inference = {"algorithm": algorithm, "frequency": settings["global"]["interval_ms"],
+                         "thresh": 0.5, "drop_policy": "latest", **row.get("inference", {})}
+            if wire:
+                inference["frequency"] = (500 if camera_id in occupancy_cameras else
+                                          round(1000 / int(tracking["AIBOX_TRACKER_FPS"])))
+            write_ini(native / filename, {"stream": stream, "decode": decode, "inference": inference})
             streams.append(filename)
         destination = native / "pipeline.txt"
         write_ini(destination, settings)
@@ -501,7 +564,6 @@ def render(config, run):
         for camera_id, path in frame_sockets.items():
             args.extend(["--scene-frame-socket", camera_id, str(path)])
         cnn_worker = {"name": "cnn", "expected": list(cnn_cameras), "argv": args}
-        tracking = tracking_environment(config)
         if tracking:
             cnn_worker["tracking"] = tracking
         if frame_sockets:

@@ -1,14 +1,14 @@
-#include "kernel_source.hpp"
 #include "aibox/pipeline/PpeTracking.hpp"
 
-#include <CL/cl.h>
-#include <CL/cl_ext_qcom.h>
-#include <gst/allocators/gstfdmemory.h>
-#include <gst/video/video.h>
-#include <sys/mman.h>
+#include "overlay_memory.hpp"
+
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
-#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -31,78 +31,104 @@ struct Callbacks {
   CustomStatus (*done)(GstBuffer*, void*);
 };
 
-constexpr int kDigitWidth = 5;
-constexpr int kDigitHeight = 7;
-constexpr int kDigitAdvance = kDigitWidth + 1;
-constexpr int kOutline = 1;
-constexpr int kPadding = 2;
+using aibox::overlay::MappedMemory;
 
-struct Label {
-  cl_int4 geometry;  // x, y, pixel scale, digit count
-  cl_ulong digits;   // first digit is in the least-significant four bits
-};
-
-struct ImportedMemory {
-  void* address = MAP_FAILED;
-  size_t size = 0;
-  cl_mem gpu = nullptr;
-
-  ~ImportedMemory() {
-    if (gpu) clReleaseMemObject(gpu);
-    if (address != MAP_FAILED) munmap(address, size);
+class Surface {
+ public:
+  Surface(GstBuffer* buffer, const GstVideoInfo& info) {
+    if (!gst_buffer_is_writable(buffer) || gst_buffer_n_memory(buffer) > 2)
+      throw std::runtime_error("invalid NV12 buffer ownership");
+    const auto* meta = gst_buffer_get_video_meta(buffer);
+    const int w = info.width, h = info.height;
+    if (meta && (meta->format != GST_VIDEO_FORMAT_NV12 || meta->n_planes != 2 ||
+                 meta->width != guint(w) || meta->height != guint(h)))
+      throw std::runtime_error("invalid NV12 metadata");
+    gsize last_end = 0;
+    for (unsigned p = 0; p < 2; ++p) {
+      const int rows = p ? (h + 1) / 2 : h;
+      const int cols = p ? (w + 1) / 2 : w;
+      const int pitch = meta ? meta->stride[p] : info.stride[p];
+      const gsize offset = meta ? meta->offset[p] : info.offset[p];
+      const int row_bytes = cols * (p + 1);
+      if (pitch < row_bytes || offset < last_end)
+        throw std::runtime_error("invalid NV12 stride or offset");
+      const gsize extent = gsize(rows - 1) * pitch + row_bytes;
+      const gsize size = gst_buffer_get_size(buffer);
+      guint index = 0, count = 0;
+      gsize skip = 0;
+      if (offset > size || extent > size - offset ||
+          !gst_buffer_find_memory(buffer, offset, extent, &index, &count, &skip) || count != 1)
+        throw std::runtime_error("plane outside decoder memory");
+      last_end = offset + extent;
+      auto& mapping = maps_[index];
+      mapping.Open(gst_buffer_peek_memory(buffer, index));
+      (p ? uv : y) = cv::Mat(rows, cols, p ? CV_8UC2 : CV_8UC1, mapping.At(skip, extent), pitch);
+    }
   }
 
-  ImportedMemory() = default;
-  ImportedMemory(const ImportedMemory&) = delete;
-  ImportedMemory& operator=(const ImportedMemory&) = delete;
+  void Finish() {
+    const bool second = maps_[1].Close();
+    if (!maps_[0].Close() || !second) throw std::runtime_error("DMA sync end failed");
+  }
+
+  cv::Mat y, uv;
+
+ private:
+  MappedMemory maps_[2];
 };
 
-void Check(cl_int status) {
-  if (status != CL_SUCCESS) throw status;
+struct Box {
+  cv::Rect rect;
+  guint color;
+  const char* name;
+  std::string id;
+};
+
+void DrawDetection(Surface& frame, const Box& box) {
+  // Limited range BT.709. Draw only the outline and caption in the two planes.
+  const int r = box.color >> 24, g = (box.color >> 16) & 255, b = (box.color >> 8) & 255;
+  const auto y = cv::Scalar(16 + 0.183*r + 0.614*g + 0.062*b);
+  const auto uv = cv::Scalar(128 - 0.101*r - 0.339*g + 0.439*b,
+                             128 + 0.439*r - 0.399*g - 0.040*b);
+  const auto paint = [&](cv::Rect rect, bool fill) {
+    const auto end = rect.br();
+    cv::Rect chroma(cv::Point(rect.x / 2, rect.y / 2), cv::Point((end.x+1)/2, (end.y+1)/2));
+    cv::rectangle(frame.y, rect, y, fill ? cv::FILLED : 2);
+    cv::rectangle(frame.uv, chroma, uv, fill ? cv::FILLED : 1);
+  };
+  paint(box.rect, false);
+  constexpr int font = cv::FONT_HERSHEY_SIMPLEX;
+  const double scale = std::clamp(frame.y.rows / 1200.0, 0.4, 1.0);
+  const int thick = frame.y.rows >= 720 ? 2 : 1;
+  int baseline = 0;
+  const auto text = cv::getTextSize(box.name, font, scale, thick, &baseline);
+  const int w = std::min(frame.y.cols, text.width + 6);
+  const int h = std::min(frame.y.rows, text.height + baseline + 6);
+  const int left = std::min(box.rect.x, frame.y.cols - w);
+  const int top = box.rect.y >= h ? box.rect.y - h : std::min(box.rect.br().y, frame.y.rows - h);
+  paint({left, top, w, h}, true);
+  cv::putText(frame.y, box.name, {left + 3, top + 3 + text.height}, font, scale,
+              cv::Scalar(y[0] > 130 ? 16 : 235), thick);
+}
+
+void DrawId(cv::Mat& plane, const Box& box) {
+  if (box.id.empty() || box.rect.width < 7 || box.rect.height < 10) return;
+  constexpr int font = cv::FONT_HERSHEY_DUPLEX;
+  const auto shape = cv::getTextSize(box.id, font, 1.0, 1, nullptr);
+  const double scale = std::min({std::clamp(plane.rows / 880.0, 0.6, 1.25),
+      (box.rect.width - 6.0) / shape.width, (box.rect.height - 8.0) / shape.height});
+  if (scale < 0.2) return;
+  const int thick = scale >= 0.85 ? 2 : 1;
+  const auto size = cv::getTextSize(box.id, font, scale, thick, nullptr);
+  const int start = std::min(box.rect.height/3, box.rect.height - size.height - 4);
+  const cv::Point anchor(3, std::max(3, start) + size.height);
+  cv::Mat region = plane(box.rect);
+  cv::putText(region, box.id, anchor, font, scale, cv::Scalar(16), thick + 2);
+  cv::putText(region, box.id, anchor, font, scale, cv::Scalar(235), thick);
 }
 
 class TrackIdOverlay {
  public:
-  ~TrackIdOverlay() {
-    if (kernel_) clReleaseKernel(kernel_);
-    if (program_) clReleaseProgram(program_);
-    if (queue_) clReleaseCommandQueue(queue_);
-    if (context_) clReleaseContext(context_);
-  }
-
-  void Init() {
-    cl_uint count = 0;
-    Check(clGetPlatformIDs(0, nullptr, &count));
-    std::vector<cl_platform_id> platforms(count);
-    Check(clGetPlatformIDs(count, platforms.data(), nullptr));
-    cl_device_id device = nullptr;
-    for (const auto platform : platforms) {
-      if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &device, nullptr) == CL_SUCCESS)
-        break;
-      device = nullptr;
-    }
-    if (!device) throw static_cast<cl_int>(CL_DEVICE_NOT_FOUND);
-
-    cl_int status = CL_SUCCESS;
-    context_ = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &status);
-    Check(status);
-    queue_ = clCreateCommandQueue(context_, device, 0, &status);
-    Check(status);
-    const char* source = kTrackIdKernelSource;
-    program_ = clCreateProgramWithSource(context_, 1, &source, nullptr, &status);
-    Check(status);
-    status = clBuildProgram(program_, 1, &device, "-cl-std=CL1.2", nullptr, nullptr);
-    if (status != CL_SUCCESS) {
-      char log[4096] = {};
-      clGetProgramBuildInfo(program_, device, CL_PROGRAM_BUILD_LOG, sizeof(log) - 1, log, nullptr);
-      g_printerr("[TRACK_ID_OVERLAY_GPU_ERROR] OpenCL build status=%d %s\n", status, log);
-      Check(status);
-    }
-    kernel_ = clCreateKernel(program_, "draw_track_id", &status);
-    Check(status);
-    clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(device_), device_, nullptr);
-  }
-
   void Configure(const GstVideoInfo& input, const GstVideoInfo& output) {
     info_ = input;
     configured_ = GST_VIDEO_INFO_FORMAT(&input) == GST_VIDEO_FORMAT_NV12 &&
@@ -115,159 +141,70 @@ class TrackIdOverlay {
     g_strlcpy(name_, name ? name : "trackid", sizeof(name_));
   }
 
-  CustomStatus Process(GstBuffer* buffer) {
-    if (!configured_ || !kernel_) return Ok;
+  CustomStatus Process(GstBuffer* buffer) noexcept {
     try {
-      CollectLabels(buffer);
-      if (labels_.empty()) return Ok;
-
-      Draw(buffer);
-      if (!reported_render_) {
-        g_printerr("[TRACK_ID_OVERLAY_GPU] source=box-person-id,box-temporary-id group=%s labels=%zu device=%s\n",
-                   name_, labels_.size(), device_);
-        reported_render_ = true;
+      if (!buffer || !configured_) return Failed;
+      const gint64 begin = g_get_monotonic_time();
+      Collect(buffer);
+      if (boxes_.empty()) return Ok;
+      Surface frame(buffer, info_);
+      for (const auto& box : boxes_) DrawDetection(frame, box);
+      for (const auto& box : boxes_) DrawId(frame.y, box);
+      frame.Finish();
+      const gint64 end = g_get_monotonic_time();
+      ++frames_;
+      elapsed_ += end - begin;
+      maximum_ = std::max(maximum_, end - begin);
+      if (end - last_report_ >= 10 * G_TIME_SPAN_SECOND) {
+        g_printerr("[TRACK_OVERLAY_NV12] group=%s frames=%u mean_us=%" G_GINT64_FORMAT
+                   " max_us=%" G_GINT64_FORMAT " errors=%u\n",
+                   name_, frames_, elapsed_ / frames_, maximum_, errors_);
+        last_report_ = end;
+        elapsed_ = maximum_ = frames_ = 0;
       }
-      return Ok;
-    } catch (cl_int status) {
-      if (!reported_error_) {
-        g_printerr("[TRACK_ID_OVERLAY_GPU_ERROR] group=%s process_status=%d\n", name_, status);
-      }
+    } catch (const std::exception& e) {
+      if (++errors_ == 1 || errors_ % 100 == 0)
+        g_printerr("[TRACK_OVERLAY_ERROR] group=%s errors=%u reason=%s\n", name_, errors_, e.what());
     } catch (...) {
-      if (!reported_error_) {
-        g_printerr("[TRACK_ID_OVERLAY_GPU_ERROR] group=%s cannot render track IDs\n", name_);
-      }
+      if (++errors_ == 1) g_printerr("[TRACK_OVERLAY_ERROR] group=%s\n", name_);
     }
-    reported_error_ = true;
+    // The privacy filter has already run. Never stop decoding for a missing caption.
     return Ok;
   }
 
  private:
-  void CollectLabels(GstBuffer* buffer) {
-    labels_.clear();
-    const auto human = g_quark_from_static_string("human");
-    const auto gesture = g_quark_from_static_string("gesture");
-    const auto width = static_cast<guint>(info_.width);
-    const auto height = static_cast<guint>(info_.height);
-    const int desired_scale = std::clamp(info_.height / 270, 2, 4);
+  void Collect(GstBuffer* buffer) {
+    using namespace aibox::pipeline;
+    boxes_.clear();
+    const guint w = info_.width, h = info_.height;
     gpointer state = nullptr;
     while (auto* meta = gst_buffer_iterate_meta_filtered(
                buffer, &state, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE)) {
       auto* roi = reinterpret_cast<GstVideoRegionOfInterestMeta*>(meta);
-      if ((roi->roi_type != human && roi->roi_type != gesture) ||
-          roi->x >= width || roi->y >= height) continue;
-      const auto* tracking = gst_video_region_of_interest_meta_get_param(
-          roi, aibox::pipeline::kPpeTrackRoiParam);
-      auto id = aibox::pipeline::DisplayPersonId(tracking);
-      const bool temporary = !id;
-      if (temporary) id = aibox::pipeline::DisplayTemporaryId(tracking);
-      // Packed glyphs use four bits each, including the optional T prefix.
-      if (!id || id >= 10'000'000'000'000'000ULL) continue;
-
-      cl_ulong digits = 0;
-      int count = 0;
-      do {
-        digits = (digits << 4) | (id % 10);
-        ++count;
-        id /= 10;
-      } while (id != 0);
-      if (temporary) {
-        digits = (digits << 4) | 10;
-        ++count;
+      if (!roi->w || !roi->h || roi->x >= w || roi->y >= h) continue;
+      const auto* detection = gst_video_region_of_interest_meta_get_param(roi, "ObjectDetection");
+      const auto* name = g_quark_to_string(roi->roi_type);
+      guint color = 0;
+      if (!name || !detection || !gst_structure_get_uint(detection, "color", &color) ||
+          !(color & 0xff)) continue;
+      Box box{{int(roi->x), int(roi->y), int(std::min(roi->w, w - roi->x)),
+               int(std::min(roi->h, h - roi->y))}, color, name, {}};
+      if (roi->roi_type == g_quark_from_static_string("human") ||
+          roi->roi_type == g_quark_from_static_string("gesture")) {
+        const auto* tracking = gst_video_region_of_interest_meta_get_param(roi, kPpeTrackRoiParam);
+        if (auto id = DisplayPersonId(tracking)) box.id = std::to_string(id);
+        else if (auto temporary = DisplayTemporaryId(tracking)) box.id = "T" + std::to_string(temporary);
       }
-
-      const int available_width = std::min(roi->w, width - roi->x);
-      const int available_height = std::min(roi->h, height - roi->y);
-      const int margins = 2 * (kPadding + kOutline);
-      const int scale = std::min({desired_scale,
-          (available_width - margins) / (count * kDigitAdvance - 1),
-          (available_height - margins) / kDigitHeight});
-      if (scale < 1) continue;
-      const cl_int x = static_cast<cl_int>(roi->x) + kPadding;
-      // Below the detector captions, near the upper third of the person box.
-      const int shift = std::min(available_height / 3, available_height -
-                                scale * kDigitHeight - kPadding - kOutline);
-      const cl_int y = static_cast<cl_int>(roi->y) + std::max(kPadding, shift);
-      labels_.push_back({{{x, y, scale, count}}, digits});
-    }
-  }
-
-  cl_int2 ImportLuma(GstBuffer* buffer, ImportedMemory& luma) const {
-    const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
-    if (meta && (meta->format != GST_VIDEO_FORMAT_NV12 || meta->n_planes != 2 ||
-                 meta->width != static_cast<guint>(info_.width) ||
-                 meta->height != static_cast<guint>(info_.height)))
-      throw static_cast<cl_int>(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
-    const size_t offset = meta ? meta->offset[0] : info_.offset[0];
-    const int stride = meta ? meta->stride[0] : info_.stride[0];
-    if (stride < info_.width) throw static_cast<cl_int>(CL_INVALID_VALUE);
-    const size_t extent = size_t(info_.height - 1) * stride + info_.width;
-    guint index = 0, count = 0;
-    gsize skip = 0;
-    if (!gst_buffer_find_memory(buffer, offset, extent, &index, &count, &skip) || count != 1)
-      throw static_cast<cl_int>(CL_INVALID_BUFFER_SIZE);
-
-    auto* memory = gst_buffer_peek_memory(buffer, index);
-    if (!gst_is_fd_memory(memory) || GST_MEMORY_IS_READONLY(memory))
-      throw static_cast<cl_int>(CL_INVALID_HOST_PTR);
-    const int fd = gst_fd_memory_get_fd(memory);
-    gsize base = 0, maximum = 0;
-    gst_memory_get_sizes(memory, &base, &maximum);
-    if (maximum > G_MAXINT || base > maximum || skip > maximum - base ||
-        extent > maximum - base - skip) throw static_cast<cl_int>(CL_INVALID_BUFFER_SIZE);
-
-    luma.size = maximum;
-    luma.address = mmap(nullptr, maximum, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (luma.address == MAP_FAILED) throw static_cast<cl_int>(CL_MAP_FAILURE);
-
-    cl_mem_dmabuf_host_ptr descriptor{};
-    descriptor.ext_host_ptr.allocation_type = CL_MEM_DMABUF_HOST_PTR_QCOM;
-    descriptor.ext_host_ptr.host_cache_policy = CL_MEM_HOST_IOCOHERENT_QCOM;
-    descriptor.dmabuf_filedesc = fd;
-    descriptor.dmabuf_hostptr = luma.address;
-    cl_int status = CL_SUCCESS;
-    luma.gpu = clCreateBuffer(context_, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR |
-                            CL_MEM_EXT_HOST_PTR_QCOM, maximum, &descriptor, &status);
-    Check(status);
-    return {{static_cast<cl_int>(base + skip), stride}};
-  }
-
-  void Draw(GstBuffer* buffer) {
-    ImportedMemory luma;
-    const auto layout = ImportLuma(buffer, luma);
-    Check(clSetKernelArg(kernel_, 0, sizeof(luma.gpu), &luma.gpu));
-    Check(clSetKernelArg(kernel_, 1, sizeof(layout), &layout));
-    try {
-      // The in-order queue serializes labels whose boxes overlap.
-      for (const auto& label : labels_) {
-        const int scale = label.geometry.s[2];
-        const int count = label.geometry.s[3];
-        const size_t work[] = {
-            static_cast<size_t>((count * kDigitAdvance - 1) * scale + 2 * kOutline),
-            static_cast<size_t>(kDigitHeight * scale + 2 * kOutline),
-        };
-        Check(clSetKernelArg(kernel_, 2, sizeof(label.geometry), &label.geometry));
-        Check(clSetKernelArg(kernel_, 3, sizeof(label.digits), &label.digits));
-        Check(clEnqueueNDRangeKernel(queue_, kernel_, 2, nullptr, work, nullptr, 0, nullptr, nullptr));
-      }
-      // Keep the imported address and its GstBuffer alive until all writes finish.
-      Check(clFinish(queue_));
-    } catch (...) {
-      clFinish(queue_);
-      throw;
+      boxes_.push_back(std::move(box));
     }
   }
 
   GstVideoInfo info_{};
   bool configured_ = false;
-  bool reported_render_ = false;
-  bool reported_error_ = false;
   char name_[128] = "trackid";
-  char device_[128] = {};
-  cl_context context_ = nullptr;
-  cl_command_queue queue_ = nullptr;
-  cl_program program_ = nullptr;
-  cl_kernel kernel_ = nullptr;
-  std::vector<Label> labels_;
+  std::vector<Box> boxes_;
+  gint64 last_report_ = 0, elapsed_ = 0, maximum_ = 0;
+  guint frames_ = 0, errors_ = 0;
 };
 
 }  // namespace
@@ -275,17 +212,7 @@ class TrackIdOverlay {
 extern "C" {
 
 TrackIdOverlay* custom_create_handle(Callbacks* callbacks, void*) {
-  if (!callbacks) return nullptr;
-  std::unique_ptr<TrackIdOverlay> overlay;
-  try {
-    overlay = std::make_unique<TrackIdOverlay>();
-    overlay->Init();
-  } catch (cl_int status) {
-    g_printerr("[TRACK_ID_OVERLAY_GPU_ERROR] OpenCL init status=%d\n", status);
-  } catch (...) {
-    g_printerr("[TRACK_ID_OVERLAY_GPU_ERROR] cannot initialize track ID overlay\n");
-  }
-  return overlay.release();
+  return callbacks ? new (std::nothrow) TrackIdOverlay() : nullptr;
 }
 
 void custom_delete_handle(TrackIdOverlay* overlay) { delete overlay; }

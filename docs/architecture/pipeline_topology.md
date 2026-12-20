@@ -70,11 +70,15 @@ flowchart LR
     F --> O["绘制和逐路输出"]
 ```
 
-PPE 算法文件里的 `then=light1121` 生成两级全帧串联，每级经 `tee`、有界 `queue` 和同步 `qtimetamux` 合并该帧的检测结果。串联组在 `tee` 前最多排队两帧，队列满时丢最旧帧。分叉后的推理、旁路和 metadata 队列保留帧配对。串联组的 `qtivoverlay` 最多绘制 50 个 ROI，超出的检测会在绘制后恢复到帧元数据，供检测事件和规则继续使用。[PPE 算法配置](../../config_snapshots/unified_rtsp/algorithms/ppe.txt) · [GStreamer 构图器](../../src/pipeline/GstPipelineBuilder.cpp)
+PPE 算法文件里的 `then=light1121` 生成两级全帧串联，每级经 `tee`、有界 `queue` 和同步 `qtimetamux` 合并该帧的检测结果。串联组在 `tee` 前最多排队两帧，队列满时丢最旧帧。分叉后的推理、旁路和 metadata 队列保留帧配对。串联或启用人脸模糊的组最多绘制 50 个 ROI，超出的检测会在绘制后恢复到帧元数据，供检测事件和规则继续使用。[PPE 算法配置](../../config_snapshots/unified_rtsp/algorithms/ppe.txt) · [GStreamer 构图器](../../src/pipeline/GstPipelineBuilder.cpp)
+
+Linux 跟踪组默认在 `tee_post` 前用 `qtivoverlay` 合成框和编号。人脸打码先完成。[写入前检查](../../plugins/trackidoverlay/overlay_memory.hpp) 位于人脸推理之前，若有共享读者会复制帧。没有人脸推理时在标注入口检查。每个标注器有独立的三槽 DMA 池，复制已打码的 NV12 像素与最多 50 条可显示的 ROI。临时显示元数据用 `human-123` 和 `human T-123` 区分正式与暂定身份，使用原生无符号 32 位字段。超出范围时仅显示类别。Cairo 生成图层，GLES 同步合成，再把像素写回原帧，保留原时间戳及业务元数据。可用 `AIBOX_TRACK_OVERLAY=cpu` 选择 CPU 标注插件。非跟踪组沿用原始 `qtivoverlay`。
 
 同时配置 `algorithm` 与 `scenes` 的 TXT 相机，由 CNN 进程在最后一级 `qtimetamux` 后、绘制前复制 NV12，经各自的共享内存 socket 交给同一个 Scene 进程。每路接收队列保留最新帧，Scene 轮询各路，按目标频率每秒取一帧，每次向同一个 Image Encoder 提交一帧并等待对应 PTS 的结果。各相机独立维护 ROI、文本向量和取帧状态。`cam-004` 的两个场景复用同一帧的图像向量。[Supervisor](../../tools/rtsp_supervisor.py) · [场景主程序](../../src/siglip_worker/SceneMain.cpp) · [相机分配](system_overview.md)
 
 TimeMux 使用 `max_group_size=6` 切分 CNN 输入，SigLIP2 进程由 supervisor 根据启用了场景的相机生成。TimeMux 的 `canonical_raw` 组 caps 为 1920×1080 NV12、progressive。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
+
+Linux 全帧 PPE1123 使用 `engine=gles` 时，`qtimlvconverter` 直接接收上游 NV12 DMA-BUF，执行缩放和颜色转换。PPE 输入不再分配三槽池、复制像素或创建 Wrapper。RTSP 重连只刷新对应相机的解码器。下游跟踪标注的 DMA 池与 OSNet 请求槽独立保留。
 
 ## 7. 历史快照与运行证据
 

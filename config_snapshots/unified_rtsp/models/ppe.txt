@@ -23,6 +23,7 @@ quant_offset=0
 [preprocess]
 type=yolox1121_letterbox_top_left
 converter=qtimlvconverter
+# GLES uses a dedicated DMA input pool per converter. FastCV remains optional.
 engine=gles
 image_disposition=top-left
 subpixel_layout=reverse

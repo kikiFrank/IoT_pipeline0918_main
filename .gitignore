@@ -5,6 +5,7 @@ plugins/*.so
 plugins/ml_modules/
 runtime_plugins/
 runtime_plugins.bak_pre_phase2/
+runtime_vendor_libs/libfastcvopt.so
 
 # Runtime state
 runtime_registry/

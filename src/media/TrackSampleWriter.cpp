@@ -25,7 +25,8 @@ namespace {
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 constexpr size_t kQueueBytes = 6 * 1024 * 1024;
-constexpr size_t kQueueItems = 32;
+// Seven cameras can close dozens of tracks together. Keep the same RGB byte budget.
+constexpr size_t kQueueItems = 128;
 constexpr uintmax_t kDiskQuota = 64 * 1024 * 1024;
 constexpr uintmax_t kFreeFloor = 256 * 1024 * 1024;
 

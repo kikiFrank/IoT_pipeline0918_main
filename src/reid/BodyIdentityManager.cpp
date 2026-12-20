@@ -143,21 +143,25 @@ float BodyIdentityManager::Score(uint64_t id, const BodyFeature& query) const {
 }
 
 void BodyIdentityManager::Expire(Time now, const std::set<uint64_t>& active) {
-    if (policy_.ttl.count() == 0) return;
     for (auto it = identities_.begin(); it != identities_.end();) {
         if (active.count(it->first)) {
+            // Capacity eviction also needs recency when TTL is disabled.
             it->second.seen = now;
             ++it;
-        } else if (now - it->second.seen >= policy_.ttl) {
+        } else if (!it->second.size) {
+            it = identities_.erase(it);
+            ++empty_reclaimed_count_;
+        } else if (policy_.ttl.count() > 0 && now - it->second.seen >= policy_.ttl) {
             template_count_ -= it->second.size;
             it = identities_.erase(it);
+            ++expired_count_;
         } else {
             ++it;
         }
     }
 }
 
-IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time) const {
+IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time now) const {
     const bool single = o.samples.size() == 1;
     const bool trusted_single = policy_.evidence_policy && single &&
         o.samples.front().quality >= std::max(policy_.single_min_quality, policy_.learn_min_quality);
@@ -169,11 +173,24 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time)
     const auto query = Query(o.samples);
     float best = -1, second = -1;
     uint64_t id = 0;
-    bool conflict = false;
+    uint64_t blocked = 0;
+    float blocked_score = -1, runner = -1;
+    const char* veto = "none";
     for (const auto& [candidate, identity] : identities_) {
+        if (!identity.size || (policy_.ttl.count() && now - identity.seen >= policy_.ttl &&
+                               !o.active.count(candidate))) continue;
         const auto score = Score(identity, query, o.track);
-        if (o.excluded.count(candidate)) {
-            conflict |= score + kScoreEpsilon >= policy_.NewPersonCeiling();
+        const char* cause = o.excluded.count(candidate) ? "coframe" :
+            candidate == o.rejected ? "correction" :
+            o.incompatible.count(candidate) ? "spatial" :
+            o.reserved.count(candidate) ? "reserved" : nullptr;
+        if (cause) {
+            if (score > blocked_score) {
+                runner = blocked_score;
+                blocked = candidate;
+                blocked_score = score;
+                veto = cause;
+            } else runner = std::max(runner, score);
             continue;
         }
         if (score > best) {
@@ -186,32 +203,47 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time)
     }
     const float lead = best - second;
     const bool guarded = id && identities_.at(id).guarded;
-    const float threshold = single || guarded ? std::max(policy_.similarity, policy_.single_match_similarity)
-                                               : policy_.similarity;
+    const float threshold = std::max(o.appearance_floor, single || guarded ?
+        std::max(policy_.similarity, policy_.single_match_similarity) : policy_.similarity);
     const float margin = single || guarded ? std::max(policy_.margin, .04f) : policy_.margin;
     if (id && !(guarded && single) && best + kScoreEpsilon >= threshold && lead + kScoreEpsilon >= margin)
         return {id, IdentityStatus::Matched, best, lead, "clear_match"};
     const bool enough = o.samples.size() >= policy_.pending_samples || o.final ||
         (policy_.evidence_policy && o.samples.size() >= 2 && o.budget_spent);
-    const bool clear_new = enough && !conflict && best + kScoreEpsilon < policy_.NewPersonCeiling();
+    const bool clear_new = enough && std::max(best, blocked_score) + kScoreEpsilon < policy_.NewPersonCeiling();
+    // Blame an exclusion only if removing all vetoes would yield a unique valid match.
+    const bool protected_id = blocked && identities_.at(blocked).guarded;
+    const bool decisive = blocked && !(protected_id && single) &&
+        blocked_score + kScoreEpsilon >= std::max(o.appearance_floor, single || protected_id ?
+            std::max(policy_.similarity, policy_.single_match_similarity) : policy_.similarity) &&
+        blocked_score + kScoreEpsilon >= std::max(best, runner) +
+            (single || protected_id ? std::max(policy_.margin, .04f) : policy_.margin);
+    const auto result = [&](uint64_t person, IdentityStatus status, const char* reason) {
+        return IdentityDecision{person, status, best, lead, reason, id, blocked, blocked_score, veto};
+    };
     // At settlement, an ambiguous match can still have reliable track evidence
     // of its own. Independently seeded IDs start with a stronger reuse gate.
     const bool independent = policy_.evidence_policy && (o.final || o.settle) &&
         o.observed_for >= policy_.independent_min_observed &&
         (o.samples.size() >= 2 || (o.final && trusted_single && o.history_count == 1 && clear_new));
-    if ((clear_new && !single) || independent) {
+    if ((clear_new && !single) || independent || (o.corroborated_views && !single)) {
         const bool room = !policy_.capacity || identities_.size() < policy_.capacity ||
             std::any_of(identities_.begin(), identities_.end(),
                         [&](const auto& item) { return !o.active.count(item.first); });
-        if (room) return {next_id_, IdentityStatus::New, best, lead, single ? "single_at_close" :
-                         clear_new ? "no_reliable_candidate" : conflict ? "new_after_camera_conflict" :
-                         "new_after_ambiguous_match"};
-        return {0, IdentityStatus::Uncertain, best, lead, "gallery_full"};
+        if (!room) return result(0, IdentityStatus::Uncertain, "gallery_full");
+        const auto cause = std::string_view(veto);
+        return result(next_id_, IdentityStatus::New, o.corroborated_views ? "ground_seed" :
+                      single ? "single_at_close" : clear_new ? "no_reliable_candidate" :
+                      decisive && cause == "coframe" ? "new_after_camera_conflict" :
+                      decisive && cause == "spatial" ? "new_after_spatial_conflict" :
+                      decisive && cause == "reserved" ? "new_after_reservation" :
+                      decisive ? "new_after_correction" :
+                      best + kScoreEpsilon < threshold ? "new_below_match_floor" : "new_after_ambiguous_match");
     }
-    const char* reason = conflict ? "same_camera_conflict" :
-        best >= policy_.similarity ? "small_candidate_margin" :
+    const char* reason = decisive ? (std::string_view(veto) == "coframe" ? "same_camera_conflict" : veto) :
+        best >= threshold ? "small_candidate_margin" :
         best >= policy_.NewPersonCeiling() ? "ambiguous_similarity" : "insufficient_evidence";
-    return {0, enough || o.budget_spent ? IdentityStatus::Uncertain : IdentityStatus::Pending, best, lead, reason};
+    return result(0, enough || o.budget_spent ? IdentityStatus::Uncertain : IdentityStatus::Pending, reason);
 }
 
 bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecision& decision, Time now) {
@@ -228,6 +260,7 @@ bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecis
             if (oldest == identities_.end()) return false;
             template_count_ -= oldest->second.size;
             identities_.erase(oldest);
+            ++evicted_count_;
         }
         auto& identity = identities_[next_id_++];
         identity.seen = now;
@@ -238,8 +271,13 @@ bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecis
         return true;
     }
     const auto found = identities_.find(decision.id);
-    if (found == identities_.end()) return false;
-    if (found->second.guarded && o.samples.size() >= 2) found->second.guarded = false;
+    // Fragment continuation can reach Bind without a full Decide search.
+    if (found == identities_.end() || (policy_.ttl.count() > 0 &&
+        now - found->second.seen >= policy_.ttl && !o.active.count(decision.id))) return false;
+    // A confirmed binding is a use, even if learning rejects its templates.
+    found->second.seen = now;
+    if (found->second.guarded && o.samples.size() >= 2 && decision.score >= policy_.similarity)
+        found->second.guarded = false;
     return true;
 }
 
@@ -294,8 +332,8 @@ void BodyIdentityManager::Revoke(uint64_t id, const std::string& track) {
     it->second.size -= source->second.size();
     template_count_ -= source->second.size();
     it->second.sources.erase(source);
-    // Another camera can still have a binding. Keep its ID until normal expiry,
-    // but the empty entry cannot be used to recognize another track.
+    // Expire checks the active bindings across all cameras before reclaiming
+    // the last, now empty, source. There is no template left to match.
 }
 
 }  // namespace aibox::reid

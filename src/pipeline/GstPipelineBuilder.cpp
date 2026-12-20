@@ -1,11 +1,16 @@
 #include "aibox/common/CodecProfile.hpp"
 #include "aibox/pipeline/GstPipelineBuilder.hpp"
+#include "aibox/pipeline/YoloxInput.hpp"
+#include "aibox/pipeline/PpeGlesInput.hpp"
 #include "aibox/face/DetectedFrameView.hpp"
 #include "aibox/media/FaceCropWriter.hpp"
 #include "aibox/pipeline/GstElementHelper.hpp"
 #include "aibox/pipeline/GstLinkHelper.hpp"
 #include "aibox/pipeline/BatchLockstep.hpp"
 #include "../../plugins/aiboxframemeta_common/gstaiboxframemeta.h"
+#ifdef __linux__
+#include "../../plugins/trackidoverlay/overlay_memory.hpp"
+#endif
 #include "aibox/face/face_detection_meta_types.hpp"
 #include "aibox/face/face_result_state_meta_types.hpp"
 #include "aibox/face/face_mask_policy.hpp"
@@ -57,22 +62,27 @@ bool IsPpeStage(const StagePlan& stage) {
          stage.postprocess_module == "yolox-ppe";
 }
 
-Status AttachTrackIdRenderer(GstElement* pipeline, GstElement* overlay,
-                             const std::string& group, GstElement** tail) {
+bool AttachOverlayMemoryProbe(GstElement* first) {
+#ifdef __linux__
+  GstPad* sink = gst_element_get_static_pad(first, "sink");
+  if (!sink) return false;
+  const auto probe = gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER,
+                                       aibox::overlay::PrepareFrame, nullptr, nullptr);
+  gst_object_unref(sink);
+  return probe != 0;
+#else
+  return false;
+#endif
+}
+
+Status ConfigureTrackingOverlay(GstElement* renderer, const std::string& group) {
   std::error_code path_error;
   const auto executable = std::filesystem::read_symlink("/proc/self/exe", path_error);
   if (path_error) return Status::Error("TRACK_ID_RENDERER_PATH_FAILED", path_error.message());
   const auto library = executable.parent_path() / "lib" / "libaibox_trackid_overlay.so";
   if (!std::filesystem::is_regular_file(library, path_error))
     return Status::Error("TRACK_ID_RENDERER_LIBRARY_MISSING", library.string());
-  std::string error;
-  auto* renderer = MakeElement("qtivideotemplate", "track_id_overlay_" + group, &error);
-  if (!renderer) return Status::Error("TRACK_ID_RENDERER_CREATE_FAILED", error);
-  gst_bin_add(GST_BIN(pipeline), renderer);
   g_object_set(renderer, "custom-lib-name", library.c_str(), "custom-params", group.c_str(), nullptr);
-  if (!gst_element_link(overlay, renderer))
-    return Status::Error("TRACK_ID_RENDERER_LINK_FAILED", group);
-  *tail = renderer;
   return Status::Ok();
 }
 
@@ -82,7 +92,9 @@ constexpr gsize kYoloxTensorBytes =
     kYoloxSide * kYoloxSide * kYoloxChannels * sizeof(std::uint16_t);
 
 struct YoloxInputEncoding {
-  std::array<std::uint16_t, 256> codes{};
+  YoloxCodes codes{};
+  YoloxCodes expanded{};
+  bool fastcv_rgb = false;
   bool centered = false;
   bool logged = false;
 };
@@ -152,6 +164,9 @@ GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
 
   auto* values = reinterpret_cast<std::uint16_t*>(map.data);
   const auto padding = encoding.codes[114];
+  const bool expand = encoding.fastcv_rgb &&
+                      video_info.colorimetry.range != GST_VIDEO_COLOR_RANGE_0_255;
+  const auto& codes = expand ? encoding.expanded : encoding.codes;
   const int first_pixel = region.x * kYoloxChannels;
   const int last_pixel = (region.x + region.w) * kYoloxChannels;
   for (int y = 0; y < kYoloxSide; ++y) {
@@ -163,15 +178,15 @@ GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
     }
     std::fill(row, row + first_pixel, padding);
     // Converter U16 represents scaled bytes. The model encodes byte-valued BGR.
-    for (int i = first_pixel; i < last_pixel; ++i)
-      row[i] = encoding.codes[(static_cast<unsigned>(row[i]) + 128U) / 257U];
+    EncodeYoloxRow(row + first_pixel, row + last_pixel, codes, encoding.fastcv_rgb);
     std::fill(row + last_pixel, end, padding);
   }
   gst_buffer_unmap(buffer, &map);
   if (!encoding.logged) {
-    fprintf(stderr, "[YOLOX_INPUT] BGR %s region=%d,%d,%d,%d in 640x640 U16 pad=114 code=%u\n",
+    fprintf(stderr, "[YOLOX_INPUT] BGR %s region=%d,%d,%d,%d in 640x640 U16 pad=114 code=%u engine=%s expand=%d\n",
             encoding.centered ? "centre" : "top-left", region.x, region.y,
-            region.w, region.h, static_cast<unsigned>(padding));
+            region.w, region.h, static_cast<unsigned>(padding),
+            encoding.fastcv_rgb ? "fcv" : "gles", static_cast<int>(expand));
     encoding.logged = true;
   }
   return GST_PAD_PROBE_OK;
@@ -991,7 +1006,7 @@ OnFaceOverlaySinkProbe(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
     }
     for (GstMeta* meta : empty_rois) gst_buffer_remove_meta(buf, meta);
   }
-  LogFaceSyncTriple("qtivoverlay.sink", buf);
+  LogFaceSyncTriple("overlay.sink", buf);
   DiagOverlaySinkTick(ctx->diag_group);  // ctx group, NOT the global
 
   static GType face_api = G_TYPE_INVALID;
@@ -1044,8 +1059,7 @@ OnFaceOverlaySinkProbe(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
   }
   const aibox::face::MaskDecision d = aibox::face::DecideMask(pin);
 
-  // Production path (native-meta, unconditional): qtivoverlay draws the ROI
-  // meta injected by the postprocess plugin. All dynamic overlay properties
+  // Both renderers read native ROI metadata. All dynamic overlay properties
   // (bboxes / strings / masks) were REMOVED: their setters race inside
   // qtivoverlay 1.8.1 when probes run concurrently on several cameras
   // (gdb: SIGSEGV in gst_extract_strings on a metamux push thread, followed
@@ -1644,7 +1658,7 @@ Status GstPipelineBuilder::ValidateFactories(const ExecutionPlan& plan) const {
   // Phase 5 recording elements (only validated if recording is requested)
   if (opts_.enable_mosaic_recording) {
     static const std::vector<std::string> kRecording = {
-      "aiboxstreamdemux", "qtivoverlay", "qtivcomposer",
+      "aiboxstreamdemux", "qtivcomposer",
       "v4l2h264enc", "h264parse", "matroskamux", "filesink"
     };
     for (auto& f : kRecording) {
@@ -1662,7 +1676,7 @@ Status GstPipelineBuilder::ValidateFactories(const ExecutionPlan& plan) const {
       const char* sp = g_getenv("AIBOX_WEBRTC_SPLITTER");
       const bool use_camsplit = (sp && g_strcmp0(sp, "camsplit") == 0);
       static const std::vector<std::string> kWebrtcBase = {
-        "qtivoverlay", "videoscale"
+        "videoscale"
       };
       for (const auto& group : plan.time_mux_group_plans) {
         for (const auto& input : group.stream_inputs) {
@@ -1909,6 +1923,36 @@ Status GstPipelineBuilder::BuildDecodeBranch(
 // ===================================================================
 // LinkQueueToMux
 // ===================================================================
+namespace {
+
+struct TrackingInputCadence {
+  GstClockTime interval;
+  GstClockTime next = GST_CLOCK_TIME_NONE;
+  GstClockTime previous = GST_CLOCK_TIME_NONE;
+};
+
+GstPadProbeReturn ApplyTrackingInputCadence(GstPad*, GstPadProbeInfo* info, gpointer data) {
+  auto& cadence = *static_cast<TrackingInputCadence*>(data);
+  const auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+  if (!buffer) return GST_PAD_PROBE_OK;
+  auto now = GST_BUFFER_PTS(buffer);
+  if (!GST_CLOCK_TIME_IS_VALID(now))
+    now = static_cast<GstClockTime>(g_get_monotonic_time()) * GST_USECOND;
+  const bool backwards = GST_CLOCK_TIME_IS_VALID(cadence.previous) && now < cadence.previous;
+  cadence.previous = now;
+  if (!GST_CLOCK_TIME_IS_VALID(cadence.next) || backwards ||
+      (now > cadence.next && now - cadence.next > cadence.interval)) {
+    cadence.next = now + cadence.interval;
+    return GST_PAD_PROBE_OK;
+  }
+  // Capture clocks and rounded source frame durations can differ by a few ns.
+  if (now < cadence.next && cadence.next - now > GST_MSECOND) return GST_PAD_PROBE_DROP;
+  cadence.next += cadence.interval;
+  return GST_PAD_PROBE_OK;
+}
+
+}  // namespace
+
 Status GstPipelineBuilder::LinkQueueToMux(
     GstElement* queue, GstElement* mux, const StreamInputPlan& input) const {
 
@@ -1925,6 +1969,11 @@ Status GstPipelineBuilder::LinkQueueToMux(
                     GUINT_TO_POINTER(input.mux_slot_id));
 
   GstPad* queue_src = gst_element_get_static_pad(queue, "src");
+  if (const auto fps = TrackingInputFps(input.camera_id); fps != 0) {
+    auto* cadence = new TrackingInputCadence{static_cast<GstClockTime>(GST_SECOND) / fps};
+    gst_pad_add_probe(queue_src, GST_PAD_PROBE_TYPE_BUFFER, ApplyTrackingInputCadence, cadence,
+                      +[](gpointer data) { delete static_cast<TrackingInputCadence*>(data); });
+  }
   GstPadLinkReturn ret = gst_pad_link(queue_src, mux_sink);
   gst_object_unref(queue_src);
   gst_object_unref(mux_sink);  // mux element owns the pad
@@ -2405,7 +2454,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
       }
 
       // Terminal topology:
-      //   last_metamux → qtivoverlay → tee_post
+      //   last_metamux → optional face processing → overlay → tee_post
       //     Branch A: queue → appsink   (events; ROI meta still present)
       //     Branch B: queue → recording demux → compositor (if --record)
       //     Branch C: queue → annotated splitter → per-cam enc → tee_webrtc
@@ -2419,7 +2468,10 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
       GstElement* term_src = last_metamux;
 
       if (need_overlay) {
-        GstElement* overlay = MakeElement("qtivoverlay",
+        // Keep a CPU fallback for diagnostics. The GPU renderer only receives
+        // stable scratch surfaces, never the live decoder or encoder buffer.
+        const bool cpu_overlay = track_people && g_strcmp0(g_getenv("AIBOX_TRACK_OVERLAY"), "cpu") == 0;
+        GstElement* overlay = MakeElement(cpu_overlay ? "qtivideotemplate" : "qtivoverlay",
             "overlay_" + tmux.time_mux_group_id, &err);
         tee_post = MakeElement("tee",
             "tee_post_" + tmux.time_mux_group_id, &err);
@@ -2427,9 +2479,8 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           return {Status::Error("TERMINAL_TEE_FAILED", err),
                   GstPipelineBuildResult{}};
         gst_bin_add_many(GST_BIN(result.pipeline), overlay, tee_post, nullptr);
-        GstElement* overlay_tail = overlay;
-        if (track_people) {
-          Status st = AttachTrackIdRenderer(result.pipeline, overlay, tmux.time_mux_group_id, &overlay_tail);
+        if (cpu_overlay) {
+          Status st = ConfigureTrackingOverlay(overlay, tmux.time_mux_group_id);
           if (!st.ok) {
             gst_object_unref(result.pipeline);
             return {st, GstPipelineBuildResult{}};
@@ -2513,6 +2564,8 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
             gst_bin_add(GST_BIN(result.pipeline), q_face_in);
           gst_bin_add_many(GST_BIN(result.pipeline),
                            faceinfer, q_face_out, nullptr);
+          if (track_people && !AttachOverlayMemoryProbe(faceinfer))
+            return {Status::Error("OVERLAY_MEMORY_PROBE_FAILED", grp), GstPipelineBuildResult{}};
           if (const char* model = g_getenv("AIBOX_ADAFACE_INLINE_MODEL"); model && *model) {
             if (TracksEnabled() && !AttachTrackSignals(faceinfer)) {
               gst_object_unref(result.pipeline);
@@ -2581,6 +2634,9 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           }
         }  // plan.face_plan.enabled
 
+        if (track_people && !plan.face_plan.enabled && !AttachOverlayMemoryProbe(overlay))
+          return {Status::Error("OVERLAY_MEMORY_PROBE_FAILED", tmux.time_mux_group_id),
+                  GstPipelineBuildResult{}};
         const bool blur_faces = plan.face_plan.enabled && plan.face_plan.draw == "blur";
         const bool draw_white_mask = plan.face_plan.draw != "none" && !blur_faces;
         if (draw_white_mask || blur_faces) {
@@ -2590,10 +2646,17 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
                     probe_err + " for " + tmux.time_mux_group_id),
                     GstPipelineBuildResult{}};
         }
+#ifdef __linux__
+        if (track_people && !cpu_overlay) {
+          if (!AttachTrackedGlesOverlay(overlay))
+            return {Status::Error("TRACK_OVERLAY_STAGE_FAILED", tmux.time_mux_group_id),
+                    GstPipelineBuildResult{}};
+        } else
+#endif
         if (serial || blur_faces) {
           auto* sink = gst_element_get_static_pad(overlay, "sink");
           // Keep the same visible ROI set for boxes and the numeric overlay.
-          auto* src = gst_element_get_static_pad(overlay_tail, "src");
+          auto* src = gst_element_get_static_pad(overlay, "src");
           gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_BUFFER, LimitOverlayRois, nullptr, nullptr);
           gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, RestoreSerialOverlayRois, nullptr, nullptr);
           gst_object_unref(sink);
@@ -2635,7 +2698,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           gst_bin_add_many(GST_BIN(result.pipeline), tap_t0, tap_t1, nullptr);
           if (!gst_element_link(term_src, tap_t0) ||
               !gst_element_link(tap_t0, overlay) ||
-              !gst_element_link(overlay_tail, tap_t1) ||
+              !gst_element_link(overlay, tap_t1) ||
               !gst_element_link(tap_t1, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> T0 -> overlay -> T1 -> tee_post " +
@@ -2655,14 +2718,14 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
                     GstPipelineBuildResult{}};
           gst_bin_add(GST_BIN(result.pipeline), oc_el);
           if (!gst_element_link(term_src, overlay) ||
-              !gst_element_link(overlay_tail, oc_el) ||
+              !gst_element_link(overlay, oc_el) ||
               !gst_element_link(oc_el, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> overlay -> overlaycomposition -> "
                                   "tee_post " + tmux.time_mux_group_id),
                     GstPipelineBuildResult{}};
         } else if (!gst_element_link(term_src, overlay) ||
-                   !gst_element_link(overlay_tail, tee_post))
+                   !gst_element_link(overlay, tee_post))
           return {Status::Error("LINK_FAILED",
                                 "metamux -> overlay -> tee_post " +
                                 tmux.time_mux_group_id),
@@ -2879,8 +2942,12 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
   if (!SetEnumPropertyByNick(conv, "image-disposition",
                              stage.image_disposition.c_str(), &err))
     return Status::Error("CONV_DISPOSITION_FAILED", err);
+  // On the 165 FastCV backend "reverse" swaps NV12 chroma rather than
+  // R and B. Request RGB and restore the model's BGR contract in the probe.
+  const bool fastcv_ppe = stage.postprocess_module == "yolox-ppe-gesture1121" &&
+                          stage.converter_engine == "fcv";
   if (!SetEnumPropertyByNick(conv, "subpixel-layout",
-                             stage.subpixel_layout.c_str(), &err))
+                             fastcv_ppe ? "regular" : stage.subpixel_layout.c_str(), &err))
     return Status::Error("CONV_LAYOUT_FAILED", err);
 
   if (stage.roi_expand_ratio > 0.0) {
@@ -3034,21 +3101,23 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
       input.channels != kYoloxChannels || input.dtype != TensorDataType::kUInt16 ||
       stage.converter_output_tensor_type != TensorDataType::kUInt16 ||
       stage.image_disposition != disposition || stage.subpixel_layout != "reverse" ||
-      stage.converter_engine != "gles" || !stage.converter_mean.empty() ||
+      (!fastcv_ppe && stage.converter_engine != "gles") || !stage.converter_mean.empty() ||
       !stage.converter_sigma.empty() || !std::isfinite(input.quant_scale) ||
       input.quant_scale <= 0.0 || input.quant_offset != 0) {
     return Status::Error("YOLOX_INPUT_CONFIG",
-        std::string("requires full-frame BGR U16 GLES, positive input scale with zero offset and disposition ") +
+        std::string("requires full-frame BGR U16 GLES (or FastCV for PPE1121), positive input scale with zero offset and disposition ") +
         disposition);
   }
   GstPad* src = gst_element_get_static_pad(conv, "src");
   if (!src) return Status::Error("YOLOX1121_INPUT_PAD", "missing converter src pad");
   auto encoding = std::make_unique<YoloxInputEncoding>();
   encoding->centered = centered;
+  encoding->fastcv_rgb = fastcv_ppe;
   for (size_t pixel = 0; pixel < encoding->codes.size(); ++pixel) {
     const double code = std::round(static_cast<double>(pixel) / input.quant_scale);
     encoding->codes[pixel] = static_cast<std::uint16_t>(std::clamp(code, 0.0, 65535.0));
   }
+  if (fastcv_ppe) encoding->expanded = ExpandYoloxRange(encoding->codes);
   gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, EncodeYoloxByteBgrTensor,
       encoding.release(), [](gpointer context) { delete static_cast<YoloxInputEncoding*>(context); });
   gst_object_unref(src);

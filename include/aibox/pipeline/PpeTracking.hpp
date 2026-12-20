@@ -3,6 +3,7 @@
 #include <gst/gst.h>
 
 #include <cstdint>
+#include <optional>
 #include <functional>
 #include <string>
 #include <vector>
@@ -27,10 +28,17 @@ inline guint64 DisplayPersonId(const GstStructure* tracking) {
   return person;
 }
 
+struct PpeTrackedHead {
+  uint32_t x, y, width, height;
+  float confidence;
+};
+
 struct PpeTrackedPerson {
   uint32_t track_id;
   uint32_t x, y, width, height;  // Pixels in this frame, before tracker smoothing.
   float confidence;              // [0, 1]
+  std::optional<PpeTrackedHead> head;
+  bool foot_occluded = false;
 };
 
 // Runs synchronously on the streaming thread before OSNet. A frame with no

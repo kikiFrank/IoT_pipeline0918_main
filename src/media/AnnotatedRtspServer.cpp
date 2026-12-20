@@ -12,6 +12,10 @@
 #include <gst/rtsp-server/rtsp-server.h>
 #include <gst/video/video-event.h>
 
+#include "aibox/media/KeyframePolicy.hpp"
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -35,23 +39,39 @@ struct KeyframeSource {
       : upstream(GST_PAD(gst_object_ref(pad))), cam(std::move(camera)), h265(hevc) {}
   ~KeyframeSource() { gst_object_unref(upstream); }
 
-  void Request(gint64 now) {
+  using Reason = KeyframePolicy::Reason;
+  void Queue(Reason why) {
+    std::lock_guard<std::mutex> lock(mu);
+    policy.Queue(why);
+  }
+  void Observe() {
+    std::lock_guard<std::mutex> lock(mu);
+    policy.Observe(g_get_monotonic_time());
+  }
+  void Tick(bool reading) {
+    const auto now = g_get_monotonic_time();
+    Reason why;
     {
       std::lock_guard<std::mutex> lock(mu);
-      if (last_request && now - last_request < G_USEC_PER_SEC) return;
-      last_request = now;
+      why = policy.Take(now, reading);
     }
+    if (why == Reason::None) return;
     const gboolean accepted = gst_pad_send_event(upstream,
-        gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
-    fprintf(stderr, "[annotated-rtsp] %s keyframe request accepted=%d at_us=%" G_GINT64_FORMAT "\n",
-            cam.c_str(), accepted, now);
+        gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, ++sequence));
+    if (why != Reason::Interval || !accepted) {
+      const char* reason = why == Reason::Connected ? "connected" : why == Reason::Pli ?
+          "pli" : why == Reason::Join ? "join" : "interval";
+      fprintf(stderr, "[annotated-rtsp] %s keyframe request accepted=%d reason=%s at_us=%" G_GINT64_FORMAT "\n",
+              cam.c_str(), accepted, reason, now);
+    }
   }
 
   GstPad* upstream;
   std::string cam;
   bool h265;
   std::mutex mu;
-  gint64 last_request = 0;
+  KeyframePolicy policy;
+  guint sequence = 0;
 };
 
 struct ClientRecovery {
@@ -88,7 +108,7 @@ GstPadProbeReturn RecoverClient(GstPad*, GstPadProbeInfo* info, gpointer user) {
   if (!client.waiting_since) client.waiting_since = now;
   if (!IsRandomAccess(buffer, client.source->h265)) {
     ++client.skipped;
-    client.source->Request(now);
+    client.source->Queue(KeyframePolicy::Reason::Join);
     return GST_PAD_PROBE_DROP;
   }
   buffer = gst_buffer_make_writable(buffer);
@@ -209,6 +229,7 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
   if (!sample) return GST_FLOW_ERROR;
   GstBuffer* buf = gst_sample_get_buffer(sample);
   if (buf) {
+    if (IsRandomAccess(buf, feed->keyframes->h265)) feed->keyframes->Observe();
     // Prepare (under the lock) then push (outside the lock, CP.22).
     std::vector<std::pair<GstElement*, GstBuffer*>> pushes;  // (owned ref, owned buf)
     {
@@ -265,6 +286,49 @@ struct AnnotatedRtspServer::Impl {
   GstRTSPServer* server           = nullptr;  // owned ref
   guint          server_source_id = 0;        // gst_rtsp_server_attach() id
   std::unordered_map<std::string, std::unique_ptr<CameraFeed>> feeds;
+
+  int feedback_fd = -1;
+  guint timer = 0;
+
+  // Same main context as the RTSP server. Never block a streaming pad on I/O.
+  void StartFeedback() {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(18556);
+    feedback_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (feedback_fd < 0 || bind(feedback_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) {
+      if (feedback_fd >= 0) close(feedback_fd);
+      feedback_fd = -1;
+      fprintf(stderr, "[annotated-rtsp] feedback unavailable; using timed IDR only\n");
+    }
+    timer = g_timeout_add(40, [](gpointer data) -> gboolean {
+      static_cast<Impl*>(data)->Tick();
+      return G_SOURCE_CONTINUE;
+    }, this);
+  }
+
+  void Tick() {
+    for (int i = 0; feedback_fd >= 0 && i < 64; ++i) {
+      char packet[128];
+      const auto n = recv(feedback_fd, packet, sizeof(packet), MSG_TRUNC);
+      if (n < 0) break;
+      if (n < 2 || n > static_cast<ssize_t>(sizeof(packet)) ||
+          (packet[0] != 'C' && packet[0] != 'P')) continue;
+      auto it = feeds.find(std::string(packet + 1, n - 1));
+      if (it != feeds.end()) it->second->keyframes->Queue(
+          packet[0] == 'C' ? KeyframePolicy::Reason::Connected : KeyframePolicy::Reason::Pli);
+    }
+    for (auto& entry : feeds) {
+      auto& feed = *entry.second;
+      bool reading;
+      {
+        std::lock_guard<std::mutex> lock(feed.mu);
+        reading = !feed.live_appsrcs.empty();
+      }
+      feed.keyframes->Tick(reading);
+    }
+  }
 };
 
 AnnotatedRtspServer::AnnotatedRtspServer() : impl_(std::make_unique<Impl>()) {}
@@ -422,6 +486,7 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
     return pipeline::Status::Error("ARTSP_ATTACH_FAILED",
                                    "gst_rtsp_server_attach returned 0");
   }
+  self.StartFeedback();
   self.running = true;
   fprintf(stderr,
           "[annotated-rtsp] server up: %zu camera(s) on rtsp://%s:%s%s<camera_id>\n",
@@ -435,6 +500,10 @@ void AnnotatedRtspServer::Stop() {
   Impl& self = *impl_;
   if (!self.running && !self.server && self.feeds.empty()) return;
 
+  if (self.timer) g_source_remove(self.timer);
+  self.timer = 0;
+  if (self.feedback_fd >= 0) close(self.feedback_fd);
+  self.feedback_fd = -1;
   // 1) Stop serving: close live clients, unpublish mount points, detach the
   //    server sources from the GMainContext, then drop the last server ref.
   if (self.server) {

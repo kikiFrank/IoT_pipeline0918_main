@@ -28,6 +28,7 @@
  */
 
 #include "BYTETracker.h"
+#include <cmath>
 
 
 BYTETracker::BYTETracker(const ByteTrackerConfig &config)
@@ -153,15 +154,37 @@ vector<STrack> BYTETracker::update(const vector<ByteTrackerObject>& objects)
     uint32_t dist_size = 0, dist_size_size = 0;
     dists = iou_distance(strack_pool, detections, dist_size, dist_size_size);
 
-    // 1. find ambiguous detections which are close to more than one tracks
-    // 2. find ambiguous tracks which are close to more than one detections
-
-    // recompute distance without ambiguous detections
-    dists = iou_distance(strack_pool, detections, dist_size, dist_size_size);
+    // Only change the assignment cost where multiple tracks compete. A stale
+    // prediction should not take a nearby walker's detection just because it
+    // overlaps marginally more. Keep original IoUs for the track updates.
+    auto costs = dists;
+    for (size_t j = 0; j < detections.size(); ++j) {
+        unsigned possible = 0;
+        bool live = false;
+        for (size_t i = 0; i < strack_pool.size(); ++i) {
+            if (dists[i][j] >= match_thresh) continue;
+            ++possible;
+            live |= strack_pool[i]->state == TrackState::Tracked && dists[i][j] <= .55f;
+        }
+        if (possible < 2) continue;
+        const auto& box = detections[j]->tlwh;
+        for (size_t i = 0; i < strack_pool.size(); ++i) {
+            if (dists[i][j] >= match_thresh) continue;
+            const auto& track = *strack_pool[i];
+            const float height = std::max(box[3], track.smoothed_wh[1]);
+            if (height <= 0) continue;
+            // Use smoothed stature and predicted foot position as depth cues.
+            const float scale_error = std::abs(box[3] - track.smoothed_wh[1]) / height;
+            const float foot_error = std::abs(box[1] + box[3] - track.tlbr[3]) / height;
+            costs[i][j] += .35f * scale_error + .25f * foot_error;
+            if (live && track.state == TrackState::Lost)
+                costs[i][j] += std::min(.20f, .04f * (frame_id - track.frame_id));
+        }
+    }
 
     vector<vector<uint32_t> > matches;
     vector<uint32_t> u_track, u_detection;
-    linear_assignment(dists, dist_size, dist_size_size, match_thresh, matches, u_track, u_detection);
+    linear_assignment(costs, dist_size, dist_size_size, match_thresh, matches, u_track, u_detection);
 
     for (size_t i = 0; i < matches.size(); i++) {
         STrack *track = strack_pool[matches[i][0]];

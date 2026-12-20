@@ -280,10 +280,10 @@ int STrack::end_frame() {
 
 void STrack::multi_predict(vector<STrack*> &stracks, byte_kalman::KalmanFilter &kalman_filter) {
     for (int i = 0; i < stracks.size(); i++) {
-        /*if (stracks[i]->state != TrackState::Tracked)
-        {
+        // A partial box just before occlusion must not keep shrinking or
+        // growing the predicted person through every missed detection.
+        if (stracks[i]->state == TrackState::Lost)
             stracks[i]->mean[7] = 0;
-        }*/
         kalman_filter.predict(stracks[i]->mean, stracks[i]->covariance);
     }
 }

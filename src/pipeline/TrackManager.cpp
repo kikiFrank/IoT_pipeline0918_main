@@ -3,8 +3,10 @@
 #include "aibox/adapter/NatsAdapter.hpp"
 #include "aibox/detection/CaptureTimestampTracker.hpp"
 #include "aibox/media/TrackSampleWriter.hpp"
+#include "aibox/reid/GroundAssociation.hpp"
 
 #include <atomic>
+#include <optional>
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +38,18 @@ using Time = Clock::time_point;
 using namespace std::chrono_literals;
 constexpr size_t kTrackLimit = 128;
 constexpr size_t kCropBytes = 112 * 112 * 3;
+constexpr size_t kTrackPayloadLimit = 120 * 1024;
+constexpr unsigned kPersonMissLimit = 34;
+constexpr unsigned kBodyFrameInterval = 10;
+constexpr auto kFaceAbsence = 3s;
+constexpr double kMinBodyQuality = .55;
+constexpr double kMinFaceQuality = .65;
+constexpr unsigned kPendingBodySamples = 4;
+constexpr size_t kCrowdedTracks = 10;
+
+uint64_t UnixMillis() {
+  return static_cast<uint64_t>(g_get_real_time() / 1000);
+}
 
 std::string Owned(gchar* s) {
   std::unique_ptr<gchar, decltype(&g_free)> free(s, g_free);
@@ -63,16 +77,35 @@ struct Frame {
   uint64_t id = 0, ms = 0;
   guint w = 0, h = 0;
   GstClockTime pts = GST_CLOCK_TIME_NONE;
+  uint64_t monotonic_ms = 0;
 };
 
 struct Sample {
   Frame frame;
   guint selected = 0;
   std::vector<Person> people;
+  bool face_only = false;
 };
+
+using Point = std::array<double, 2>;
+
+bool BottomTruncated(const Person& box, guint height) {
+  return double(box.y) + box.height >= .95 * height;
+}
+
+bool FullBody(const Person& box, guint height) {
+  return box.width && box.height >= 1.5 * box.width && !BottomTruncated(box, height);
+}
+
+std::optional<Point> Foot(const Person& box, guint height) {
+  if (!FullBody(box, height) || box.foot_occluded) return {};
+  return Point{box.x + .5 * box.width, double(box.y) + box.height};
+}
 
 struct Face {
   Frame frame;
+  std::optional<Person> person_box;
+  std::optional<Point> foot;
   double quality, score, x1, y1, x2, y2;
   double geometry = 0;
   Feature vector;
@@ -82,6 +115,10 @@ struct Face {
 struct Body {
   Feature vector;
   Frame frame;
+  Person box{};
+  std::optional<Point> foot;
+  double quality = 0;
+  uint64_t index = 0;
 };
 
 struct Track {
@@ -95,19 +132,46 @@ struct Track {
   double body_overlap = 0;
   Person body_box{};
   reid::BodySamples quality_samples;
+  reid::GroundPath ground;
   std::shared_ptr<media::TrackSample> best_body;
   uint64_t person = 0, temporary = 0;
   reid::IdentityDecision decision;
   unsigned awaiting_quality = 0;
   bool appearance_changed = false;
+  uint64_t review_frame = 0;
   bool timeout_checked = false;
+  bool age_checked = false;
+  bool ground_paused = false;
+  Time last_ground_review{};
+  reid::GroundReview ground_review;
+  std::optional<Feature> confirmed_view;
   std::set<uint64_t> excluded_persons;
+  // The local evidence graph is independent of the bounded uplink UUID list.
+  uint64_t serial = 0;
+  std::set<uint64_t> simultaneous;
+  Person first_box{};
+  std::set<uint64_t> spatial_veto;
+  Time spatial_at{};
   uint64_t first = 0;
   unsigned hits = 0;
   bool started = false, dirty = false;
   std::deque<std::shared_ptr<const Body>> samples;
-  std::shared_ptr<Face> best;
+  std::shared_ptr<const Face> best;
+  // Metadata for the external contract is independent of the local gallery.
+  uint64_t first_capture_ms = 0, last_body_attempt_frame = 0, previous_attempt_frame = 0;
+  uint64_t next_body_index = 0, next_face_index = 0, last_face_capture_ms = 0;
+  unsigned misses = 0;
+  std::optional<Point> foot, body_foot;
+  std::optional<double> speed;
+  std::deque<std::string> covisible;
+  std::deque<std::shared_ptr<const Body>> body_uplink;
+  std::optional<uint64_t> best_face_index;
+  std::shared_ptr<const Face> last_face_box;
+  std::deque<std::pair<uint64_t, std::shared_ptr<const Face>>> face_uplink;
 };
+
+// Face-only tracks use the same lifecycle data and their own UUID.
+using FaceTrack = Track;
 
 struct Camera {
   std::string session = Owned(g_uuid_string_random());
@@ -117,12 +181,20 @@ struct Camera {
   std::deque<Sample> history;
   Time last_report{}, last_body{}, last_face{};
   bool face = false, body = false;
+  uint64_t processed_frames = 0;
+  uint64_t ground_resume_ms = 0;
+  std::map<std::string, FaceTrack> face_tracks;
+  bool occupancy_only = false;
+  std::optional<bool> occupied;
+  Time last_frame_at{};
+  bool input_stale = false;
 };
 
 struct ClosingTrack {
   Track track;
   std::string camera, session;
   std::set<uint64_t> excluded;
+  bool pending_peer = false;
 };
 
 struct BodyJob {
@@ -134,11 +206,16 @@ struct BodyJob {
   double overlap = 0;
   std::shared_ptr<const media::SampleImage> image;
   Time queued = Clock::now();
+  bool ground_only = false;
+  std::optional<Point> foot;
 };
 
 struct Visit {
   uint64_t person = 0;
-  Time first{}, last{};
+  Time last{};
+  Person box{};
+  std::shared_ptr<const Body> sample;
+  std::string session;
 };
 
 struct Timing {
@@ -183,6 +260,13 @@ struct Observation {
   Person box;
   const char* event;
   std::shared_ptr<const Body> body;
+  uint64_t first_capture_ms = 0, last_capture_ms = 0;
+  std::optional<Point> foot;
+  std::optional<double> speed;
+  std::vector<std::string> covisible;
+  std::shared_ptr<const Face> face;
+  uint64_t face_index = 0;
+  bool face_only = false, best_jpeg = false;
 };
 
 struct Message {
@@ -203,14 +287,23 @@ bool Unit(Feature& vector) {
   return true;
 }
 
-void Vector(std::ostream& out, const Feature& vector) {
+double WireHalf(float value) {
+  if (value == 0) return 0;
+  int exponent = 0;
+  std::frexp(value, &exponent);
+  const auto scale = std::max(exponent - 11, -24);
+  return std::ldexp(std::nearbyint(std::ldexp(double(value), -scale)), scale);
+}
+
+void Vector(std::ostream& out, const Feature& vector, bool half = false) {
   out << '[';
-  for (size_t i = 0; i < vector.size(); ++i) out << (i ? "," : "") << vector[i];
+  for (size_t i = 0; i < vector.size(); ++i)
+    out << (i ? "," : "") << (half ? WireHalf(vector[i]) : vector[i]);
   out << ']';
 }
 
 // JPEG encoding runs on the publisher, never on the streaming or QNN thread.
-std::string Jpeg(const Face& face) {
+std::string Jpeg(const Face& face, int quality = 92, size_t limit = 0) {
   jpeg_compress_struct jpeg{};
   jpeg_error_mgr error{};
   jpeg.err = jpeg_std_error(&error);
@@ -222,7 +315,7 @@ std::string Jpeg(const Face& face) {
   jpeg.input_components = 3;
   jpeg.in_color_space = JCS_RGB;
   jpeg_set_defaults(&jpeg);
-  jpeg_set_quality(&jpeg, 92, TRUE);
+  jpeg_set_quality(&jpeg, quality, TRUE);
   jpeg_start_compress(&jpeg, TRUE);
   JSAMPLE row[112 * 3];
   while (jpeg.next_scanline < 112) {
@@ -237,9 +330,124 @@ std::string Jpeg(const Face& face) {
   }
   jpeg_finish_compress(&jpeg);
   jpeg_destroy_compress(&jpeg);
-  auto result = Owned(g_base64_encode(encoded, length));
+  auto result = !limit || length <= limit ? Owned(g_base64_encode(encoded, length)) : std::string{};
   std::free(encoded);
   return result;
+}
+
+void Box(std::ostream& out, const Person& p) {
+  out << '[' << p.x << ',' << p.y << ',' << p.x + p.width << ',' << p.y + p.height << ']';
+}
+
+void WritePoint(std::ostream& out, const std::optional<Point>& point) {
+  if (point) out << '[' << (*point)[0] << ',' << (*point)[1] << ']';
+  else out << "null";
+}
+
+void WriteStrings(std::ostream& out, const std::vector<std::string>& strings) {
+  out << '[';
+  bool comma = false;
+  for (const auto& value : strings) {
+    if (comma) out << ',';
+    comma = true;
+    out << Quote(value);
+  }
+  out << ']';
+}
+
+std::string EncodeWireRow(const Observation& row, guint height) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(15) << "{\"type\":\"" << (row.face_only ? "face" : "person")
+      << "\",\"id\":" << Quote(row.id) << ",\"event\":" << Quote(row.event);
+  if (row.face_only) {
+    out << ",\"bbox\":null,\"bbox_center\":null,\"confidence\":null";
+  } else {
+    out << ",\"bbox\":";
+    Box(out, row.box);
+    out << ",\"bbox_center\":[" << row.box.x + .5 * row.box.width
+        << ',' << row.box.y + .5 * row.box.height << "],\"confidence\":"
+        << std::clamp(row.box.confidence, 0.f, 1.f);
+  }
+  out << ",\"foot_point\":";
+  WritePoint(out, row.foot);
+  out << ",\"foot_point_valid\":" << (row.foot ? "true" : "false")
+      << ",\"is_truncated\":" << (!row.face_only && BottomTruncated(row.box, height) ? "true" : "false")
+      << ",\"speed\":";
+  if (row.speed) out << *row.speed;
+  else out << "null";
+  if (const auto& head = row.box.head; !row.face_only && head) {
+    out << ",\"head_bbox\":[" << head->x << ',' << head->y << ',' << head->x + head->width
+        << ',' << head->y + head->height << "],\"head_confidence\":" << head->confidence;
+  } else {
+    out << ",\"head_bbox\":null,\"head_confidence\":null";
+  }
+  out << ",\"first_seen_ms\":" << row.first_capture_ms
+      << ",\"last_seen_ms\":" << row.last_capture_ms
+      << ",\"track_age_ms\":" << (row.last_capture_ms - row.first_capture_ms)
+      << ",\"covisible_track_ids\":";
+  WriteStrings(out, row.covisible);
+  if (row.body) {
+    const auto& b = *row.body;
+    out << ",\"embedding_model\":\"osnet_x1_0_market1501_w8a16.v1:rgb256x128.v1\""
+        << ",\"embedding_quality\":" << b.quality << ",\"embedding_captured_at_ms\":" << b.frame.ms
+        << ",\"embedding_frame_id\":" << b.frame.id << ",\"sample_index\":" << b.index
+        << ",\"embedding_person_bbox\":";
+    Box(out, b.box);
+    out << ",\"embedding_foot_point\":";
+    WritePoint(out, b.foot);
+    out << ",\"embedding\":";
+    Vector(out, b.vector, true);
+  }
+  if (row.face) {
+    const auto& a = *row.face;
+    out << ",\"face\":{\"model_key\":\"adaface_ir50_w8a16.v1:5pt112_bgr.v2\""
+        << ",\"sample_index\":" << row.face_index << ",\"quality\":" << a.quality
+        << ",\"captured_at_ms\":" << a.frame.ms << ",\"frame_id\":" << a.frame.id
+        << ",\"face_bbox\":[" << a.x1 << ',' << a.y1 << ',' << a.x2 << ',' << a.y2
+        << "],\"face_height_px\":" << a.y2 - a.y1 << ",\"person_bbox\":";
+    if (a.person_box) Box(out, *a.person_box);
+    else out << "null";
+    out << ",\"foot_point\":";
+    WritePoint(out, a.foot);
+    out << ",\"embedding\":";
+    Vector(out, a.vector, true);
+    if (row.best_jpeg) {
+      for (int quality : {92, 82, 68, 50}) {
+        const auto jpeg = Jpeg(a, quality, 16384);
+        if (jpeg.empty()) continue;
+        out << ",\"crop_jpeg\":" << Quote(jpeg);
+        break;
+      }
+    }
+    out << '}';
+  }
+  return out.str() + '}';
+}
+
+std::vector<std::string> EncodeWire(const Message& m) {
+  const auto& f = m.frame;
+  const auto envelope = "{\"camera_id\":" + Quote(m.camera) + ",\"schema_version\":1,\"session_id\":" +
+      Quote(m.session) + ",\"timestamp_ms\":" + std::to_string(f.ms);
+  if (m.rows.empty()) return {envelope + ",\"event\":\"session_end\",\"objects\":[]}"};
+  const auto prefix = envelope + ",\"frame_id\":" + std::to_string(f.id) +
+      ",\"frame_width\":" + std::to_string(f.w) + ",\"frame_height\":" + std::to_string(f.h) +
+      ",\"objects\":[";
+  std::vector<std::string> packets;
+  std::string packet = prefix;
+  for (const auto& row : m.rows) {
+    const auto encoded = EncodeWireRow(row, f.h);
+    if (prefix.size() + encoded.size() + 2 > kTrackPayloadLimit) continue;
+    const auto separator = packet.size() != prefix.size() ? 1u : 0u;
+    if (packet.size() + separator + encoded.size() + 2 > kTrackPayloadLimit) {
+      packets.push_back(packet + "]}");
+      packet = prefix;
+    }
+    if (packet.size() != prefix.size()) packet += ',';
+    packet += encoded;
+  }
+  if (packet.size() != prefix.size()) packets.push_back(packet + "]}");
+  return packets;
 }
 
 std::string Encode(const Message& m) {
@@ -302,14 +510,16 @@ std::string Encode(const Message& m) {
 class Manager {
  public:
   Manager(adapter::NatsAdapter& bus, std::string media_dir) : bus_(bus) {
-    if (LocalTrackSamplesEnabled()) {
+    if (local_) {
+      std::fprintf(stderr, "[GROUND_REID] cameras=%zu sync_ms=%u radius_m=%.2f min_cosine=%.2f\n",
+          ground_models_.size(), ground_policy_.sync_ms, ground_policy_.radius_m, ground_policy_.min_cosine);
       if (media_dir.empty()) {
         std::fprintf(stderr, "[TRACK_SAMPLE] local output suppressed: no media directory\n");
       } else {
         writer_ = std::make_unique<media::TrackSampleWriter>(std::move(media_dir));
       }
-      identity_worker_ = std::thread(&Manager::ProcessBodies, this);
     }
+    if (local_ || wire_) identity_worker_ = std::thread(&Manager::ProcessBodies, this);
     try {
       worker_ = std::thread(&Manager::Publish, this);
     } catch (...) {
@@ -363,24 +573,56 @@ class Manager {
     if (stopped_ || !frame.w || !frame.h || !frame.ms) return;
     auto& c = cameras_[name];
     if (c.epoch && (epoch != c.epoch || frame.id < c.frame.id ||
-                    frame.w != c.frame.w || frame.h != c.frame.h)) {
+                    frame.w != c.frame.w || frame.h != c.frame.h || (wire_ && (c.input_stale || frame.ms < c.frame.ms)))) {
       Close(name, c);
       c = Camera{};
     }
     if (c.epoch && c.frame.id == frame.id) return;
+    const auto model = ground_models_.find(name);
+    if (local_ && model != ground_models_.end() && c.frame.monotonic_ms &&
+        c.frame.pts != GST_CLOCK_TIME_NONE && frame.pts != GST_CLOCK_TIME_NONE &&
+        reid::GroundTimeGap(c.frame.monotonic_ms, frame.monotonic_ms,
+                            c.frame.pts / GST_MSECOND, frame.pts / GST_MSECOND, ground_policy_.sync_ms)) {
+      if (frame.monotonic_ms >= c.ground_resume_ms)
+        std::fprintf(stderr, "[GROUND_PAUSE] camera=%s frame=%llu reason=time_gap\n",
+                     name.c_str(), static_cast<unsigned long long>(frame.id));
+      c.ground_resume_ms = frame.monotonic_ms + 1200;
+      for (auto& [key, track] : c.tracks) {
+        track.ground.clear();
+        track.ground_review = {};
+        track.spatial_veto.clear();
+        track.ground_paused = true;
+      }
+    }
     c.epoch = epoch;
     c.face = faces_.count(name);
     c.body = bodies_allowed_.count(name);
     c.frame = frame;
+    c.last_frame_at = Clock::now();
+    ++c.processed_frames;
     ++frames_;
     const auto now = Clock::now();
-    Expire(name, c, now);
-    if (c.face || (local_ && c.body)) {
+    if (wire_) {
+      if (c.processed_frames == 1) runtime_dirty_ = true;
+      c.occupancy_only = occupancy_cameras_.count(name);
+      if (c.occupancy_only) {
+        const bool occupied = !people.empty();
+        runtime_dirty_ = runtime_dirty_ || c.occupied != occupied;
+        c.occupied = occupied;
+      }
+      if (c.occupancy_only) return;
+    } else {
+      Expire(name, c, now);
+    }
+    if (c.face || ((local_ || wire_) && c.body)) {
       c.history.push_back({frame, 0, people});
       if (c.history.size() > metadata_history_) c.history.pop_front();
     }
     Message m{name, c.session, frame, c.face};
-    const bool update = now - c.last_report >= 330ms;
+    const auto cadence = !wire_ ? 330ms : people.size() >= kCrowdedTracks ? 200ms : 500ms;
+    const auto tolerance = wire_ ? 5ms : 0ms;
+    const bool update = now - c.last_report + tolerance >= cadence;
+    if (wire_) CountMisses(name, c, people);
     size_t vectors = 0;
     for (const auto& p : people) {
       if (!p.track_id || !p.width || !p.height || !std::isfinite(p.confidence)) continue;
@@ -389,25 +631,79 @@ class Manager {
       if (t.hits && t.frame.id == frame.id) continue;
       if (!t.hits) {
         t.first = frame.id;
+        t.serial = next_serial_++;
+        t.first_box = p;
         t.first_seen = now;
+        t.first_capture_ms = frame.ms;
+      } else if (t.person && model != ground_models_.end() && frame.w == 1920 && frame.h == 1080 &&
+                 !t.review_frame && frame.monotonic_ms > t.frame.monotonic_ms) {
+        // A tracker can keep its number across an occlusion while switching subjects.
+        // Pause propagation until fresh embeddings verify the new box.
+        const double height = std::max(t.box.height, p.height);
+        const double shift = std::hypot((p.x + .5*p.width) - (t.box.x + .5*t.box.width),
+                                        (p.y + .5*p.height) - (t.box.y + .5*t.box.height));
+        if ((std::min(t.box.height, p.height) < .64*height && shift > .22*height) ||
+            (shift > .34*height && (frame.monotonic_ms - t.frame.monotonic_ms >= 250 || shift > .55*height))) {
+          t.review_frame = frame.id;
+          t.ground_review = {};
+          t.appearance_changed = true;
+          t.ground.clear();
+        }
+      }
+      if (wire_) {
+        RememberFoot(t, p, frame);
+        t.misses = 0;
       }
       t.box = p;
       t.frame = frame;
       t.seen = now;
       ++t.hits;
-      if (t.hits < confirm_observations_) continue;
+      t.ground_paused = frame.monotonic_ms < c.ground_resume_ms;
+      if (model != ground_models_.end() && !t.ground_paused) {
+        if (!t.ground.empty() && (frame.monotonic_ms <= t.ground.back().time_ms ||
+                                 frame.monotonic_ms - t.ground.back().time_ms > 500)) t.ground.clear();
+        if (frame.w == 1920 && frame.h == 1080 && !p.foot_occluded && p.y + p.height < .98 * frame.h &&
+            p.height >= min_body_height_ && p.confidence >= min_body_confidence_) {
+          if (auto pt = reid::ProjectFoot(model->second, frame.monotonic_ms, p.x + .5*p.width, p.y + p.height)) {
+            t.ground.push_back(*pt);
+            if (t.ground.size() > 14) t.ground.pop_front();
+          }
+        }
+      }
+      if (!wire_ && t.hits < confirm_observations_) continue;
       const bool timed_out = now - t.first_seen >= pending_timeout_;
-      const bool classify = !t.started || (timed_out &&
+      // Two agreeing samples can arrive before the minimum observation age.
+      // Re-evaluate once at that age instead of waiting for the next slow T refresh.
+      const bool settlement_due = gallery_policy_.evidence_policy && !t.person &&
+          !t.timeout_checked && !t.ground.empty() && !t.age_checked &&
+          now - t.first_seen >= gallery_policy_.independent_min_observed &&
+          t.quality_samples.History().size() >= 2;
+      const bool classify = !t.started || settlement_due || (timed_out &&
           (gallery_policy_.evidence_policy ? !t.timeout_checked :
                                            t.decision.status == reid::IdentityStatus::Pending));
       if (local_ && classify && !t.awaiting_quality && !t.quality_samples.History().empty() &&
           !t.person && body_jobs_.size() < kBodyQueue) {
+        if (settlement_due) t.age_checked = true;
         body_jobs_.push_back({name, c.session, t.id, p.track_id, t.frame, t.box, {}, 0, {}});
         ++t.awaiting_quality;
         body_peak_ = std::max(body_peak_, body_jobs_.size());
         wake_identity_.notify_one();
+      } else if (local_ && t.started && (!t.person || CanReview(t)) &&
+                 !t.awaiting_quality && t.ground.size() >= 4 &&
+                 !t.quality_samples.History().empty() && t.ground.back().time_ms == frame.monotonic_ms &&
+                 now - t.last_ground_review >= (t.person ? 750ms : 500ms) && body_jobs_.size() < kBodyQueue / 3) {
+        // A neighbouring camera may have bound this walker since our last OSNet sample.
+        // Do not submit another inference or repeat a full gallery search on a miss.
+        const auto last = t.quality_samples.History().back().timestamp_ms;
+        if (frame.monotonic_ms >= last && frame.monotonic_ms - last <= (t.person ? 5200u : 1600u)) {
+          body_jobs_.push_back({name, c.session, t.id, p.track_id, frame, p, {}, 0, {}, now, true});
+          t.last_ground_review = now;
+          ++t.awaiting_quality;
+          body_peak_ = std::max(body_peak_, body_jobs_.size());
+          wake_identity_.notify_one();
+        }
       }
-      if (t.started && !update) continue;
+      if (wire_ || (t.started && !update)) continue;
       if (!local_ && t.dirty && ++vectors > 8) {
         Queue(std::move(m));
         m = Message{name, c.session, frame, c.face};
@@ -416,7 +712,32 @@ class Manager {
       m.rows.push_back(Row(t, t.started ? "update" : "start"));
       t.started = true;
     }
+    if (wire_) {
+      std::vector<Track*> observed;
+      observed.reserve(people.size());
+      for (const auto& p : people) {
+        const auto it = c.tracks.find(p.track_id);
+        if (it == c.tracks.end() || it->second.frame.id != frame.id) continue;
+        if (std::find(observed.begin(), observed.end(), &it->second) == observed.end())
+          observed.push_back(&it->second);
+      }
+      for (auto* track : observed) {
+        for (const auto* peer : observed)
+          if (peer != track) RememberPeer(*track, peer->id);
+        if (!track->started || update) {
+          m.rows.push_back(Row(*track, track->started ? "update" : "start"));
+          track->started = true;
+        }
+      }
+    }
     if (local_ && c.body) {
+      // Record actual co-observations even before either track has a person ID.
+      // Missing tracks do not participate. Serial numbers survive a short rejoin.
+      for (auto& [key, t] : c.tracks) {
+        if (t.frame.id != frame.id) continue;
+        for (const auto& [other_key, other] : c.tracks)
+          if (other_key != key && other.frame.id == frame.id) t.simultaneous.insert(other.serial);
+      }
       // A missing ByteTrack can return after a second fragment has already
       // borrowed its box identity. Preserve the older binding on co-visibility.
       std::map<uint64_t, Track*> owners;
@@ -433,6 +754,8 @@ class Manager {
             name.c_str(), release->id.c_str(), static_cast<unsigned long long>(release->person),
             static_cast<unsigned long long>(frame.id));
         release->person = 0;
+        release->confirmed_view.reset();
+        release->review_frame = 0;
         MakeUncertain(*release, {0, reid::IdentityStatus::Uncertain, -1, 0, "same_camera_conflict"});
         wake_identity_.notify_one();
       }
@@ -460,6 +783,11 @@ class Manager {
       for (const auto& [id, t] : c.tracks) {
         if (!t.started || t.frame.id != frame.id) continue;
         ++counts[t.person ? 0 : t.temporary ? 1 : 2];
+        if (trace_boxes_ && update)
+          std::fprintf(stderr, "[BOX_TRACE] %s %llu %llu %u %u %u %u %llu %llu %s\n",
+              name.c_str(), static_cast<unsigned long long>(frame.id), static_cast<unsigned long long>(frame.ms),
+              t.box.x, t.box.y, t.box.width, t.box.height, static_cast<unsigned long long>(t.person),
+              static_cast<unsigned long long>(t.temporary), t.id.c_str());
       }
     }
     if (update) c.last_report = now;
@@ -474,30 +802,40 @@ class Manager {
     auto& c = camera->second;
     const auto now = Clock::now();
     if (stopped_ || !c.body || c.epoch != epoch || c.frame.id != frame) return 0;
-    if (local_ && pts != GST_CLOCK_TIME_NONE && c.frame.pts != pts) {
+    if ((local_ || wire_) && pts != GST_CLOCK_TIME_NONE && c.frame.pts != pts) {
       ++pts_mismatches_;
       return 0;
     }
-    if (adaptive_ ? body_jobs_.size() >= kBodyQueue / 2 : now - c.last_body < camera_sample_) return 0;
+    if ((adaptive_ || wire_) ? body_jobs_.size() >= kBodyQueue / 2 :
+        now - c.last_body < camera_sample_) return 0;
     Track* best = nullptr;
     for (auto& [id, t] : c.tracks) {
       const auto interval = !t.samples.empty() && (!local_ || (t.person && !t.appearance_changed)) ? bound_sample_ :
-          (t.temporary || (local_ && now - t.first_seen >= pending_timeout_)) ?
+          ((t.temporary && (!adaptive_ || t.quality_samples.History().size() != 1)) ||
+           (local_ && now - t.first_seen >= pending_timeout_)) ?
               uncertain_sample_ : pending_sample_;
       if (t.frame.id != frame || t.box.width < min_body_width_ || t.box.height < min_body_height_ ||
-          t.box.confidence < min_body_confidence_ || now - t.last_attempt < interval) continue;
-      if (local_ && (t.awaiting_quality || (adaptive_ && t.body_request && t.requested.ms &&
+          t.box.confidence < min_body_confidence_) continue;
+      if (wire_) {
+        if (!t.foot || (t.last_body_attempt_frame &&
+            c.processed_frames - t.last_body_attempt_frame < kBodyFrameInterval)) continue;
+      } else if (now - t.last_attempt < interval) continue;
+      if ((local_ || wire_) && (t.awaiting_quality || (adaptive_ && t.body_request && t.requested.ms &&
                                            now - t.last_attempt <= 2s))) continue;
-      if (!best || Priority(t, now) > Priority(*best, now)) best = &t;
+      if (!best || (wire_ ? t.last_attempt < best->last_attempt :
+                    Priority(t, now) > Priority(*best, now))) best = &t;
     }
     if (!best) return 0;
     best->previous_attempt = best->last_attempt;
+    best->previous_attempt_frame = best->last_body_attempt_frame;
+    best->last_body_attempt_frame = c.processed_frames;
     c.last_body = best->last_attempt = now;
     best->requested = best->frame;
-    if (local_) {
+    if (local_ || wire_) {
       best->body_request = ++request_sequence;
       best->body_pts = pts;
       best->body_box = best->box;
+      best->body_foot = best->foot;
       best->body_overlap = 0;
       if (!c.history.empty() && c.history.back().frame.id == frame)
         for (const auto& other : c.history.back().people)
@@ -519,6 +857,7 @@ class Manager {
     t.requested = {};
     if (c.last_body == t.last_attempt) c.last_body = {};
     t.last_attempt = t.previous_attempt;
+    t.last_body_attempt_frame = t.previous_attempt_frame;
     ++submit_rejected_;
   }
 
@@ -546,7 +885,7 @@ class Manager {
       if (local_) ++stale_replies_;
       return;
     }
-    if (local_ && (!request_id || request_id != t.body_request ||
+    if ((local_ || wire_) && (!request_id || request_id != t.body_request ||
                    r.request.pts_ns != t.body_pts || name != std::string_view(r.request.camera_id,
                          strnlen(r.request.camera_id, sizeof(r.request.camera_id))))) {
       ++stale_replies_;
@@ -557,13 +896,14 @@ class Manager {
     // Only join an unannounced fragment with a previously observed track
     // that was already missing when this fragment started. Never merge a
     // concurrent person, another camera, a prior epoch, or two published IDs.
-    if (!t.started && t.samples.empty()) Rejoin(c, t, *sample);
+    if (!wire_ && !t.started && t.samples.empty()) Rejoin(name, c, t, *sample);
     t.last_body = now;
-    if (local_ && image && image->width && image->height && image->width <= 256 &&
+    if ((local_ || wire_) && image && image->width && image->height && image->width <= 256 &&
         image->height <= 256 && image->rgb.size() == size_t{image->width} * image->height * 3) {
       if (body_jobs_.size() < kBodyQueue) {
         body_jobs_.push_back({name, c.session, t.id, r.request.face_index, sample->frame,
-                              t.body_box, sample->vector, t.body_overlap, std::move(image)});
+                              t.body_box, sample->vector, t.body_overlap, std::move(image),
+                              now, false, t.body_foot});
         ++t.awaiting_quality;
         body_peak_ = std::max(body_peak_, body_jobs_.size());
         wake_identity_.notify_one();
@@ -581,7 +921,7 @@ class Manager {
     std::lock_guard lock(mu_);
     auto* c = Find(request);
     auto* frame = FindFrame(c, request);
-    if (!frame || frame->selected) return;
+    if (!frame || frame->selected || frame->face_only) return;
     const auto now = Clock::now();
     if (now - c->last_face < face_camera_) return;
     Track* chosen = nullptr;
@@ -590,13 +930,22 @@ class Manager {
       auto it = c->tracks.find(box.track_id);
       if (it == c->tracks.end() || box.confidence < .5f || !box.width || !box.height) continue;
       auto& t = it->second;
-      if (t.first > frame->frame.id || now - t.last_face < face_track_) continue;
+      if (t.first > frame->frame.id || now - t.last_face < (wire_ ? 400ms : face_track_)) continue;
       if (!chosen || std::tie(t.last_face, t.first) < std::tie(chosen->last_face, chosen->first)) {
         chosen = &t;
         p = &box;
       }
     }
-    if (!p) return;
+    if (!p) {
+      if (wire_ && face_only_cameras_.count(gst_structure_get_string(request, "camera_id")) &&
+          frame->people.empty()) {
+        c->last_face = now;
+        gst_structure_set(request, "face_only", G_TYPE_BOOLEAN, TRUE, "track_epoch", G_TYPE_UINT64,
+                          static_cast<guint64>(c->epoch), nullptr);
+        frame->face_only = true;
+      }
+      return;
+    }
     // Even NV12 coordinates in the original frame, with some room above
     // the detector box. SCRFD returns points in this view for inverse mapping.
     guint x = (p->x - std::min(p->x, p->width / 8)) & ~1u;
@@ -615,14 +964,14 @@ class Manager {
 
   void Candidate(GstStructure* s, bool preview = false) {
     guint id = 0;
-    if (!gst_structure_get_uint(s, "track_id", &id) || !id) return;
+    if (!gst_structure_get_uint(s, "track_id", &id) || (!id && !wire_)) return;
     auto a = std::make_shared<Face>();
     const bool ownership_only = preview && !gst_structure_has_field(s, "quality");
     if ((!ownership_only && !Read(s, "quality", a->quality)) || !Read(s, "score", a->score) ||
         !Read(s, "x1", a->x1) || !Read(s, "y1", a->y1) ||
         !Read(s, "x2", a->x2) || !Read(s, "y2", a->y2) ||
         a->x1 < 0 || a->y1 < 0 || a->x2 <= a->x1 || a->y2 <= a->y1 ||
-        (local_ && (!Read(s, "geometry", a->geometry) || a->geometry <= 0)) ||
+        ((local_ || wire_) && (!Read(s, "geometry", a->geometry) || a->geometry <= 0)) ||
         (!preview && (!Bytes(s, "aligned_bgr", a->bgr) || !Bytes(s, "embedding", a->vector) ||
                       !Unit(a->vector)))) return;
     std::lock_guard lock(mu_);
@@ -632,6 +981,10 @@ class Manager {
     guint64 epoch = 0;
     if (!f || f->selected != id || a->x2 > f->frame.w || a->y2 > f->frame.h ||
         !gst_structure_get_uint64(s, "track_epoch", &epoch) || c->epoch != epoch) return;
+    if (!id) {
+      if (wire_ && f->face_only) FaceOnly(s, *c, *f, a, preview, ownership_only);
+      return;
+    }
     auto it = c->tracks.find(id);
     if (it == c->tracks.end() || it->second.first > f->frame.id) return;
     // Reject ambiguous ownership before spending alignment and HTP work.
@@ -640,6 +993,8 @@ class Manager {
     for (const auto& p : f->people) {
       if (x < p.x || x >= p.x + p.width || y < p.y || y >= p.y + p.height) continue;
       if (p.track_id != id) return;
+      a->person_box = p;
+      a->foot = Foot(p, f->frame.h);
       owned = true;
     }
     if (!owned) return;
@@ -648,7 +1003,17 @@ class Manager {
       return;
     }
     a->frame = f->frame;
-    auto& best = it->second.best;
+    auto& t = it->second;
+    auto& best = t.best;
+    if (wire_) {
+      const char* name = gst_structure_get_string(s, "camera_id");
+      if (preview) {
+        if (AdmitFace(t, *a)) gst_structure_set(s, "accepted", G_TYPE_BOOLEAN, TRUE, nullptr);
+        return;
+      }
+      if (AdmitFace(t, *a)) RecordFace(name, *c, t, std::move(a), false);
+      return;
+    }
     const bool better = !best || a->quality > best->quality ||
         (local_ && a->quality == best->quality && (a->geometry > best->geometry ||
             (a->geometry == best->geometry && a->frame.id < best->frame.id)));
@@ -695,14 +1060,20 @@ class Manager {
     writer_->TryEnqueue(std::move(sample));
   }
 
-  void RecordVisit(const std::string& name, const Track& t) {
-    auto& visits = visits_[name];
-    visits.push_back({t.person, t.first_seen, t.seen});
-    if (visits.size() > 512) visits.pop_front();
-    // A long-lived neighbour may outlive the bounded visit log.
-    for (auto& [id, other] : cameras_.at(name).tracks)
-      if (&other != &t && other.first_seen <= t.seen && t.first_seen <= other.seen)
-        other.excluded_persons.insert(t.person);
+  void FinishPeer(const std::string& name, const std::string& session, const Track& t) {
+    // Resolve late assignments in either closing order, including two queued finals.
+    const auto resolve = [&](Track& other) {
+      if (other.simultaneous.erase(t.serial) && t.person) other.excluded_persons.insert(t.person);
+    };
+    if (auto c = cameras_.find(name); c != cameras_.end())
+      for (auto& [key, other] : c->second.tracks) resolve(other);
+    for (auto& [id, closed] : closing_)
+      if (closed.camera == name) resolve(closed.track);
+    if (t.person && !t.samples.empty() && !t.appearance_changed && !t.review_frame) {
+      auto& visits = visits_[name];
+      visits.push_back({t.person, t.seen, t.box, t.samples.back(), session});
+      if (visits.size() > 512) visits.pop_front();
+    }
   }
 
   Track* FindBodyTrack(const BodyJob& job) {
@@ -727,17 +1098,47 @@ class Manager {
   std::set<uint64_t> Exclusions(const std::string& name, const Track& t) const {
     auto result = t.excluded_persons;
     for (const auto& [id, other] : cameras_.at(name).tracks)
-      // Reserve the identity through the short loss window. Rejoin transfers
-      // the binding if the new fragment actually belongs to this track.
-      if (&other != &t && other.person &&
-          (gallery_policy_.evidence_policy ||
-           (other.first_seen <= t.seen && t.first_seen <= other.seen)))
+      if (other.person && t.simultaneous.count(other.serial))
         result.insert(other.person);
-    auto it = visits_.find(name);
-    if (it != visits_.end())
-      for (const auto& v : it->second)
-        if (v.first <= t.seen && t.first_seen <= v.last) result.insert(v.person);
     return result;
+  }
+
+  // Reconnect a published fragment without rewriting UUIDs or the event stream.
+  // A lone high cosine in the global gallery is insufficient in a crowd.
+  reid::IdentityDecision Continuation(const Camera& camera, const std::string& name, const Track& t,
+                                      reid::IdentityObservation& o) const {
+    std::map<uint64_t, float> scores;
+    const auto consider = [&](uint64_t id, Time last, const Person& box, const Body& sample) {
+      if (!id || o.excluded.count(id) || last >= t.first_seen || o.samples.size() < 2) return;
+      const auto gap = t.first_seen - last;
+      const bool short_gap = gap <= reconnect_;
+      if (gap > std::min(visit_history_, 12s) ||
+          Overlap(t.first_box, box) < (short_gap ? .50 : .70)) return;
+      float score = 1;
+      for (const auto& item : o.samples)
+        score = std::min(score, reid::Cosine(item.feature, sample.vector));
+      if (score < (short_gap ? .90f : .93f)) return;
+      scores[id] = std::max(scores[id], score);
+    };
+    for (const auto& [key, old] : camera.tracks) {
+      if (!old.person || &old == &t || o.excluded.count(old.person)) continue;
+      o.reserved.insert(old.person);
+      if (old.frame.id < t.first && !old.appearance_changed && !old.review_frame && !old.samples.empty())
+        consider(old.person, old.seen, old.box, *old.samples.back());
+    }
+    auto visits = visits_.find(name);
+    if (visits != visits_.end())
+      for (const auto& v : visits->second)
+        if (v.session == camera.session && !o.reserved.count(v.person))
+          consider(v.person, v.last, v.box, *v.sample);
+    float best = -1, runner = -1;
+    uint64_t winner = 0;
+    for (auto [id, score] : scores) {
+      if (score > best) { runner = best; best = score; winner = id; }
+      else runner = std::max(runner, score);
+    }
+    if (!winner || best < reconnect_similarity_ || best - runner < reconnect_margin_) return {};
+    return {winner, reid::IdentityStatus::Matched, best, best - runner, "fragment_rejoin"};
   }
 
   void ScoreBody(const BodyJob& job, reid::BodyIdentityManager& gallery) {
@@ -787,9 +1188,15 @@ class Manager {
         t.quality_samples.Consensus(pending_samples_, track_consistency_);
     const auto history_count = t.quality_samples.History().size();
     const bool timed_out = Clock::now() - t.first_seen >= pending_timeout_;
-    return {source, std::move(samples), std::move(excluded), ActivePersons(), final,
+    reid::IdentityObservation o{source, std::move(samples), std::move(excluded), ActivePersons(), final,
             history_count >= pending_samples_ || timed_out, history_count, timed_out,
             std::chrono::duration_cast<std::chrono::milliseconds>(t.seen - t.first_seen)};
+    if (t.ground_paused) o.appearance_floor = ground_appearance_floor_;
+    if (!t.ground.empty()) {
+      o.appearance_floor = ground_appearance_floor_;
+      if (o.observed_for >= gallery_policy_.independent_min_observed && o.samples.size() >= 2) o.settle = true;
+    }
+    return o;
   }
 
   void ApplyDecision(Track& t, const reid::IdentityObservation& o, reid::IdentityDecision d,
@@ -801,16 +1208,23 @@ class Manager {
     t.timeout_checked = o.settle;
     if (d.id) {
       t.person = d.id;
+      t.ground_review = {};
+      if ((std::string_view(d.reason) == "ground_match" || std::string_view(d.reason) == "ground_pair" ||
+           std::string_view(d.reason) == "ground_review") &&
+          !o.samples.empty()) t.confirmed_view = o.samples.front().feature;
       t.temporary = 0;
       t.decision = d;
       const bool created = d.status == reid::IdentityStatus::New;
       if (created) ++identities_created_;
       else ++identities_matched_;
       std::fprintf(stderr, "[BOX_ID] camera=%s session=%s track=%s box_run=%s id=P%06llu "
-                           "action=%s frame=%llu support=%zu score=%.4f margin=%.4f final=%d reason=%s\n",
+                           "action=%s frame=%llu support=%zu score=%.4f margin=%.4f final=%d reason=%s "
+                           "eligible=%llu blocked=%llu blocked_score=%.4f veto=%s\n",
           camera.c_str(), session.c_str(), t.id.c_str(), box_run_.c_str(),
           static_cast<unsigned long long>(d.id), created ? "new" : "reuse",
-          static_cast<unsigned long long>(t.frame.id), o.samples.size(), d.score, d.margin, o.final, d.reason);
+          static_cast<unsigned long long>(t.frame.id), o.samples.size(), d.score, d.margin, o.final, d.reason,
+          static_cast<unsigned long long>(d.candidate), static_cast<unsigned long long>(d.blocked),
+          d.blocked_score, d.veto);
     } else if (d.status == reid::IdentityStatus::Uncertain) {
       if (!t.temporary)
         std::fprintf(stderr, "[BOX_UNCERTAIN] camera=%s track=%s id=T%llu reason=%s "
@@ -824,11 +1238,70 @@ class Manager {
     }
   }
 
+  // Snapshot only live overlapping views. No gallery search in the video callback.
+  void CollectGround(const std::string& name, const Track& track, const reid::IdentityObservation& o,
+                     std::vector<reid::GroundPeer>& peers, std::vector<reid::GroundPath>& neighbours) const {
+    for (const auto& [camera, c] : cameras_) {
+      for (const auto& [key, other] : c.tracks) {
+        if (&other == &track || !other.started || other.ground.size() < 3 ||
+            other.ground.back().time_ms != other.frame.monotonic_ms) continue;
+        if (camera == name) {
+          neighbours.push_back(other.ground);
+          continue;
+        }
+        const auto& history = other.quality_samples.History();
+        if (o.excluded.count(other.person) || o.reserved.count(other.person) ||
+            history.empty() || other.seen + 500ms < track.seen ||
+            (!other.person && history.back().quality < gallery_policy_.single_min_quality) ||
+            other.appearance_changed || other.frame.monotonic_ms < history.back().timestamp_ms ||
+            other.frame.monotonic_ms - history.back().timestamp_ms > 6000) continue;
+        peers.push_back({other.person, other.id, other.ground, history.back().feature});
+      }
+    }
+  }
+
+  Track* GroundPeerActive(const reid::GroundMatch& match, const Track& query, std::string& camera) {
+    for (auto& [name, c] : cameras_)
+      for (auto& [key, other] : c.tracks)
+        if (other.id == match.source && other.person == match.id && !other.appearance_changed &&
+            other.seen <= query.seen + 400ms && query.seen <= other.seen + 400ms &&
+            !other.ground.empty() && other.ground.back().time_ms == other.frame.monotonic_ms) {
+          camera = name;
+          return &other;
+        }
+    return nullptr;
+  }
+
+  bool CanReview(const Track& t) const {
+    return ground_review_ && !t.appearance_changed && t.decision.status == reid::IdentityStatus::New &&
+        !t.ground.empty() && t.seen - t.first_seen < 15s;
+  }
+
+  // Never move an established multi-camera identity, or let two new tracks
+  // exchange IDs. Prefer a group corroborated by more cameras, then the older ID.
+  bool PreferPeer(const Track& t, uint64_t candidate) const {
+    unsigned support = 0;
+    for (const auto& [name, c] : cameras_) {
+      for (const auto& [key, other] : c.tracks) {
+        if (&other == &t || !other.person || other.seen + 500ms < t.seen) continue;
+        if (other.person == t.person) return false;
+        if (other.person == candidate && !other.appearance_changed) ++support;
+      }
+    }
+    return support > 1 || (support == 1 && candidate < t.person);
+  }
+
   void AssignBody(const BodyJob& job, reid::BodyIdentityManager& gallery,
                   std::shared_ptr<media::TrackSample> sample) {
     reid::IdentityObservation o;
+    reid::IdentityDecision continuation;
     std::vector<reid::BodyTemplate> recent;
+    reid::GroundPath path;
+    std::vector<reid::GroundPeer> peers;
+    std::vector<reid::GroundPath> neighbours;
     uint64_t assigned = 0;
+    uint64_t review_frame = 0;
+    std::optional<Feature> confirmed_view;
     bool closing = false;
     const auto source = Source(job.camera, job.session, job.track);
     const auto find = [&]() -> Track* {
@@ -846,9 +1319,24 @@ class Manager {
         ++expired_jobs_;
         return;
       }
+      if (wire_ && !closing && sample && sample->body.body >= kMinBodyQuality && job.foot) {
+        auto body = std::make_shared<Body>();
+        body->vector = job.vector;
+        body->frame = job.frame;
+        body->box = job.box;
+        body->foot = job.foot;
+        body->quality = sample->body.body;
+        body->index = t->next_body_index++;
+        if (t->body_uplink.size() == kPendingBodySamples) {
+          t->body_uplink.pop_front();
+          ++drops_;
+        }
+        t->body_uplink.push_back(std::move(body));
+      }
+      if (!local_) return;
       if (sample) {
         if (!t->quality_samples.Add({job.vector, sample->body.body, job.frame.id,
-                                    job.frame.ms, job.box.confidence}, embedding_history_,
+                                    job.frame.monotonic_ms, job.box.confidence}, embedding_history_,
                                     gallery_policy_.evidence_policy ? gallery_policy_.duplicate_similarity : 2.f)) {
           ++invalid_samples_;
           return;
@@ -860,34 +1348,79 @@ class Manager {
       }
       if (closing || !t->started) return;
       assigned = t->person;
-      if (!assigned) o = ObservationFor(*t, source, Exclusions(job.camera, *t), false);
-      if (assigned && sample)
-        recent = t->quality_samples.Consensus(correction_samples_, track_consistency_);
+      if (assigned && job.ground_only && !CanReview(*t)) return;
+      if (assigned) confirmed_view = t->confirmed_view;
+      if (sample) t->last_ground_review = Clock::now();
+      if (!assigned || job.ground_only) o = ObservationFor(*t, source, Exclusions(job.camera, *t), false);
+      if (!assigned && gallery_policy_.evidence_policy)
+        continuation = Continuation(cameras_.at(job.camera), job.camera, *t, o);
+      if (!o.samples.empty() && t->ground.size() >= 4 &&
+          t->ground.back().time_ms == t->frame.monotonic_ms && t->frame.monotonic_ms >= o.samples.front().timestamp_ms &&
+          t->frame.monotonic_ms - o.samples.front().timestamp_ms <= (assigned ? 5200u : 1600u) &&
+          (o.samples.size() >= 2 || o.samples.front().quality >= gallery_policy_.single_min_quality)) {
+        path = t->ground;
+        CollectGround(job.camera, *t, o, peers, neighbours);
+      }
+      if (assigned && sample) {
+        review_frame = t->review_frame;
+        recent = t->quality_samples.Consensus(review_frame ? 2 : correction_samples_, track_consistency_);
+        while (!recent.empty() && recent.back().frame < review_frame) recent.pop_back();
+      }
     }
 
     const auto before = Clock::now();
+    if (assigned && job.ground_only) {
+      const auto match = peers.empty() ? reid::GroundMatch{} :
+          reid::AssociateGround(ground_policy_, path, o.samples.front().feature, peers, neighbours);
+      identity_compute_.Add(Clock::now() - before);
+      std::lock_guard lock(mu_);
+      auto* t = find();
+      if (!t || closing_.count(job.track) || t->person != assigned || !CanReview(*t)) return;
+      std::string peer_camera;
+      if (!match.id || match.id == assigned || match.cosine < ground_policy_.seed_cosine ||
+          match.distance_m > .7 * ground_policy_.radius_m ||
+          !PreferPeer(*t, match.id) || !GroundPeerActive(match, *t, peer_camera) ||
+          t->frame.monotonic_ms != t->ground.back().time_ms || t->frame.monotonic_ms < path.back().time_ms ||
+          t->frame.monotonic_ms - path.back().time_ms > 300 || Exclusions(job.camera, *t).count(match.id)) {
+        t->ground_review = {};
+        return;
+      }
+      if (!t->ground_review.Confirm(match.id, path.back().time_ms)) return;
+      ApplyDecision(*t, o, {match.id, reid::IdentityStatus::Matched, match.cosine, 0, "ground_review"},
+                    gallery, job.camera, job.session);
+      if (t->person == match.id) {
+        gallery.Revoke(assigned, source);
+        ++identities_corrected_;
+      }
+      return;
+    }
     if (assigned) {
       if (recent.empty()) return;
       const auto contradicts = [&](const auto& item) {
         return item.quality >= gallery_policy_.learn_min_quality &&
+            (!confirmed_view || reid::Cosine(*confirmed_view, item.feature) < track_consistency_) &&
             gallery.Score(assigned, item.feature) < gallery_policy_.LearnFloor();
       };
-      const bool correction = recent.size() >= correction_samples_ &&
+      // A shared crop at an occlusion cannot establish a change of identity.
+      if (job.overlap >= .30 || job.box.foot_occluded) return;
+      const bool correction = recent.size() >= (review_frame ? 2 : correction_samples_) &&
           std::all_of(recent.begin(), recent.end(), contradicts);
       if (!correction) {
         const bool changed = contradicts(recent.front()) ||
-            (gallery_policy_.evidence_policy && recent.size() == 1);
+            (!review_frame && gallery_policy_.evidence_policy && recent.size() == 1);
         {
           std::lock_guard lock(mu_);
           auto* t = find();
-          if (t && t->person == assigned) t->appearance_changed = changed;
+          if (!t || t->person != assigned || t->review_frame != review_frame) return;
+          t->appearance_changed = changed;
+          if (!changed) t->review_frame = 0;
         }
         if (!changed) {
           bool bound;
           {
             std::lock_guard lock(mu_);
             const auto* t = find();
-            bound = t && !closing_.count(job.track) && t->person == assigned &&
+            bound = t && !closing_.count(job.track) && t->person == assigned && !t->review_frame &&
                 !Exclusions(job.camera, *t).count(assigned);
           }
           if (bound) gallery.Learn(assigned, source, recent.front(), Clock::now());
@@ -898,8 +1431,10 @@ class Manager {
       {
         std::lock_guard lock(mu_);
         auto* t = find();
-        if (!t || closing_.count(job.track) || t->person != assigned) return;
+        if (!t || closing_.count(job.track) || t->person != assigned || t->review_frame != review_frame) return;
         t->person = 0;
+        t->review_frame = 0;
+        t->confirmed_view.reset();
         t->appearance_changed = false;
         std::fprintf(stderr, "[BOX_REVOKE] camera=%s track=%s id=P%06llu frame=%llu reason=appearance_conflict\n",
             job.camera.c_str(), t->id.c_str(), static_cast<unsigned long long>(assigned),
@@ -908,7 +1443,7 @@ class Manager {
         const auto first_recent = recent.back().frame;
         t->quality_samples.DiscardBefore(first_recent);
         o = ObservationFor(*t, source, Exclusions(job.camera, *t), false);
-        o.excluded.insert(assigned);
+        o.rejected = assigned;
         if (t->best_body && t->best_body->frame < first_recent) t->best_body = sample;
         ++identities_corrected_;
       }
@@ -917,15 +1452,45 @@ class Manager {
       o.budget_spent = true;
     }
 
-    auto decision = gallery.Decide(o, before);
+    reid::GroundMatch match;
+    if (!peers.empty()) {
+      match = reid::AssociateGround(ground_policy_, path, o.samples.front().feature, peers, neighbours);
+      o.incompatible = match.incompatible;
+      o.corroborated_views = !match.id && !match.source.empty() && o.samples.size() >= 2;
+    }
+    if (job.ground_only && !match.id && !o.corroborated_views && !continuation.id) return;
+    const bool reconnect = continuation.id && !o.incompatible.count(continuation.id) &&
+        gallery.Score(continuation.id, o.samples.front().feature) >= gallery_policy_.LearnFloor();
+    auto decision = match.id ?
+        reid::IdentityDecision{match.id, reid::IdentityStatus::Matched, match.cosine, 0, "ground_match"} :
+        reconnect ? continuation : gallery.Decide(o, before);
     identity_compute_.Add(Clock::now() - before);
     std::lock_guard lock(mu_);
     auto* t = find();
     if (!t || closing_.count(job.track) || t->person) return;
+    std::string peer_camera;
+    Track* peer = nullptr;
+    if (match.id || (o.corroborated_views && !reconnect)) {
+      peer = GroundPeerActive(match, *t, peer_camera);
+      if (!peer || t->ground.empty() || t->frame.monotonic_ms < path.back().time_ms ||
+          t->frame.monotonic_ms - path.back().time_ms > 300 || t->frame.monotonic_ms != t->ground.back().time_ms) return;
+    }
+    if (!path.empty()) {
+      t->spatial_veto = std::move(match.incompatible);
+      t->spatial_at = t->seen;
+    }
     if (decision.id && Exclusions(job.camera, *t).count(decision.id))
       decision = {0, reid::IdentityStatus::Uncertain, decision.score, decision.margin, "same_camera_conflict"};
     o.active = ActivePersons();
     ApplyDecision(*t, o, decision, gallery, job.camera, job.session);
+    // Only a newly allocated identity can be shared without a second gallery search.
+    if (peer && !peer->person && t->person && decision.status == reid::IdentityStatus::New) {
+      const auto& session = cameras_.at(peer_camera).session;
+      auto other = ObservationFor(*peer, Source(peer_camera, session, peer->id), Exclusions(peer_camera, *peer), false);
+      if (!other.samples.empty() && !other.excluded.count(t->person))
+        ApplyDecision(*peer, other, {t->person, reid::IdentityStatus::Matched, match.cosine, 0, "ground_pair"},
+                      gallery, peer_camera, session);
+    }
   }
 
   void Finalize(ClosingTrack closed, reid::BodyIdentityManager& gallery) {
@@ -934,9 +1499,13 @@ class Manager {
       reid::IdentityObservation o;
       {
         std::lock_guard lock(mu_);
-        for (const auto& visit : visits_[closed.camera])
-          if (visit.first <= t.seen && t.first_seen <= visit.last) closed.excluded.insert(visit.person);
+        closed.excluded.insert(t.excluded_persons.begin(), t.excluded_persons.end());
+        if (cameras_.count(closed.camera)) {
+          auto current = Exclusions(closed.camera, t);
+          closed.excluded.merge(current);
+        }
         o = ObservationFor(t, Source(closed.camera, closed.session, t.id), std::move(closed.excluded), true);
+        if (t.seen - t.spatial_at <= 500ms) o.incompatible = t.spatial_veto;
       }
       const auto before = Clock::now();
       auto decision = gallery.Decide(o, before);
@@ -948,11 +1517,10 @@ class Manager {
       }
       o.active = ActivePersons();
       ApplyDecision(t, o, decision, gallery, closed.camera, closed.session);
-      if (t.person) {
-        auto& visits = visits_[closed.camera];
-        visits.push_back({t.person, t.first_seen, t.seen});
-        if (visits.size() > 512) visits.pop_front();
-      }
+    }
+    if (closed.pending_peer) {
+      std::lock_guard lock(mu_);
+      FinishPeer(closed.camera, closed.session, t);
     }
     if (writer_ && t.best_body) {
       t.best_body->person = t.person;
@@ -974,8 +1542,8 @@ class Manager {
     policy.learn_similarity = Setting("AIBOX_OSNET_LEARN_SIMILARITY", -1);
     policy.learn_min_quality = Setting("AIBOX_OSNET_LEARN_MIN_QUALITY", 0);
     policy.duplicate_similarity = Setting("AIBOX_OSNET_DUPLICATE_SIMILARITY", .985f);
-    policy.capacity = Limit("AIBOX_OSNET_GALLERY_CAPACITY", 0, 1000000, 0);
-    policy.ttl = std::chrono::seconds(Limit("AIBOX_OSNET_GALLERY_TTL_SECONDS", 0, 86400, 0));
+    policy.capacity = Limit("AIBOX_OSNET_GALLERY_CAPACITY", 4096, 1000000, 0);
+    policy.ttl = std::chrono::seconds(Limit("AIBOX_OSNET_GALLERY_TTL_SECONDS", 600, 86400, 0));
     policy.max_per_identity = Limit("AIBOX_OSNET_MAX_EMBEDDINGS_PER_IDENTITY", 20, 256);
     policy.max_per_track = std::min(policy.max_per_identity,
         size_t{Limit("AIBOX_OSNET_MAX_EMBEDDINGS_PER_TRACK", 5, 256)});
@@ -1022,10 +1590,24 @@ class Manager {
         const auto reasons = decision_reasons_;
         lock.unlock();
         gallery.Expire(now, active);
+        // Long-lived tracks can outlive many generations of neighbours. Retired
+        // IDs never reappear. Keep the exclusion sets bounded by the gallery.
+        lock.lock();
+        for (auto& [name, camera] : cameras_) {
+          for (auto& [key, track] : camera.tracks) {
+            auto& ids = track.excluded_persons;
+            for (auto it = ids.begin(); it != ids.end();)
+              if (!gallery.Contains(*it)) it = ids.erase(it);
+              else ++it;
+          }
+        }
+        lock.unlock();
         std::fprintf(stderr, "[BOX_REID] identities=%zu templates=%zu matched=%llu new=%llu "
-                  "uncertain=%llu pending=%llu corrected=%llu queued=%zu queue_peak=%zu dropped=%llu\n",
+                  "uncertain=%llu pending=%llu corrected=%llu queued=%zu queue_peak=%zu dropped=%llu "
+                  "evicted=%zu expired=%zu empty_reclaimed=%zu\n",
             gallery.Size(), gallery.TemplateCount(), identities_matched_, identities_created_,
-            uncertain, identities_pending_, identities_corrected_, queued, peak, dropped);
+            uncertain, identities_pending_, identities_corrected_, queued, peak, dropped,
+            gallery.EvictedCount(), gallery.ExpiredCount(), gallery.EmptyReclaimedCount());
         for (const auto& [camera, counts] : coverage)
           std::fprintf(stderr, "[BOX_COVERAGE] camera=%s formal=%llu temporary=%llu missing=%llu\n",
               camera.c_str(), counts[0], counts[1], counts[2]);
@@ -1092,18 +1674,21 @@ class Manager {
       return {t.samples.empty(), Time{} - t.last_attempt.time_since_epoch(), local_ && !t.person, area};
     const auto count = t.quality_samples.History().size();
     const int priority = t.person ? (t.appearance_changed ? 1 : 0) :
-        t.temporary || count >= 2 ? 2 : count == 1 ? 4 : t.started ? 3 : 1;
+        count == 1 ? 4 : t.temporary || count >= 2 ? 2 : t.started ? 3 : 1;
     const auto since = t.last_attempt == Time{} ? t.first_seen : t.last_attempt;
     const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
     return {priority * 1000 + wait_ms, Time{} - since.time_since_epoch(), false, area};
   }
 
-  void Rejoin(Camera& c, Track& t, const Body& sample) {
+  void Rejoin(const std::string& name, Camera& c, Track& t, const Body& sample) {
+    const auto excluded = local_ ? Exclusions(name, t) : std::set<uint64_t>{};
     float best = -1, second = -1;
     auto found = c.tracks.end();
     for (auto it = c.tracks.begin(); it != c.tracks.end(); ++it) {
       const auto& old = it->second;
       if (old.samples.empty() || old.frame.id >= t.first ||
+          (local_ && (t.simultaneous.count(old.serial) || old.review_frame ||
+                      excluded.count(old.person))) ||
           Clock::now() - old.seen >= reconnect_) continue;
       const float dx = (old.box.x + .5f * old.box.width) - (t.box.x + .5f * t.box.width);
       const float dy = (old.box.y + .5f * old.box.height) - (t.box.y + .5f * t.box.height);
@@ -1133,10 +1718,19 @@ class Manager {
       t.decision = old.decision;
       t.awaiting_quality = old.awaiting_quality;
       t.appearance_changed = old.appearance_changed;
+      t.review_frame = old.review_frame;
       t.timeout_checked = old.timeout_checked;
+      t.age_checked = old.age_checked;
+      t.confirmed_view = std::move(old.confirmed_view);
       t.quality_samples = std::move(old.quality_samples);
       t.best_body = std::move(old.best_body);
-      t.excluded_persons = std::move(old.excluded_persons);
+      t.excluded_persons.merge(old.excluded_persons);
+      t.simultaneous.merge(old.simultaneous);
+      const auto transfer = [&](Track& other) {
+        if (other.simultaneous.erase(old.serial)) other.simultaneous.insert(t.serial);
+      };
+      for (auto& [key, other] : c.tracks) transfer(other);
+      for (auto& [uuid, closed] : closing_) transfer(closed.track);
     }
     t.samples = std::move(old.samples);
     if (old.best && (!t.best || old.best->quality > t.best->quality ||
@@ -1146,29 +1740,212 @@ class Manager {
     ++joins_;
   }
 
-  Observation Row(Track& t, const char* event) {
+  static void RememberFoot(Track& t, const Person& p, const Frame& frame) {
+    const auto foot = Foot(p, frame.h);
+    if (foot && t.foot && !t.misses && frame.ms > t.frame.ms) {
+      const auto speed = std::hypot((*foot)[0] - (*t.foot)[0], (*foot)[1] - (*t.foot)[1]) *
+                         1000. / (frame.ms - t.frame.ms);
+      t.speed = t.speed ? *t.speed * .6 + speed * .4 : speed;
+    } else {
+      t.speed.reset();
+    }
+    t.foot = foot;
+  }
+
+  static void RememberPeer(Track& t, const std::string& id) {
+    if (auto seen = std::find(t.covisible.begin(), t.covisible.end(), id); seen != t.covisible.end())
+      t.covisible.erase(seen);
+    else if (t.covisible.size() >= 64)
+      t.covisible.pop_front();
+    t.covisible.push_back(id);
+  }
+
+  void CountMisses(const std::string& name, Camera& c, const std::vector<Person>& people) {
+    for (auto it = c.tracks.begin(); it != c.tracks.end();) {
+      const bool present = std::any_of(people.begin(), people.end(), [&](const Person& p) {
+        return p.track_id == it->first && p.width && p.height && std::isfinite(p.confidence);
+      });
+      if (present || ++it->second.misses < kPersonMissLimit) {
+        ++it;
+        continue;
+      }
+      End(name, c, it->second);
+      it = c.tracks.erase(it);
+    }
+  }
+
+  static bool BetterFace(const Face& a, const Face& b) {
+    if (a.quality != b.quality) return a.quality > b.quality;
+    const auto a_height = a.y2 - a.y1, b_height = b.y2 - b.y1;
+    if (a_height != b_height) return a_height > b_height;
+    return a.frame.ms < b.frame.ms;
+  }
+
+  static bool AdmitFace(const Track& t, const Face& a) {
+    return a.quality >= kMinFaceQuality && (!t.last_face_capture_ms ||
+        (a.frame.ms >= t.last_face_capture_ms + 400 && (t.next_face_index < 2 ||
+         !t.best || BetterFace(a, *t.best))));
+  }
+
+  void QueueFace(const std::string& name, Camera& c, Track& t, const char* event,
+                 std::shared_ptr<const Face> face, uint64_t index, bool face_only, bool jpeg = false) {
+    Message message{name, c.session, t.frame};
+    auto row = Row(t, event, false);
+    row.face = std::move(face);
+    row.face_index = index;
+    row.face_only = face_only;
+    row.best_jpeg = jpeg;
+    message.rows.push_back(std::move(row));
+    Queue(std::move(message));
+  }
+
+  void RecordFace(const std::string& name, Camera& c, Track& t,
+                  std::shared_ptr<const Face> face, bool face_only) {
+    // Person updates carry the latest visible observation. Face geometry has its own frame.
+    t.last_face_capture_ms = face->frame.ms;
+    if (!t.best || BetterFace(*face, *t.best)) {
+      t.best = face;
+      t.best_face_index.reset();
+    }
+    if (face_only) {
+      t.frame = face->frame;
+      t.seen = Clock::now();
+      if (!t.first_capture_ms) t.first_capture_ms = face->frame.ms;
+    }
+    if (t.next_face_index >= 2) return;
+    auto index = t.next_face_index++;
+    if (t.best == face) t.best_face_index = index;
+    if (face_only) {
+      const auto* event = t.started ? "update" : "start";
+      t.started = true;
+      QueueFace(name, c, t, event, std::move(face), index, true);
+    } else {
+      t.face_uplink.emplace_back(index, std::move(face));
+    }
+  }
+
+  static double FaceOverlap(const Face& a, const Face& b) {
+    const auto w = std::max(0., std::min(a.x2, b.x2) - std::max(a.x1, b.x1));
+    const auto h = std::max(0., std::min(a.y2, b.y2) - std::max(a.y1, b.y1));
+    return w * h / ((a.x2-a.x1)*(a.y2-a.y1) + (b.x2-b.x1)*(b.y2-b.y1) - w*h);
+  }
+
+  void FaceOnly(GstStructure* signal, Camera& c, const Sample& source,
+                std::shared_ptr<Face> a, bool preview, bool ownership_only) {
+    a->frame = source.frame;
+    if (ownership_only) {
+      gst_structure_set(signal, "accepted", G_TYPE_BOOLEAN, TRUE, nullptr);
+      return;
+    }
+    if (a->quality < kMinFaceQuality) return;
+    float best_iou = .4;
+    FaceTrack* track = nullptr;
+    for (auto& [id, t] : c.face_tracks) {
+      if (Clock::now() - t.seen >= kFaceAbsence) continue;
+      const auto iou = FaceOverlap(*a, *t.last_face_box);
+      if (iou > best_iou) {
+        best_iou = static_cast<float>(iou);
+        track = &t;
+      }
+    }
+    if (track && track->frame.ms > a->frame.ms) return;
+    if (preview) {
+      if (track) {
+        track->seen = Clock::now();
+        track->frame = a->frame;
+        if (AdmitFace(*track, *a))
+          gst_structure_set(signal, "accepted", G_TYPE_BOOLEAN, TRUE, nullptr);
+      } else if (c.face_tracks.size() < kTrackLimit) {
+        gst_structure_set(signal, "accepted", G_TYPE_BOOLEAN, TRUE, nullptr);
+      }
+      return;
+    }
+    if (!track) {
+      if (c.face_tracks.size() >= kTrackLimit) return;
+      FaceTrack fresh;
+      const auto id = fresh.id;
+      track = &c.face_tracks.emplace(id, std::move(fresh)).first->second;
+    }
+    track->seen = Clock::now();
+    track->frame = a->frame;
+    track->last_face_box = a;
+    if (AdmitFace(*track, *a))
+      RecordFace(gst_structure_get_string(signal, "camera_id"), c, *track, std::move(a), true);
+  }
+
+  void EndWire(const std::string& name, Camera& c, Track& t, bool face_only) {
+    while (!t.face_uplink.empty()) {
+      Message update{name, c.session, t.frame};
+      update.rows.push_back(Row(t, "update"));
+      Queue(std::move(update));
+    }
+    if (t.best && !t.best_face_index) {
+      const auto index = t.next_face_index++;
+      t.best_face_index = index;
+      QueueFace(name, c, t, "update", t.best, index, face_only);
+    }
+    const bool jpeg = t.best && crop_enabled_;
+    QueueFace(name, c, t, "end", jpeg ? t.best : nullptr,
+              t.best_face_index.value_or(0), face_only, jpeg);
+  }
+
+  Observation Row(Track& t, const char* event, bool attach_body = true) {
+    if (wire_) {
+      Observation row{t.id, t.box, event, {}};
+      row.first_capture_ms = t.first_capture_ms;
+      row.last_capture_ms = t.frame.ms;
+      row.foot = t.foot;
+      row.speed = t.speed;
+      row.covisible.assign(t.covisible.begin(), t.covisible.end());
+      if (attach_body && !std::strcmp(event, "update")) {
+        if (!t.body_uplink.empty()) {
+          row.body = std::move(t.body_uplink.front());
+          t.body_uplink.pop_front();
+        }
+        if (!t.face_uplink.empty()) {
+          row.face_index = t.face_uplink.front().first;
+          row.face = std::move(t.face_uplink.front().second);
+          t.face_uplink.pop_front();
+        }
+      }
+      return row;
+    }
     auto body = !local_ && t.dirty ? t.samples.back() : nullptr;
     t.dirty = false;
     return {t.id, t.box, event, body};
   }
 
   void End(const std::string& name, Camera& c, Track& t) {
-    if (!t.started) return;
-    Message end{name, c.session, t.frame, c.face};
-    end.rows.push_back(Row(t, "end"));
-    Queue(std::move(end));
+    if (!t.started) {
+      if (local_ && c.body) FinishPeer(name, c.session, t);
+      return;
+    }
+    if (wire_) {
+      while (!t.body_uplink.empty()) {
+        Message update{name, c.session, t.frame};
+        update.rows.push_back(Row(t, "update"));
+        Queue(std::move(update));
+      }
+      EndWire(name, c, t, false);
+    } else {
+      Message end{name, c.session, t.frame, c.face};
+      end.rows.push_back(Row(t, "end"));
+      Queue(std::move(end));
+    }
     if (local_) {
-      if (t.person) RecordVisit(name, t);
+      const bool defer = c.body && (t.awaiting_quality || !t.quality_samples.History().empty());
+      if (t.person || !defer) FinishPeer(name, c.session, t);
       if (writer_ && t.best) SaveFace(name, c, t);
-      if (c.body && (t.awaiting_quality || !t.quality_samples.History().empty())) {
+      if (defer) {
         const auto excluded = Exclusions(name, t);
         const auto id = t.id;
-        closing_.emplace(id, ClosingTrack{std::move(t), name, c.session, excluded});
+        const bool pending_peer = !t.person;
+        closing_.emplace(id, ClosingTrack{std::move(t), name, c.session, excluded, pending_peer});
         wake_identity_.notify_one();
       }
       return;
     }
-    if (t.best) {
+    if (!wire_ && t.best) {
       Message face{name, c.session, t.best->frame, true};
       face.face = std::move(t.best);
       face.track_id = t.id;
@@ -1178,6 +1955,17 @@ class Manager {
   }
 
   void Expire(const std::string& name, Camera& c, Time now) {
+    if (wire_) {
+      for (auto it = c.face_tracks.begin(); it != c.face_tracks.end();) {
+        if (now - it->second.seen < kFaceAbsence) {
+          ++it;
+        } else {
+          if (it->second.started) EndWire(name, c, it->second, true);
+          it = c.face_tracks.erase(it);
+        }
+      }
+      return;
+    }
     for (auto it = c.tracks.begin(); it != c.tracks.end();) {
       if (now - it->second.seen < reconnect_) {
         ++it;
@@ -1190,13 +1978,25 @@ class Manager {
 
   void Close(const std::string& name, Camera& c) {
     for (auto& [id, t] : c.tracks) End(name, c, t);
-    Queue(Message{name, c.session, c.frame, c.face});
+    if (wire_) {
+      for (auto& [id, t] : c.face_tracks)
+        if (t.started) EndWire(name, c, t, true);
+      if (c.occupancy_only) return;
+      auto closing = c.frame;
+      closing.ms = UnixMillis();
+      Queue(Message{name, c.session, closing});
+    } else {
+      Queue(Message{name, c.session, c.frame, c.face});
+    }
   }
 
   void Queue(Message m) {
     if (pending_.size() >= 256) {
       auto it = std::find_if(pending_.begin(), pending_.end(), [](const auto& item) {
-        return !item.face && !item.rows.empty() && !std::strcmp(item.rows.front().event, "update");
+        return !item.face && !item.rows.empty() &&
+            std::all_of(item.rows.begin(), item.rows.end(), [](const auto& row) {
+              return !row.face && !row.body && !std::strcmp(row.event, "update");
+            });
       });
       ++drops_;
       if (it == pending_.end()) return;
@@ -1206,12 +2006,52 @@ class Manager {
     wake_.notify_one();
   }
 
+  std::string EncodeRuntime(Time now) const {
+    std::ostringstream out;
+    out << "{\"schema_version\":1,\"session_id\":" << (stopped_ ? "null" : Quote(process_session_))
+        << ",\"timestamp_ms\":" << UnixMillis()
+        << ",\"pipeline_state\":\"" << (stopped_ ? "stopped" : "running") << "\",\"cameras\":[";
+    bool comma = false;
+    for (const auto& [name, camera] : cameras_) {
+      if (comma) out << ',';
+      comma = true;
+      const bool active = now - camera.last_frame_at < kFaceAbsence;
+      out << "{\"camera_id\":" << Quote(name)
+          << ",\"session_id\":" << (active ? Quote(camera.session) : "null")
+          << ",\"last_frame_ms\":" << camera.frame.ms;
+      if (camera.occupancy_only)
+        out << ",\"occupied\":" << (!active || !camera.occupied ? "null" :
+                                       *camera.occupied ? "true" : "false");
+      out << '}';
+    }
+    return out.str() + "]}";
+  }
+
   void Publish() {
+    Time next_runtime{};
     for (;;) {
       std::unique_lock lock(mu_);
       wake_.wait_for(lock, 250ms, [&] { return stopped_ || !pending_.empty(); });
-      if (!stopped_)
-        for (auto& [name, camera] : cameras_) Expire(name, camera, Clock::now());
+      const auto now = Clock::now();
+      if (!stopped_) {
+        for (auto& [name, camera] : cameras_) {
+          Expire(name, camera, now);
+          if (wire_ && !camera.input_stale && now - camera.last_frame_at >= kFaceAbsence) {
+            camera.input_stale = true;
+            camera.occupied.reset();
+            runtime_dirty_ = true;
+          }
+        }
+      }
+      if (wire_ && ((!stopped_ && (runtime_dirty_ || now >= next_runtime)) ||
+                    (stopped_ && pending_.empty()))) {
+        const auto state = EncodeRuntime(now);
+        runtime_dirty_ = false;
+        next_runtime = now + 1s;
+        lock.unlock();
+        if (bus_.IsAvailable()) bus_.Publish("aibox.pipeline.status", state);
+        lock.lock();
+      }
       if (pending_.empty()) {
         if (stopped_) return;
         continue;
@@ -1219,6 +2059,17 @@ class Manager {
       auto m = std::move(pending_.front());
       pending_.pop_front();
       lock.unlock();
+      if (wire_) {
+        const auto packets = EncodeWire(m);
+        unsigned sent = 0;
+        for (const auto& packet : packets) {
+          if (bus_.IsAvailable() && bus_.Publish("aibox.pipeline.tracks", packet)) ++sent;
+        }
+        lock.lock();
+        tracks_sent_ += sent;
+        drops_ += packets.empty() ? 1 : packets.size() - sent;
+        continue;
+      }
       const auto payload = Encode(m);
       const bool sent = !payload.empty() && payload.size() <= 126 * 1024 &&
           (m.face || Clock::now() - m.created < 2s) && bus_.IsAvailable() &&
@@ -1264,7 +2115,23 @@ class Manager {
   const std::chrono::seconds visit_history_{Limit("AIBOX_OSNET_VISIT_HISTORY_SECONDS", 120, 86400)};
   const reid::BodyIdentityPolicy gallery_policy_ = GalleryPolicy();
   const bool local_ = LocalTrackSamplesEnabled();
-  const bool adaptive_ = local_ && AdaptiveBodySampling();
+  const bool wire_ = TrackWireEnabled();
+  const bool crop_enabled_ = g_strcmp0(g_getenv("AIBOX_TRACK_FACE_CROP"), "1") == 0;
+  const std::set<std::string> face_only_cameras_ = Cameras("AIBOX_TRACK_FACE_ONLY_CAMERAS");
+  const std::set<std::string> occupancy_cameras_ = Cameras("AIBOX_TRACK_OCCUPANCY_CAMERAS");
+  bool runtime_dirty_ = true;
+  const std::string process_session_ = wire_ ? Owned(g_uuid_string_random()) : std::string{};
+  const bool adaptive_ = AdaptiveBodySampling();
+  const bool trace_boxes_ = g_strcmp0(g_getenv("AIBOX_TRACE_BOXES"), "1") == 0;
+  const bool ground_review_ = Limit("AIBOX_OSNET_GROUND_REVIEW", 0, 1, 0) != 0;
+  const float ground_appearance_floor_ = Setting("AIBOX_OSNET_GROUND_APPEARANCE_FLOOR", .88f);
+  const std::map<std::string, reid::GroundCamera> ground_models_ =
+      reid::ParseGroundCameras(g_getenv("AIBOX_GROUND_CAMERAS"));
+  const reid::GroundPolicy ground_policy_{
+      Limit("AIBOX_OSNET_GROUND_SYNC_MS", 160, 300, 40),
+      Limit("AIBOX_OSNET_GROUND_RADIUS_CM", 65, 120, 20) / 100.,
+      Setting("AIBOX_OSNET_GROUND_MIN_COSINE", .50f),
+      Setting("AIBOX_OSNET_GROUND_SEED_COSINE", .70f)};
   const std::string box_run_ = local_ ? Owned(g_uuid_string_random()) : std::string{};
   static constexpr size_t kBodyQueue = 24;
   std::unique_ptr<media::TrackSampleWriter> writer_;
@@ -1274,6 +2141,7 @@ class Manager {
   std::map<std::string, ClosingTrack> closing_;
   std::vector<std::pair<uint64_t, std::string>> revoked_;
   uint64_t next_temporary_ = 1;
+  uint64_t next_serial_ = 1;
   std::map<std::string, std::deque<Visit>> visits_;
   std::thread identity_worker_;
   Timing observe_wait_, observe_hold_, body_queue_time_, body_compute_, identity_compute_;
@@ -1296,16 +2164,25 @@ std::shared_ptr<Manager> active;
 }  // namespace
 
 bool TracksEnabled() { return g_strcmp0(g_getenv("AIBOX_TRACKS_ENABLED"), "1") == 0; }
+bool TrackWireEnabled() {
+  return TracksEnabled() && g_strcmp0(g_getenv("AIBOX_TRACK_WIRE"), "1") == 0;
+}
 bool LocalTrackSamplesEnabled() {
   return TracksEnabled() && g_strcmp0(g_getenv("AIBOX_LOCAL_SAMPLE_OUTPUT"), "1") == 0;
 }
 bool AdaptiveBodySampling() {
-  return LocalTrackSamplesEnabled() && g_strcmp0(g_getenv("AIBOX_OSNET_ADAPTIVE_SAMPLING"), "1") == 0;
+  return TrackWireEnabled() || (LocalTrackSamplesEnabled() &&
+      g_strcmp0(g_getenv("AIBOX_OSNET_ADAPTIVE_SAMPLING"), "1") == 0);
 }
 
 unsigned TrackerFps() {
   const char* value = g_getenv("AIBOX_TRACKER_FPS");
-  return value && *value ? std::clamp(std::atoi(value), 6, 8) : 8;
+  return value && *value ? std::clamp(std::atoi(value), 6, TrackWireEnabled() ? 15 : 8) : 8;
+}
+
+unsigned TrackingInputFps(const std::string& camera_id) {
+  if (!TrackWireEnabled()) return 0;
+  return Cameras("AIBOX_TRACK_OCCUPANCY_CAMERAS").count(camera_id) ? 2 : TrackerFps();
 }
 
 TrackingRun::TrackingRun(adapter::NatsAdapter& bus, std::string media_dir) {
@@ -1334,7 +2211,8 @@ PpeFrameCallback TrackFrames() {
       // Use the muxed buffer timestamp also seen by qtifaceinfer. The source
       // metadata PTS can belong to the pre-mux time domain.
       if (buffer) pts = GST_BUFFER_PTS(buffer);
-      run->Observe(name, {id, timestamps->Lookup(name, id), w, h, pts}, people, epoch, buffer);
+      const auto capture = timestamps->LookupTime(name, id);
+      run->Observe(name, {id, capture.unix_ms, w, h, pts, capture.monotonic_ms}, people, epoch, buffer);
     }
   };
 }
@@ -1346,7 +2224,7 @@ bool AttachTrackSignals(GstElement* element) {
       G_CALLBACK(+[](GstElement*, GstStructure* request, gpointer) {
         if (auto run = std::atomic_load(&active)) run->Roi(request);
       }), nullptr);
-  if (LocalTrackSamplesEnabled()) {
+  if (LocalTrackSamplesEnabled() || TrackWireEnabled()) {
     if (!g_signal_lookup("face-candidate", G_OBJECT_TYPE(element))) return false;
     g_signal_connect(element, "face-candidate",
         G_CALLBACK(+[](GstElement*, GstStructure* request, gpointer) {

@@ -90,6 +90,11 @@ include=tracking/face_policy.txt
 # Face requires in-process AdaFace. Body requires OSNet enabled.
 enabled=1
 local_sample_output=1
+# 16 Dec wire output. Enable after the bridge supports inline face samples.
+uplink_16dec=0
+face_crop=0
+face_only_cameras=
+occupancy_cameras=
 face_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
 body_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
 fps=8

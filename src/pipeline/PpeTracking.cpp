@@ -236,6 +236,52 @@ gboolean RemoveTrackerOnlyRois(GstBuffer*, GstMeta** meta, gpointer) {
   return TRUE;
 }
 
+void AttachHeadBoxes(GstBuffer* buffer, guint width, guint height,
+                     std::vector<PpeTrackedPerson>& people) {
+  static const auto head = g_quark_from_static_string("head");
+  gpointer iterator = nullptr;
+  while (auto* roi = NextRoi(buffer, &iterator)) {
+    if (roi->roi_type != head || roi->x >= width || roi->y >= height || !roi->w || !roi->h)
+      continue;
+    const auto* params = gst_video_region_of_interest_meta_get_param(roi, kDetectionParam);
+    if (!params) continue;
+    double confidence = 0;
+    if (!gst_structure_get_double(params, "confidence", &confidence)) {
+      const auto* value = gst_structure_get_value(params, "confidence");
+      if (!value || !G_VALUE_HOLDS_FLOAT(value)) continue;
+      confidence = g_value_get_float(value);
+    }
+    if (!std::isfinite(confidence) || confidence < 0 || confidence > 100) continue;
+    PpeTrackedPerson* owner = nullptr;
+    bool ambiguous = false;
+    for (auto& person : people) {
+      if (roi->x < person.x || roi->y < person.y ||
+          double(roi->x) + roi->w > double(person.x) + person.width ||
+          double(roi->y) + roi->h > person.y + .65 * person.height)
+        continue;
+      if (owner) { ambiguous = true; break; }
+      owner = &person;
+    }
+    if (owner && !ambiguous && (!owner->head || confidence / 100. > owner->head->confidence)) {
+      owner->head = PpeTrackedHead{roi->x, roi->y, std::min(roi->w, width-roi->x),
+                                   std::min(roi->h, height-roi->y),
+                                   static_cast<float>(confidence / 100.)};
+    }
+  }
+}
+
+void MarkOccludedFeet(std::vector<PpeTrackedPerson>& people) {
+  for (auto& person : people) {
+    const double x = person.x + .5 * person.width;
+    const double y = double(person.y) + person.height;
+    person.foot_occluded = std::any_of(people.begin(), people.end(), [&](const auto& other) {
+      return other.track_id != person.track_id && x >= other.x &&
+          x <= double(other.x) + other.width && y >= other.y &&
+          y < double(other.y) + other.height;
+    });
+  }
+}
+
 std::vector<Detection> FindDetections(GstBuffer* buffer, bool include_private,
                                       bool& has_private) {
   static const GQuark human = g_quark_from_static_string("human");
@@ -533,6 +579,8 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
       people.push_back({d.tracking_id, d.x, d.y, std::min(d.w, width - d.x),
                         std::min(d.h, height - d.y), static_cast<float>(d.confidence / 100.0)});
     }
+    AttachHeadBoxes(buffer, width, height, people);
+    MarkOccludedFeet(people);
     try {
       probe.callback(camera->first, frame_id, pts, width, height, people,
                      copy ? copy.get() : buffer, session.reid_epoch);

@@ -14,6 +14,22 @@ cd "$AIBOX_ROOT" || { echo ROOT_MISSING="$AIBOX_ROOT"; exit 3; }
 
 echo "AIBOX_ROOT=$AIBOX_ROOT NPROC=$NPROC"
 
+# The 165 QTI converter opens libfastcvopt.so by name, but the OS ships
+# only SONAME .so.1. runtime_graphics_env.sh searches this private directory.
+PPE_CONFIG="$AIBOX_ROOT/config_snapshots/unified_rtsp/models/ppe.txt"
+FCV_SONAME=/lib/aarch64-linux-gnu/libfastcvopt.so.1
+FCV_ALIAS="$AIBOX_ROOT/runtime_vendor_libs/libfastcvopt.so"
+if [ -f "$PPE_CONFIG" ] && grep -Eq '^[[:space:]]*engine[[:space:]]*=[[:space:]]*fcv[[:space:]]*$' "$PPE_CONFIG"; then
+  if [ ! -e "$FCV_ALIAS" ] && [ -f "$FCV_SONAME" ] && [ ! -e "${FCV_SONAME%.1}" ]; then
+    mkdir -p "$AIBOX_ROOT/runtime_vendor_libs" && ln -sT "$FCV_SONAME" "$FCV_ALIAS" || exit 7
+  fi
+  if ! LD_LIBRARY_PATH="$AIBOX_ROOT/runtime_vendor_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+       python3 -B -c 'import ctypes; ctypes.CDLL("libfastcvopt.so")'; then
+    echo "FastCV unavailable for $PPE_CONFIG" >&2
+    exit 7
+  fi
+fi
+
 echo "== cmake configure build_unified =="
 CMAKE_ARGS=()
 [ -z "${AIBOX_QNN_INCLUDE_DIR:-}" ] || CMAKE_ARGS+=("-DAIBOX_QNN_INCLUDE_DIR=$AIBOX_QNN_INCLUDE_DIR")

@@ -1,4 +1,18 @@
 [osnet]
+# 标定表文件名（不含 .txt）。仅匹配原始七路 WILDTRACK 地址与 1920×1080。切换现场设 off。
+ground_profile=wildtrack
+# 两机位配对点允许的采集时间差（毫秒），超限则放弃该点。
+ground_sync_ms=160
+# 多帧脚点平均距离上限（厘米），附近有竞争轨迹时放弃关联。
+ground_radius_cm=65
+# 仅在多帧空间与运动一致时允许的最低人体相似度，独立于全库检索。
+ground_min_cosine=0.50
+# 两条都没有正式号的轨迹同时建立共享 ID 所需的最低外观相似度。还必须通过多帧位置、运动和竞争检查。
+ground_seed_cosine=0.70
+# 标定区内缺少位置佐证时，单靠外观复用旧身份的最低余弦分数。
+ground_appearance_floor=0.88
+# 仅对还没有其他机位支持的新号进行跨镜复核。两次位置判断指向同一已有身份才允许纠正。0 关闭。
+ground_review=1
 # 共享身份匹配阈值。余弦分数和候选分差都通过才可复用已有编号。
 similarity=0.70
 # 最佳候选领先第二候选的最小分差。
@@ -39,10 +53,10 @@ max_pending_embeddings=2
 pending_timeout_ms=5000
 # 连续多少个近期一致且与当前身份不符的样本触发纠错。
 correction_samples=3
-# 共享图库最多保留多少身份。0 表示不设上限，仅当前进程内保留。
-gallery_capacity=0
-# 身份闲置过期秒数。0 表示关闭。
-gallery_ttl_seconds=0
+# 共享图库身份上限。满库时仅淘汰最久未使用的非活跃身份。0 表示不设上限。
+gallery_capacity=4096
+# 身份闲置过期秒数。活跃和短暂失踪轨迹受保护。0 表示关闭过期。
+gallery_ttl_seconds=600
 # 同镜历史访问记录保留秒数，独立于身份 TTL。
 visit_history_seconds=120
 # 优先补齐证据，根据推理槽和质量队列的余量接纳请求。

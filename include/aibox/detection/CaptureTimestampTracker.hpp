@@ -19,6 +19,11 @@ class CaptureTimestampTracker {
   static CaptureTimestampTracker* GetProcessInstance();
 
   void Record(const std::string& camera_id, uint64_t frame_id, uint64_t unix_ms);
+  struct CaptureTime {
+    uint64_t unix_ms = 0;
+    uint64_t monotonic_ms = 0;
+  };
+  CaptureTime LookupTime(const std::string& camera_id, uint64_t frame_id) const;
   uint64_t Lookup(const std::string& camera_id, uint64_t frame_id) const;
   uint64_t Take(const std::string& camera_id, uint64_t frame_id);
 
@@ -33,6 +38,7 @@ class CaptureTimestampTracker {
   struct Entry {
     uint64_t frame_id = 0;
     uint64_t unix_ms = 0;
+    uint64_t monotonic_ms = 0;
   };
 
   mutable std::mutex mu_;

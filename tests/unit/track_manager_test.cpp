@@ -94,8 +94,8 @@ void Face(GstElement* element, const char* camera, guint64 frame, guint id, doub
       "quality", G_TYPE_DOUBLE, quality, "score", G_TYPE_DOUBLE, .94,
       "aligned_bgr", G_TYPE_BYTES, crop, "embedding", G_TYPE_BYTES, feature, nullptr);
   gboolean accepted = TRUE;
-  if (LocalTrackSamplesEnabled()) {
-    gst_structure_set(sample, "geometry", G_TYPE_DOUBLE, .85, nullptr);
+  gst_structure_set(sample, "geometry", G_TYPE_DOUBLE, .85, nullptr);
+  if (LocalTrackSamplesEnabled() && !TrackWireEnabled()) {
     gst_structure_remove_field(sample, "quality");
     g_signal_emit_by_name(element, "face-candidate", sample);
     accepted = FALSE;
@@ -361,6 +361,12 @@ void Replay(GstElement* element, CaptureTimestampTracker& stamps,
 }
 
 void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::NatsAdapter& bus) {
+  stamps.Record("clock", 1, kBase);
+  stamps.Record("clock", 2, kBase - 500);
+  const auto before = stamps.LookupTime("clock", 1);
+  const auto after = stamps.LookupTime("clock", 2);
+  Check(before.monotonic_ms && after.monotonic_ms >= before.monotonic_ms &&
+        before.unix_ms == kBase && after.unix_ms == kBase - 500, "wall correction independent of ReID clock");
   g_setenv("AIBOX_BODY_CAMERAS", "A,B,C", TRUE);
   g_setenv("AIBOX_OSNET_CAMERA_SAMPLE_MS", "1", TRUE);
   g_setenv("AIBOX_OSNET_PENDING_SAMPLE_MS", "1", TRUE);
@@ -374,7 +380,8 @@ void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::N
   image->height = 200;
   image->rgb.resize(80*200*3, 128);
   std::map<std::string, unsigned> frames;
-  const auto push = [&](const char* camera, const std::array<float, 512>* embedding = nullptr) {
+  const auto push = [&](const char* camera, const std::array<float, 512>* embedding = nullptr,
+                        guint local_id = 1, bool include_previous = false) {
     using Buffer = std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)>;
     const unsigned number = ++frames[camera];
     const auto pts = number * GST_SECOND/8;
@@ -382,9 +389,11 @@ void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::N
     Buffer buffer(gst_buffer_new(), gst_buffer_unref);
     GST_BUFFER_PTS(buffer.get()) = pts;
     auto* roi = gst_buffer_add_video_region_of_interest_meta(buffer.get(), "human", 100, 50, 80, 200);
-    auto* tracking = gst_structure_new(kPpeTrackRoiParam, kPpeTrackIdField, G_TYPE_UINT, 1, nullptr);
+    auto* tracking = gst_structure_new(kPpeTrackRoiParam, kPpeTrackIdField, G_TYPE_UINT, local_id, nullptr);
     gst_video_region_of_interest_meta_add_param(roi, tracking);
-    callback(camera, number, pts, kWidth, kHeight, {{1, 100, 50, 80, 200, .92f}}, buffer.get(), 8);
+    std::vector<PpeTrackedPerson> people{{local_id, 100, 50, 80, 200, .92f}};
+    if (include_previous) people.push_back({2, 300, 50, 80, 200, .92f});
+    callback(camera, number, pts, kWidth, kHeight, people, buffer.get(), 8);
     if (embedding) {
       uint64_t token = 0;
       for (unsigned attempt = 0; attempt < 20 && !token; ++attempt) {
@@ -393,7 +402,7 @@ void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::N
       }
       Check(token != 0, "obtain provisional-test sample slot");
       aibox::adaface::Result result{};
-      result.request.face_index = 1;
+      result.request.face_index = local_id;
       result.request.frame_id = number;
       result.request.pts_ns = pts;
       g_strlcpy(result.request.camera_id, camera, sizeof(result.request.camera_id));
@@ -426,6 +435,23 @@ void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::N
   push("C", &second);
   Check(push("C").first == b.first, "three coherent contradictions correct the binding");
   run.Stop();
+  g_setenv("AIBOX_OSNET_EVIDENCE_POLICY", "1", TRUE);
+  g_setenv("AIBOX_OSNET_MAX_PENDING_EMBEDDINGS", "2", TRUE);
+  TrackingRun fragments(bus);
+  callback = TrackFrames();
+  const auto origin = identify("A", first);
+  Check(origin.first, "seed fragment");
+  for (unsigned i = 0; i < 5; ++i) push("A", nullptr, 2);
+  push("A", &first, 2);
+  Check(!push("A", nullptr, 2).first, "one sample cannot take a reserved identity");
+  push("A", &first, 2);
+  Check(push("A", nullptr, 2).first == origin.first, "late samples repair a published fragment");
+  push("A", nullptr, 3, true);
+  for (unsigned i = 0; i < 5; ++i) push("A", nullptr, 3);
+  push("A", &first, 3);
+  push("A", &first, 3);
+  Check(push("A", nullptr, 3).first != origin.first, "coframe blocks even a perfect appearance match");
+  fragments.Stop();
 }
 
 struct Life {
@@ -519,6 +545,152 @@ void Validate() {
   Check(faces == 1 && life.at("F").starts.count(face_track) && life.at("F").sessions.count(face_session),
         "best face belongs to its track and session");
 }
+void Uplink(GstElement* element, CaptureTimestampTracker& stamps, aibox::adapter::NatsAdapter& bus) {
+  TrackingRun run(bus);
+  auto callback = TrackFrames();
+  PpeTrackedPerson person{1, 100, 40, 80, 220, .96f,
+                          PpeTrackedHead{110, 45, 40, 55, .91f}};
+  const auto frame = [&](const char* camera, uint64_t id, std::vector<PpeTrackedPerson> people,
+                         uint64_t epoch = 1) {
+    stamps.Record(camera, id, kBase + id * 125);
+    callback(camera, id, id * GST_SECOND / 8, kWidth, kHeight, people, nullptr, epoch);
+  };
+  const auto body = [&](uint64_t id, bool expected) {
+    uint64_t request = 0;
+    const auto pts = id * GST_SECOND / 8;
+    const auto selected = SelectBody("F", 1, id, pts, &request);
+    const auto track = static_cast<uint32_t>(selected);
+    Check((track == 1 && request != 0) == expected, "first / every tenth processed frame");
+    if (!expected) return;
+    auto image = std::make_shared<aibox::media::SampleImage>();
+    image->width = 80;
+    image->height = 220;
+    image->rgb.resize(80 * 220 * 3);
+    for (unsigned i=0; i<80*220; ++i)
+      for (unsigned channel=0; channel<3; ++channel)
+        image->rgb[i*3+channel] = ((i/80+i%80)&1) ? 255 : 0;
+    aibox::adaface::Result r{};
+    r.request.face_index = track;
+    r.request.frame_id = id;
+    r.request.pts_ns = pts;
+    g_strlcpy(r.request.camera_id, "F", sizeof(r.request.camera_id));
+    r.embedding[1] = 2;
+    AcceptBody("F", 1, r, request, image);
+  };
+  frame("F", 1, {person});
+  body(1, true);
+  Check(Roi(element, "F", 1) == 1, "first face ROI");
+  Face(element, "F", 1, 1, .72, 0);
+  for (uint64_t id = 2; id <= 11; ++id) {
+    if (id == 3 || id == 7 || id == 11) std::this_thread::sleep_for(505ms);
+    auto peer = person;
+    peer.track_id = 2;
+    peer.x = 300;
+    frame("F", id, id == 3 ? std::vector<PpeTrackedPerson>{person,peer} :
+                             std::vector<PpeTrackedPerson>{person});
+    if (id == 10 || id == 11) body(id, id == 11);
+    if (id == 7 || id == 11) {
+      Check(Roi(element, "F", id) == 1, "later face ROI");
+      Face(element, "F", id, 1, id == 7 ? .80 : .96, static_cast<unsigned>(id));
+    }
+  }
+  std::this_thread::sleep_for(100ms);
+  frame("F", 12, {person});
+  for (uint64_t id = 13; id <= 45; ++id) frame("F", id, {});
+  {
+    std::lock_guard lock(recorder);
+    Check(std::none_of(published.begin(), published.end(), [](const auto& packet) {
+      return packet.second.find("\"frame_id\":12,") != std::string::npos &&
+             packet.second.find("\"event\":\"end\"") != std::string::npos;
+    }), "track cannot end on the 33rd miss");
+  }
+  frame("F", 46, {});
+  Check(Roi(element, "F", 46) == 0, "no body ROI after misses");
+  // A new frame permits an unassociated face request after the camera throttle.
+  std::this_thread::sleep_for(215ms);
+  frame("F", 47, {});
+  auto* request = gst_structure_new("person-roi", "camera_id", G_TYPE_STRING, "F",
+      "frame_id", G_TYPE_UINT64, guint64(47), "pts_ns", G_TYPE_UINT64, 47 * GST_SECOND / 8,
+      "frame_width", G_TYPE_UINT, kWidth, "frame_height", G_TYPE_UINT, kHeight, nullptr);
+  g_signal_emit_by_name(element, "person-roi", request);
+  gboolean solo = FALSE;
+  Check(gst_structure_get_boolean(request, "face_only", &solo) && solo, "unassociated face route");
+  gst_structure_free(request);
+  Face(element, "F", 47, 0, .81, 3);
+  frame("M", 1, {person});
+  std::this_thread::sleep_for(1100ms);
+  frame("M", 5, {});
+  std::this_thread::sleep_for(350ms);
+  run.Stop();
+  auto parser = std::unique_ptr<JsonParser,decltype(&g_object_unref)>(json_parser_new(), g_object_unref);
+  std::string first_id;
+  std::set<gint64> faces, bodies;
+  unsigned person_ends = 0, solo_starts = 0, solo_ends = 0, session_ends = 0;
+  bool reused = false, feet = false, co_visible = false, occupancy = false, empty = false;
+  for (const auto& [subject, packet] : published) {
+    Check(subject != kFaces && packet.size() <= 120*1024, "only contract uplink subjects and size");
+    Check(json_parser_load_from_data(parser.get(), packet.c_str(), -1, nullptr), "valid uplink JSON");
+    auto* top = json_node_get_object(json_parser_get_root(parser.get()));
+    if (subject == "aibox.pipeline.status") {
+      auto* cameras = json_object_get_array_member(top, "cameras");
+      for (guint i=0; i<json_array_get_length(cameras); ++i) {
+        auto* camera = json_array_get_object_element(cameras, i);
+        if (std::string(json_object_get_string_member(camera, "camera_id")) != "M" ||
+            json_object_get_null_member(camera, "occupied")) continue;
+        if (json_object_get_boolean_member(camera, "occupied")) occupancy = true;
+        else empty = true;
+      }
+      continue;
+    }
+    Check(subject == kTracks && std::string(json_object_get_string_member(top,"camera_id")) == "F",
+          "M1 only sends local status");
+    auto* rows = json_object_get_array_member(top,"objects");
+    if (!json_array_get_length(rows)) { ++session_ends; continue; }
+    for (guint i=0; i<json_array_get_length(rows); ++i) {
+      auto* row = json_array_get_object_element(rows,i);
+      const std::string event = json_object_get_string_member(row,"event");
+      const auto id = json_object_get_string_member(row,"id");
+      auto* face = json_object_has_member(row,"face") ? json_object_get_object_member(row,"face") : nullptr;
+      if (std::string(json_object_get_string_member(row,"type")) == "face") {
+        Check(json_object_get_null_member(row,"bbox") && !json_object_has_member(row,"embedding"),
+              "face-only has no body geometry");
+        if (event=="start") ++solo_starts;
+        if (event=="end") ++solo_ends;
+        continue;
+      }
+      if (event=="start" && json_object_get_int_member(top,"frame_id")==1) {
+        first_id=id;
+        feet=json_object_get_boolean_member(row,"foot_point_valid") &&
+             !json_object_get_null_member(row,"head_bbox");
+      }
+      if (first_id!=id) continue;
+      co_visible = co_visible || json_array_get_length(json_object_get_array_member(row,"covisible_track_ids"))>0;
+      if (json_object_has_member(row,"embedding")) {
+        const auto sample = json_object_get_int_member(row,"embedding_frame_id");
+        Check(sample==1 || sample==11, "body capture is the selected source frame");
+        Check(json_array_get_length(json_object_get_array_member(row,"embedding"))==512, "512-D OSNet");
+        bodies.insert(json_object_get_int_member(row,"sample_index"));
+      }
+      if (event=="end") {
+        ++person_ends;
+        Check(json_object_get_int_member(top,"frame_id")==12 &&
+              json_object_get_int_member(top,"timestamp_ms")==gint64(kBase+12*125),
+              "end retains the original last observation after miss 34");
+        Check(face && json_object_has_member(face,"crop_jpeg"), "closing JPEG inline");
+        reused = faces.count(json_object_get_int_member(face,"sample_index")) == 1 &&
+                 json_object_get_int_member(face,"frame_id")==11;
+      } else if (face) {
+        Check(!json_object_has_member(face,"crop_jpeg"), "JPEG only on end");
+        faces.insert(json_object_get_int_member(face,"sample_index"));
+      }
+    }
+  }
+  Check(TrackingInputFps("M") == 2 && TrackingInputFps("F") == 8, "camera analysis cadence");
+  Check(feet && co_visible && person_ends==1 && faces.size()==3 && bodies.size()==2 && reused &&
+        solo_starts==1 && solo_ends==1 && session_ends==1 && occupancy && empty,
+        "complete wire contract across body, face, closeup and M1");
+}
+
 }  // namespace
 
 namespace aibox::adapter {
@@ -547,11 +719,26 @@ int main(int argc, char** argv) {
   g_setenv("AIBOX_BODY_CAMERAS", "A,B,C,epoch,late", TRUE);
   const bool local = argc >= 2 && std::string(argv[1]) == "--replay";
   g_setenv("AIBOX_LOCAL_SAMPLE_OUTPUT", local ? "1" : "0", TRUE);
+  const bool uplink = argc >= 2 && std::string(argv[1]) == "--uplink";
+  g_setenv("AIBOX_TRACK_WIRE", uplink ? "1" : "0", TRUE);
+  if (uplink) {
+    g_setenv("AIBOX_FACE_CAMERAS", "F", TRUE);
+    g_setenv("AIBOX_BODY_CAMERAS", "F", TRUE);
+    g_setenv("AIBOX_TRACK_FACE_ONLY_CAMERAS", "F", TRUE);
+    g_setenv("AIBOX_TRACK_OCCUPANCY_CAMERAS", "M", TRUE);
+    g_setenv("AIBOX_TRACK_FACE_CROP", "1", TRUE);
+  }
   auto* element = GST_ELEMENT(g_object_new(test_face_get_type(), nullptr));
   Check(AttachTrackSignals(element), "attach ROI and face signals");
   aibox::adapter::NatsAdapter bus;
   CaptureTimestampTracker stamps;
   CaptureTimestampTracker::SetProcessInstance(&stamps);
+  if (uplink) {
+    Uplink(element, stamps, bus);
+    CaptureTimestampTracker::SetProcessInstance(nullptr);
+    gst_object_unref(element);
+    return 0;
+  }
   if (local) {
     Replay(element, stamps, bus, argc == 3 ? argv[2] : nullptr);
     ProvisionalAndCorrection(stamps, bus);

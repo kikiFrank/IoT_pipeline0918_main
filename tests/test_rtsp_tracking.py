@@ -33,6 +33,18 @@ class TrackingConfigTest(unittest.TestCase):
         self.entry.write_text(text, encoding="utf-8")
         return load_split_config(self.entry)
 
+    def test_ground_requires_exact_sources(self):
+        config = load_split_config(self.entry)
+        config["osnet"]["ground_profile"] = "wildtrack"
+        config["cameras"] = {f"cam-{i:03}": {"source": f"rtsp://192.168.50.59:8554/cam{i}"}
+                             for i in range(1, 8)}
+        self.assertEqual(len(supervisor.ground_cameras(config).splitlines()), 7)
+        config["cameras"]["cam-002"]["source"] = "rtsp://localhost/other"
+        self.assertFalse(supervisor.ground_cameras(config))
+        config["osnet"]["ground_profile"] = "../invalid"
+        with self.assertRaises(ValueError):
+            supervisor.ground_cameras(config)
+
     def test_tracking_once_per_cnn_and_no_disabled_models(self):
         original = load_split_config(self.entry)
         config = self.configure(
@@ -55,7 +67,7 @@ class TrackingConfigTest(unittest.TestCase):
             "AIBOX_TRACK_FACE_FRONT_EYE_RATIO": "0.18",
         })
         policy = workers["osnet"]["policy"]
-        self.assertEqual((policy["gallery_capacity"], policy["gallery_ttl_seconds"]), (0, 0))
+        self.assertEqual((policy["gallery_capacity"], policy["gallery_ttl_seconds"]), (4096, 600))
         self.assertEqual((policy["similarity"], policy["new_person_ceiling"]), (0.70, 0.66))
         self.assertEqual((policy["margin"], policy["reconnect_margin"]), (0.02, 0.06))
         self.assertEqual((policy["adaptive_sampling"], policy["evidence_policy"]), (1, 1))
@@ -124,6 +136,24 @@ class TrackingConfigTest(unittest.TestCase):
         self.assertNotIn("AIBOX_LOCAL_SAMPLE_OUTPUT", supervisor.tracking_environment(config))
         config["tracking"]["local_sample_output"] = "yes"
         with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
+            supervisor.tracking_environment(config)
+
+    def test_16dec_profile_renders_footage_rates_and_roles(self):
+        config = self.configure(tracking={"enabled": 1, "local_sample_output": 0,
+                                          "uplink_16dec": 1, "fps": 15, "face_crop": 0,
+                                          "face_cameras": "cam-001", "face_only_cameras": "cam-001",
+                                          "body_cameras": "cam-001", "occupancy_cameras": "cam-002"})
+        supervisor.validate(config)
+        workers = {spec["name"]: spec for spec in supervisor.render(config, self.run)}
+        tracking = workers["cnn"]["tracking"]
+        self.assertEqual(tracking["AIBOX_TRACK_WIRE"], "1")
+        self.assertEqual(tracking["AIBOX_TRACK_FACE_CROP"], "0")
+        self.assertEqual(tracking["AIBOX_TRACK_FACE_ONLY_CAMERAS"], "cam-001")
+        self.assertEqual(tracking["AIBOX_TRACK_OCCUPANCY_CAMERAS"], "cam-002")
+        self.assertIn("frequency=67", (self.run / "config/cam-001.txt").read_text())
+        self.assertIn("frequency=500", (self.run / "config/cam-002.txt").read_text())
+        config["tracking"]["occupancy_cameras"] = "cam-001"
+        with self.assertRaisesRegex(ValueError, "occupancy_cameras must be separate"):
             supervisor.tracking_environment(config)
 
     def test_invalid_camera_and_dependencies_rejected(self):

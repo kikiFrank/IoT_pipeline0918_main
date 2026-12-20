@@ -139,6 +139,23 @@ void Run(bool enabled) {
     Check(out.public_id && out.public_id != initial_id, "25 misses retire the old track");
     push("A", 1, 88);
     Check(out.epoch && out.epoch != epoch, "frame rewind resets the camera epoch");
+    // Synthetic post-occlusion competition. A lost track has perfect IoU
+    // but the uninterrupted track is only two pixels away.
+    const auto competing = [&](guint frame, std::initializer_list<guint> xs) {
+      out = {};
+      auto* buffer = gst_buffer_new();
+      GST_BUFFER_PTS(buffer) = frame * GST_SECOND / 8;
+      gst_buffer_add_aibox_frame_meta(buffer, "B", frame, "ppe", "group", 0, GST_BUFFER_PTS(buffer));
+      for (auto x : xs) AddBox(buffer, kPpeTrackerOnlyRoi, x, 65);
+      Check(gst_pad_push(source, buffer) == GST_FLOW_OK, "competing frame");
+      Check(out.people.size() == xs.size(), "one owner per detection");
+    };
+    competing(2, {100,102});
+    competing(3, {100,102});
+    competing(4, {102});
+    const auto live = out.people.front().track_id;
+    competing(5, {100});
+    Check(out.people.front().track_id == live, "lost prediction cannot steal a strong live match");
   }
   gst_pad_unlink(source, sink);
   gst_pad_set_active(sink, FALSE);

@@ -4,8 +4,13 @@
 
 ## CTest 回归
 
+七路实流复核可使用 [WILDTRACK 计分脚本](face_reid/regression/evaluate_wildtrack.py)。输入要求、重连窗口及指标定义见[七路图库验证记录](../docs/validation/2026-12-19-reid.md)。
+
 | 源文件 | CTest | 覆盖 |
 | --- | --- | --- |
+| `unit/ppe_gles_input_test.cpp` | `ppe_gles_input_test` | 直接向 qtimlvconverter 提交 300 帧 NV12 DMA-BUF，验证两种步长、11 次 flush、PTS 和输出灰度。缺少 DMA heap 或转换器时跳过。跟踪标注另用 `--overlay` 验证 |
+| `unit/nv12_overlay_test.cpp` | `nv12_overlay_test` | Linux 上通过真实 qtivideotemplate 验证 NV12 双平面、越界保护、编号、PTS 和 ROI。缺少元素时跳过。有可用 /dev/dma_heap/system 时额外检查 128 帧 DMA 切换和 4 种共享读者场景 |
+| `unit/yolox_input_test.cpp` | `yolox_input_test` | 验证 FastCV 实测色块的范围修正、RGB 转 BGR、全范围直通、补边保护及原 GLES 顺序 |
 | `unit/frame_cache_policy_test.cpp` | `frame_cache_policy_test` | 帧采样、容量、精确与最近帧匹配 |
 | `unit/snapshot_service_test.cpp` | `snapshot_service_test` | 告警抓拍复用、回调和停止竞态 |
 | `unit/pipeline_control_test.cpp` | `pipeline_control_test` | 模拟 GStreamer 管线与 NATS 控制 RPC。通过 `AIBOX_TEST_NATS_URL` 指定隔离的 NATS。未指定地址或连接失败时，CTest 标记跳过 |
@@ -21,6 +26,17 @@ cmake --build build-tests -j3
 AIBOX_TEST_NATS_URL=nats://127.0.0.1:45223 ctest --test-dir build-tests --output-on-failure
 ctest --test-dir build-tests --output-on-failure -R '^(ppe_gesture|light)_postprocess_test$'
 ```
+
+165 板可额外执行以下硬件测试。需将可执行文件路径换成实际的构建目录。
+
+```bash
+export AIBOX_ROOT="$PWD"
+source scripts/runtime_graphics_env.sh
+build_tests/ppe_gles_input_test --gles
+build_tests/ppe_gles_input_test --overlay
+```
+
+`--overlay` 使用真实 qtivoverlay 测试 90 帧，检查两种步长、框与三种编号状态、像素边界及原始 ROI 和 PTS。硬件测试需要 QTI 插件和可用的 DMA heap。
 
 这些测试覆盖代码契约。统一 12 路的 RTSP、4+4 分组和实时场景评分仍通过统一启停入口做板端验收。
 

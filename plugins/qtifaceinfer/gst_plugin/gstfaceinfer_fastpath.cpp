@@ -106,7 +106,7 @@ emit_face_sample (GObject* source, const face_async::TaskRecord& task,
 
 static std::vector<face_infer::FaceResult>
 detect_person_roi (GstFaceInfer* self, const face_async::TaskRecord& task, cl_mem nv12,
-    const face_infer::FramePlaneInfo& plane, guint& track_id, guint64& track_epoch)
+    const face_infer::FramePlaneInfo& plane, guint& track_id, guint64& track_epoch, bool& face_only)
 {
     const guint signal = g_signal_lookup ("person-roi", G_OBJECT_TYPE (self));
     if (!signal || !g_signal_has_handler_pending (self, signal, 0, FALSE)) return {};
@@ -118,6 +118,11 @@ detect_person_roi (GstFaceInfer* self, const face_async::TaskRecord& task, cl_me
         gst_structure_free);
     if (!request) return {};
     g_signal_emit (self, signal, 0, request.get ());
+    gboolean unassociated = FALSE;
+    if (gst_structure_get_boolean (request.get (), "face_only", &unassociated) && unassociated) {
+        face_only = gst_structure_get_uint64 (request.get (), "track_epoch", &track_epoch);
+        return {};
+    }
     aibox::adaface::PersonRoi roi;
     if (!gst_structure_get_uint (request.get (), "track_id", &roi.track_id) ||
         !gst_structure_get_uint64 (request.get (), "track_epoch", &track_epoch) ||
@@ -202,14 +207,17 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
     std::vector<face_infer::FaceResult> roi_faces;
     guint track_id = 0;
     guint64 track_epoch = 0;
+    bool face_only = false;
     if (tracked && priv->adaface_inline) {
         try {
-            roi_faces = detect_person_roi (self, task, nv12_cl, plane, track_id, track_epoch);
+            roi_faces = detect_person_roi (self, task, nv12_cl, plane, track_id, track_epoch, face_only);
+            if (face_only && faces.size () == 1) roi_faces.push_back (faces.front ());
         } catch (const std::exception& error) {
             GST_WARNING_OBJECT (self, "ROI detection failed: %s", error.what ());
         }
     }
-    const bool local = tracked && g_strcmp0 (g_getenv ("AIBOX_LOCAL_SAMPLE_OUTPUT"), "1") == 0;
+    const bool local = tracked && (g_strcmp0 (g_getenv ("AIBOX_LOCAL_SAMPLE_OUTPUT"), "1") == 0 ||
+                                   g_strcmp0 (g_getenv ("AIBOX_TRACK_WIRE"), "1") == 0);
     struct GeometryTiming {
         aibox::TimingStats timing;
         ~GeometryTiming () { timing.Report ("face_geometry"); }
@@ -308,14 +316,14 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
                     return store->current_epoch (caps, stream);
                 },
                 [weak = priv->adaface_result_source, store = priv->result_store, task, track_id, track_epoch,
-                 entries_ref, geometry](
+                 entries_ref, geometry, face_only](
                     const aibox::adaface::InlineAdaFace::ScoredResult& result) {
                     const auto index = result.request.face_index;
                     if (index >= entries_ref->size () ||
                         !store->current_epoch (task.caps_gen, task.stream_gen)) return;
                     auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
                     if (!source) return;
-                    if (track_id)
+                    if (track_id || face_only)
                         emit_face_sample (source, task, (*entries_ref)[index], result, track_id, track_epoch, geometry);
                     else
                         emit_adaface_metadata (source, task, (*entries_ref)[index], result);

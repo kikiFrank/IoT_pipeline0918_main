@@ -71,6 +71,12 @@ struct IdentityObservation {
     size_t history_count = 0;
     bool settle = false;
     std::chrono::milliseconds observed_for{0};
+    // A calibrated scene has independent location evidence for contemporaneous tracks.
+    float appearance_floor = 0;
+    bool corroborated_views = false;
+    std::set<uint64_t> reserved{};
+    std::set<uint64_t> incompatible{};
+    uint64_t rejected = 0;
 };
 
 struct IdentityDecision {
@@ -79,6 +85,9 @@ struct IdentityDecision {
     float score = -1;
     float margin = 0;
     const char* reason = "insufficient_evidence";
+    uint64_t candidate = 0, blocked = 0;
+    float blocked_score = -1;
+    const char* veto = "none";
 };
 
 // Accessed only by the identity worker.
@@ -93,8 +102,12 @@ public:
     void Revoke(uint64_t id, const std::string& track);
     float Score(uint64_t id, const BodyFeature& query) const;
     void Expire(Time now, const std::set<uint64_t>& active);
+    bool Contains(uint64_t id) const { return identities_.count(id) != 0; }
     size_t Size() const { return identities_.size(); }
     size_t TemplateCount() const { return template_count_; }
+    size_t EvictedCount() const { return evicted_count_; }
+    size_t ExpiredCount() const { return expired_count_; }
+    size_t EmptyReclaimedCount() const { return empty_reclaimed_count_; }
 
 private:
     using Samples = std::vector<BodyTemplate>;
@@ -109,6 +122,9 @@ private:
     BodyIdentityPolicy policy_;
     std::map<uint64_t, Identity> identities_;
     size_t template_count_ = 0;
+    size_t evicted_count_ = 0;
+    size_t expired_count_ = 0;
+    size_t empty_reclaimed_count_ = 0;
     uint64_t next_id_ = 1;
 };
 

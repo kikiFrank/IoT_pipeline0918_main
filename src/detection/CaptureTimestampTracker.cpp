@@ -29,7 +29,9 @@ void CaptureTimestampTracker::Record(const std::string& camera_id,
   const std::string key = camera_id.empty() ? "?" : camera_id;
   std::lock_guard<std::mutex> lock(mu_);
   auto& q = by_camera_[key];
-  q.push_back(Entry{frame_id, unix_ms});
+  const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+  q.push_back(Entry{frame_id, unix_ms, static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())});
   while (q.size() > kPerCameraBound) q.pop_front();
   auto& history = recent_[key];
   history.push_back(q.back());
@@ -38,12 +40,17 @@ void CaptureTimestampTracker::Record(const std::string& camera_id,
 }
 
 uint64_t CaptureTimestampTracker::Lookup(const std::string& camera_id, uint64_t frame_id) const {
+  return LookupTime(camera_id, frame_id).unix_ms;
+}
+
+CaptureTimestampTracker::CaptureTime CaptureTimestampTracker::LookupTime(
+    const std::string& camera_id, uint64_t frame_id) const {
   std::lock_guard<std::mutex> lock(mu_);
   const auto found = recent_.find(camera_id);
-  if (found == recent_.end()) return 0;
+  if (found == recent_.end()) return {};
   for (auto it = found->second.rbegin(); it != found->second.rend(); ++it)
-    if (it->frame_id == frame_id) return it->unix_ms;
-  return 0;
+    if (it->frame_id == frame_id) return {it->unix_ms, it->monotonic_ms};
+  return {};
 }
 
 uint64_t CaptureTimestampTracker::Take(const std::string& camera_id,
