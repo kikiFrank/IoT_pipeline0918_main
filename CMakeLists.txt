@@ -79,8 +79,8 @@ add_executable(aibox_stream_pipeline_demo ${MAIN_SOURCES})
 
 find_library(AIBOX_QTI_UTILS_LIBRARY NAMES gstqtiutilsbase libgstqtiutilsbase.so.1)
 if(AIBOX_QTI_UTILS_LIBRARY)
-    add_subdirectory(plugins/ppe_tracking)
-    add_dependencies(aibox_stream_pipeline_demo aibox_qtiobjtracker)
+    add_subdirectory(plugins/aiboxppetracker)
+    add_dependencies(aibox_stream_pipeline_demo aibox_ppetracker)
 endif()
 
 find_package(OpenCV REQUIRED COMPONENTS core imgproc)
@@ -149,6 +149,7 @@ pkg_check_modules(PNG REQUIRED libpng)
 find_package(OpenSSL REQUIRED)
 add_library(aibox_track_samples STATIC
     src/reid/BodyIdentityManager.cpp
+    src/reid/ActorGallery.cpp
     src/reid/GroundAssociation.cpp
     src/reid/BodyQuality.cpp
     src/media/TrackSampleWriter.cpp)
@@ -278,6 +279,13 @@ if(BUILD_TESTING)
         set_tests_properties(${target} PROPERTIES TIMEOUT 20)
     endforeach()
     add_test(NAME track_manager_test COMMAND track_manager_test)
+    foreach(kind face body)
+        add_executable(actor_${kind}_test tests/face_reid/20261220_actor_slots/${kind}_test.cpp)
+        target_link_libraries(actor_${kind}_test PRIVATE aibox_track_samples)
+        add_test(NAME actor_${kind}_test COMMAND actor_${kind}_test)
+    endforeach()
+    add_test(NAME actor_replay_test COMMAND track_manager_test --actors)
+    set_tests_properties(actor_replay_test PROPERTIES TIMEOUT 20)
     add_test(NAME track_replay_test COMMAND track_manager_test --replay)
     add_test(NAME track_uplink_16dec_test COMMAND track_manager_test --uplink)
     set_tests_properties(track_manager_test track_replay_test track_uplink_16dec_test PROPERTIES TIMEOUT 20)
@@ -309,6 +317,9 @@ if(BUILD_TESTING)
     add_executable(keyframe_policy_test tests/unit/keyframe_policy_test.cpp)
     target_include_directories(keyframe_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME keyframe_policy_test COMMAND keyframe_policy_test)
+    add_executable(preview_pacer_test tests/face_reid/20261220_actor_slots/preview_pacer_test.cpp)
+    target_include_directories(preview_pacer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME preview_pacer_test COMMAND preview_pacer_test)
 
     add_executable(disabled_cameras_test tests/unit/disabled_cameras_test.cpp)
     target_include_directories(disabled_cameras_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

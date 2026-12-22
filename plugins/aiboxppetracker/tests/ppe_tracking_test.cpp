@@ -78,7 +78,8 @@ void Run(bool enabled) {
       out.people = people;
     };
   }
-  Check(AttachPpeTracking(mux, {"A", "B"}, &error, callback, 8), error.c_str());
+  const bool attached = AttachPpeTracking(mux, {"A", "B"}, &error, callback, 8);
+  Check(attached, error.c_str());
   auto* caps = gst_caps_from_string("video/x-raw,format=NV12,width=640,height=360,framerate=8/1");
   GstSegment segment;
   gst_segment_init(&segment, GST_FORMAT_TIME);
@@ -166,9 +167,24 @@ void Run(bool enabled) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc != 2 && argc != 3) return 2;
   g_setenv("AIBOX_PPE_TRACKER_PLUGIN", argv[1], TRUE);
   gst_init(&argc, &argv);
+  GstElement* official = nullptr;
+  if (argc == 3) {
+    auto* plugin = gst_plugin_load_file(argv[2], nullptr);
+    Check(plugin != nullptr, "load official tracker for coexistence test");
+    official = gst_element_factory_make("qtiobjtracker", nullptr);
+    gst_object_unref(plugin);
+    Check(official != nullptr, "create official tracker");
+  }
   Run(true);
   Run(false);
+  auto* custom = gst_element_factory_make("aiboxppetracker", nullptr);
+  Check(custom != nullptr, "create custom tracker by its own factory name");
+  if (official) {
+    Check(G_OBJECT_TYPE(custom) != G_OBJECT_TYPE(official), "independent tracker types");
+    gst_object_unref(official);
+  }
+  gst_object_unref(custom);
 }

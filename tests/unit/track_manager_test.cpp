@@ -60,7 +60,8 @@ void test_face_class_init(TestFaceClass* klass) {
                g_cclosure_marshal_VOID__BOXED, G_TYPE_NONE, 1, GST_TYPE_STRUCTURE);
 }
 
-guint Roi(GstElement* element, const char* camera, guint64 frame, guint width = kWidth) {
+guint Roi(GstElement* element, const char* camera, guint64 frame, guint width = kWidth,
+          guint offset = 0) {
   auto* request = gst_structure_new("person-roi", "camera_id", G_TYPE_STRING, camera,
       "pts_ns", G_TYPE_UINT64, frame * GST_SECOND / 8,
       "frame_id", G_TYPE_UINT64, frame, "frame_width", G_TYPE_UINT, width,
@@ -71,7 +72,7 @@ guint Roi(GstElement* element, const char* camera, guint64 frame, guint width = 
     guint x, y, w, h;
     Check(gst_structure_get_uint(request, "x", &x) && gst_structure_get_uint(request, "y", &y) &&
           gst_structure_get_uint(request, "width", &w) && gst_structure_get_uint(request, "height", &h) &&
-          !((x | y | w | h) & 1u) && x <= 110 && y <= 60 && x + w >= 150 && y + h >= 100 &&
+          !((x | y | w | h) & 1u) && x <= 110 + offset && y <= 60 && x + w >= 150 + offset && y + h >= 100 &&
           x + w <= width && y + h <= kHeight, "ROI must be NV12-aligned and cover this face");
   }
   gst_structure_free(request);
@@ -79,7 +80,7 @@ guint Roi(GstElement* element, const char* camera, guint64 frame, guint width = 
 }
 
 void Face(GstElement* element, const char* camera, guint64 frame, guint id, double quality,
-          unsigned component, guint64 epoch = 1, guint64 pts_offset = 0) {
+          unsigned component, guint64 epoch = 1, guint64 pts_offset = 0, guint offset = 0) {
   std::array<guint8, 112 * 112 * 3> pixels{};
   std::array<float, aibox::adaface::kFeatureSize> embedding{};
   embedding.at(component) = 3;
@@ -89,8 +90,8 @@ void Face(GstElement* element, const char* camera, guint64 frame, guint id, doub
       "track_epoch", G_TYPE_UINT64, epoch, "pts_ns", G_TYPE_UINT64, frame * GST_SECOND / 8 + pts_offset,
       "frame_id", G_TYPE_UINT64, frame, "frame_width", G_TYPE_UINT, kWidth,
       "frame_height", G_TYPE_UINT, kHeight, "track_id", G_TYPE_UINT, id,
-      "x1", G_TYPE_DOUBLE, 110., "y1", G_TYPE_DOUBLE, 60.,
-      "x2", G_TYPE_DOUBLE, 150., "y2", G_TYPE_DOUBLE, 100.,
+      "x1", G_TYPE_DOUBLE, 110. + offset, "y1", G_TYPE_DOUBLE, 60.,
+      "x2", G_TYPE_DOUBLE, 150. + offset, "y2", G_TYPE_DOUBLE, 100.,
       "quality", G_TYPE_DOUBLE, quality, "score", G_TYPE_DOUBLE, .94,
       "aligned_bgr", G_TYPE_BYTES, crop, "embedding", G_TYPE_BYTES, feature, nullptr);
   gboolean accepted = TRUE;
@@ -454,6 +455,8 @@ void ProvisionalAndCorrection(CaptureTimestampTracker& stamps, aibox::adapter::N
   fragments.Stop();
 }
 
+#include "../face_reid/20261220_actor_slots/actor_replay.inc"
+
 struct Life {
   std::set<std::string> starts, ends, sessions;
   unsigned updates = 0, embeddings = 0;
@@ -712,15 +715,21 @@ bool NatsAdapter::Publish(const std::string& subject, const std::string& payload
 
 int main(int argc, char** argv) {
   gst_init(&argc, &argv);
+  g_unsetenv("AIBOX_ACTOR_GALLERY");
   g_setenv("AIBOX_TRACKS_ENABLED", "0", TRUE);
   Check(!TrackFrames(), "disabled by configuration");
   g_setenv("AIBOX_TRACKS_ENABLED", "1", TRUE);
   g_setenv("AIBOX_FACE_CAMERAS", "F,overlap", TRUE);
   g_setenv("AIBOX_BODY_CAMERAS", "A,B,C,epoch,late", TRUE);
-  const bool local = argc >= 2 && std::string(argv[1]) == "--replay";
+  const bool actors = argc >= 2 && std::string(argv[1]) == "--actors";
+  const bool local = actors || (argc >= 2 && std::string(argv[1]) == "--replay");
   g_setenv("AIBOX_LOCAL_SAMPLE_OUTPUT", local ? "1" : "0", TRUE);
   const bool uplink = argc >= 2 && std::string(argv[1]) == "--uplink";
   g_setenv("AIBOX_TRACK_WIRE", uplink ? "1" : "0", TRUE);
+  if (actors) {
+    g_setenv("AIBOX_FACE_CAMERAS", "F,B,C,D", TRUE);
+    g_setenv("AIBOX_BODY_CAMERAS", "F,B,C,D", TRUE);
+  }
   if (uplink) {
     g_setenv("AIBOX_FACE_CAMERAS", "F", TRUE);
     g_setenv("AIBOX_BODY_CAMERAS", "F", TRUE);
@@ -733,6 +742,12 @@ int main(int argc, char** argv) {
   aibox::adapter::NatsAdapter bus;
   CaptureTimestampTracker stamps;
   CaptureTimestampTracker::SetProcessInstance(&stamps);
+  if (actors) {
+    ActorReplay(element, stamps, bus);
+    CaptureTimestampTracker::SetProcessInstance(nullptr);
+    gst_object_unref(element);
+    return 0;
+  }
   if (uplink) {
     Uplink(element, stamps, bus);
     CaptureTimestampTracker::SetProcessInstance(nullptr);

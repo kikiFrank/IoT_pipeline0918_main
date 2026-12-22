@@ -45,6 +45,7 @@ void tracked_overlay_pool_init(TrackedOverlayPool* self) { self->allocated = 0; 
 
 // Both passes select the same boxes, including the native blit limit.
 auto DisplayBoxes(GstBuffer* src, guint width, guint height) {
+  static const bool reid_only = g_strcmp0(g_getenv("AIBOX_REID_DISPLAY"), "1") == 0;
   gpointer iter = nullptr;
   std::vector<std::pair<unsigned, GstVideoRegionOfInterestMeta*>> ranked;
   std::unordered_map<GQuark, unsigned> counts;
@@ -55,6 +56,17 @@ auto DisplayBoxes(GstBuffer* src, guint width, guint height) {
     guint color = 0;
     if (!det || !roi->roi_type || !roi->w || !roi->h || roi->x >= width || roi->y >= height ||
         !gst_structure_get_uint(det, "color", &color) || !(color & 255)) continue;
+    if (reid_only) {
+      if (roi->roi_type != g_quark_from_static_string("human") &&
+          roi->roi_type != g_quark_from_static_string("gesture")) continue;
+      const auto* track = gst_video_region_of_interest_meta_get_param(roi, kPpeTrackRoiParam);
+      // The demo admits weaker detections for distant tracked people. Keep
+      // the original public threshold until identity evidence is available.
+      const auto* value = gst_structure_get_value(det, "confidence");
+      const double confidence = value && G_VALUE_HOLDS_DOUBLE(value) ? g_value_get_double(value) :
+                                value && G_VALUE_HOLDS_FLOAT(value) ? g_value_get_float(value) : 0;
+      if (!DisplayPersonId(track) && confidence < 70.) continue;
+    }
     ranked.emplace_back(counts[roi->roi_type]++, roi);
   }
   // Limit native blits without dropping any detector metadata downstream.

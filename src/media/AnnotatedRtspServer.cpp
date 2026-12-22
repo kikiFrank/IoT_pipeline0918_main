@@ -13,6 +13,7 @@
 #include <gst/video/video-event.h>
 
 #include "aibox/media/KeyframePolicy.hpp"
+#include "aibox/media/PreviewPacer.hpp"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -32,6 +33,11 @@ namespace {
 // client can never back-pressure the shared encode tee.
 constexpr guint kBranchQueueDefault = 30;
 constexpr guint kAppsinkMaxBuffers  = 8;
+
+bool PacePreview() {
+  static const bool enabled = g_strcmp0(g_getenv("AIBOX_REID_PREVIEW_PACING"), "1") == 0;
+  return enabled;
+}
 
 // Requests are per encoder; recovery state is per RTSP session.
 struct KeyframeSource {
@@ -76,6 +82,7 @@ struct KeyframeSource {
 
 struct ClientRecovery {
   std::shared_ptr<KeyframeSource> source;
+  PreviewPacer pacer{};
   gint64 waiting_since = g_get_monotonic_time();
   guint skipped = 0;
 };
@@ -102,8 +109,18 @@ bool IsRandomAccess(GstBuffer* buffer, bool h265) {
 GstPadProbeReturn RecoverClient(GstPad*, GstPadProbeInfo* info, gpointer user) {
   auto& client = *static_cast<ClientRecovery*>(user);
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-  if (!client.waiting_since && !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT))
+  const auto send = [&]() {
+    if (PacePreview()) {
+      buffer = gst_buffer_make_writable(buffer);
+      GST_PAD_PROBE_INFO_DATA(info) = buffer;
+      const auto pts = client.pacer.Next(GST_BUFFER_PTS(buffer) / GST_USECOND);
+      GST_BUFFER_PTS(buffer) = GST_BUFFER_DTS(buffer) = pts * GST_USECOND;
+      GST_BUFFER_DURATION(buffer) = GST_CLOCK_TIME_NONE;
+    }
     return GST_PAD_PROBE_OK;
+  };
+  if (!client.waiting_since && !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT))
+    return send();
   const gint64 now = g_get_monotonic_time();
   if (!client.waiting_since) client.waiting_since = now;
   if (!IsRandomAccess(buffer, client.source->h265)) {
@@ -119,7 +136,7 @@ GstPadProbeReturn RecoverClient(GstPad*, GstPadProbeInfo* info, gpointer user) {
           (now - client.waiting_since) / 1000, client.skipped, now);
   client.waiting_since = 0;
   client.skipped = 0;
-  return GST_PAD_PROBE_OK;
+  return send();
 }
 
 // Per-camera feed: one branch (tee_webrtc src pad -> queue -> appsink) plus
@@ -237,9 +254,25 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
       const GstClockTime pts =
           GST_BUFFER_PTS_IS_VALID(buf) ? GST_BUFFER_PTS(buf)
                                        : GST_CLOCK_TIME_NONE;
+      // Never retain hardware encoder buffers in the playout reserve.
+      // Copy the compressed access unit just once for all paced viewers.
+      GstBuffer* payload = nullptr;
+      if (PacePreview() && !feed->live_appsrcs.empty()) {
+        const gsize size = gst_buffer_get_size(buf);
+        gpointer bytes = g_malloc(size);
+        if (gst_buffer_extract(buf, 0, bytes, size) == size && size) {
+          payload = gst_buffer_new_wrapped(bytes, size);
+          gst_buffer_copy_into(payload, buf, GST_BUFFER_COPY_FLAGS, 0, -1);
+          GST_BUFFER_PTS(payload) = g_get_monotonic_time() * GST_USECOND;
+        } else {
+          g_free(bytes);
+          feed->keyframes->Queue(KeyframePolicy::Reason::Join);
+        }
+      }
       for (auto& lc : feed->live_appsrcs) {
-        GstBuffer* copy = gst_buffer_make_writable(gst_buffer_ref(buf));
-        if (pts != GST_CLOCK_TIME_NONE) {
+        if (PacePreview() && !payload) break;
+        GstBuffer* copy = payload ? gst_buffer_ref(payload) : gst_buffer_make_writable(gst_buffer_ref(buf));
+        if (!payload && pts != GST_CLOCK_TIME_NONE) {
           if (lc.base_pts == GST_CLOCK_TIME_NONE || pts < lc.base_pts) {
             // First sample for this client, or the upstream clock jumped
             // backwards (decoder/stream restart): re-base, so the unsigned
@@ -255,6 +288,7 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
         }
         pushes.emplace_back(GST_ELEMENT(gst_object_ref(lc.src)), copy);
       }
+      if (payload) gst_buffer_unref(payload);
     }
     for (auto& p : pushes) {
       // push_buffer() takes ownership of the buffer ref, success or not.
@@ -453,7 +487,8 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
     GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
     const std::string launch = std::string("( appsrc name=src is-live=true format=time caps=") +
         profile->caps_name + ",stream-format=byte-stream,alignment=au " +
-        "max-buffers=8 max-bytes=4194304 max-time=0 leaky-type=downstream ! " + profile->parse +
+        (PacePreview() ? "max-buffers=32 max-bytes=4194304 max-time=0 leaky-type=downstream ! clocksync sync-to-first=true ! "
+                       : "max-buffers=8 max-bytes=4194304 max-time=0 leaky-type=downstream ! ") + profile->parse +
         " config-interval=-1 ! " + profile->rtp_pay + " name=pay0 pt=96 )";
     gst_rtsp_media_factory_set_launch(factory, launch.c_str());
     gst_rtsp_media_factory_set_shared(factory, FALSE);

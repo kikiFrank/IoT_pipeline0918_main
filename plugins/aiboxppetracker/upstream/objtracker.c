@@ -17,7 +17,10 @@
 GST_DEBUG_CATEGORY_STATIC (gst_objtracker_debug);
 
 #define gst_objtracker_parent_class parent_class
-G_DEFINE_TYPE (GstObjTracker, gst_objtracker, GST_TYPE_BASE_TRANSFORM);
+// Both plugins may be present in the same GStreamer process.
+typedef GstObjTracker GstAiboxPpeTracker;
+typedef GstObjTrackerClass GstAiboxPpeTrackerClass;
+G_DEFINE_TYPE (GstAiboxPpeTracker, gst_objtracker, GST_TYPE_BASE_TRANSFORM);
 
 #define GST_OBJ_TRACKER_SINK_CAPS \
     "video/x-raw(ANY);" \
@@ -73,7 +76,7 @@ gst_objtracker_backend_get_type (void)
   };
 
   if (!gtype)
-    gtype = g_enum_register_static ("GstObjTrackerBackend", variants);
+    gtype = g_enum_register_static ("GstAiboxPpeTrackerBackend", variants);
 
   return gtype;
 }
@@ -345,9 +348,9 @@ gst_objtracker_class_init (GstObjTrackerClass * klass)
           DEFAULT_PROP_PARAMETERS,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
-  gst_element_class_set_static_metadata (element, "Object Tracker",
+  gst_element_class_set_static_metadata (element, "AIBox PPE Tracker",
       "Filter/Effect/Converter",
-      "Tracks objects throughout consecutive frames", "QTI");
+      "Tracks people with geometry and lost-track penalties", "AIBox (based on QTI)");
 
   gst_element_class_add_pad_template (element,
       gst_static_pad_template_get (&gst_objtracker_sink_template));
@@ -373,22 +376,22 @@ gst_objtracker_init (GstObjTracker * objtracker)
   // Handle buffers with GAP flag internally.
   gst_base_transform_set_gap_aware (GST_BASE_TRANSFORM (objtracker), TRUE);
 
-  GST_DEBUG_CATEGORY_INIT (gst_objtracker_debug, "qtiobjtracker", 0,
-      "QTI object tracker plugin");
+  GST_DEBUG_CATEGORY_INIT (gst_objtracker_debug, "aiboxppetracker", 0,
+      "AIBox PPE Tracker with occlusion-aware association");
 }
 
 static gboolean
 plugin_init (GstPlugin * plugin)
 {
-  return gst_element_register (plugin, "qtiobjtracker", GST_RANK_NONE,
+  return gst_element_register (plugin, "aiboxppetracker", GST_RANK_NONE,
       GST_TYPE_OBJ_TRACKER);
 }
 
 GST_PLUGIN_DEFINE (
     GST_VERSION_MAJOR,
     GST_VERSION_MINOR,
-    qtiobjtracker,
-    "QTI object tracker plugin",
+    aiboxppetracker,
+    "AIBox PPE Tracker with occlusion-aware association",
     plugin_init,
     PACKAGE_VERSION,
     PACKAGE_LICENSE,

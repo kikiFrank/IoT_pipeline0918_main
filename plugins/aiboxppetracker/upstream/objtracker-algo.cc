@@ -183,7 +183,7 @@ gst_objtracker_algo_new (const gchar * name)
 
   algo = g_new0 (GstObjTrackerAlgo, 1);
   gchar *directory = g_path_get_dirname (plugin_info.dli_fname);
-  location = g_strdup_printf ("%s/libobjtracker-%s.so",
+  location = g_strdup_printf ("%s/libaibox-objtracker-%s.so",
       directory, name);
   g_free (directory);
 

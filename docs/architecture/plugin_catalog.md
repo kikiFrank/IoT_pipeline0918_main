@@ -15,7 +15,7 @@
 | `aiboxframemeta_common/` | aiboxframemeta 注册插件 + libgstaiboxframemeta.so；无视频 pads/factory | 注册共享 GstMeta，供各插件链接 |
 | `mlpostprocess_roi/` | qtimlpostprocess_roi；always sink/src | Tensor→按所选模块输出元数据/文本；实际 caps 由模块支持范围决定 |
 | `qtifaceinfer/` | qtifaceinfer，always sink/src，BaseTransform | 全图隐私检测与同帧人体区域人脸检测。跟踪模式连接 `person-roi` 和 `face-sample` |
-| `ppe_tracking/` | 私有 qtiobjtracker，探针内以独立 pad 提交并收集旁路 buffer | 每路一个 ByteTrack 实例，私有低分框用后移除 |
+| `aiboxppetracker/` | 自定义 aiboxppetracker，探针内以独立 pad 提交并收集旁路 buffer | 每路一个 ByteTrack 实例，私有低分框用后移除 |
 | `adaface/`、`osnet/` | 进程内组件或生产者库 | 嵌入计算和共享槽提交，不作为普通独立 GStreamer 视频元素串接 |
 | `faceblur/`、`trackidoverlay/` | 绘制相关库 | 隐私与标注，不能从画面编号推断跨镜身份 |
 
@@ -63,6 +63,6 @@
 
 ## 5. 跟踪与人脸接口
 
-[跟踪探针](../../src/pipeline/PpeTracking.cpp) 加载私有 `ppe_tracking/libgstqtiobjtracker.so`。复制与回写 ROI 时区分公开元数据和 [AiboxTrackPerson](../../plugins/mlpostprocess_roi/modules/ppe-tracker-roi.h)。跟踪候选的生产方包含 `libgstqtimlpostprocess_roi.so` 和 `libml-postprocess-yolox-ppe-head1210.so`，更新后按套核对。
+[跟踪探针](../../src/pipeline/PpeTracking.cpp) 默认加载自定义 `aiboxppetracker/libgstaiboxppetracker.so`，可用 `AIBOX_PPE_TRACKER_PLUGIN` 指定官方 `libgstqtiobjtracker.so`。复制与回写 ROI 时区分公开元数据和 [AiboxTrackPerson](../../plugins/mlpostprocess_roi/modules/ppe-tracker-roi.h)。跟踪候选的生产方包含 `libgstqtimlpostprocess_roi.so` 和 `libml-postprocess-yolox-ppe-head1210.so`，更新后按套核对。
 
 [信号连接](../../src/pipeline/TrackManager.cpp) 先检查 `person-roi` 和 `face-sample` 是否存在。前者同步在请求结构写回 ROI、ID 和 epoch。后者携带采样结果及固定大小的 GBytes，接收方核对尺寸并复制，避免在帧回收后使用旧地址。缺信号时应先排查 `libgstqtifaceinfer.so` 加载版本。新模式不连接旧 `adaface-metadata` 输出支路。参见 [候选归属与时序](face_reid.md)。

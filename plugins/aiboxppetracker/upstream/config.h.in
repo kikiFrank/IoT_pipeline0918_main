@@ -32,9 +32,9 @@
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
-#define PACKAGE         "gst-plugins-qcom"
+#define PACKAGE         "aibox-ppe-tracking"
 #define PACKAGE_VERSION "@PROJECT_VERSION@"
 #define PACKAGE_LICENSE "BSD"
-#define PACKAGE_SUMMARY "QTI open-source GStreamer Plug-in for tracking meta objects throughout " \
+#define PACKAGE_SUMMARY "AIBox GStreamer Plug-in for tracking meta objects throughout " \
     "consecutive frames"
 #define PACKAGE_ORIGIN  "Unknown package origin"
