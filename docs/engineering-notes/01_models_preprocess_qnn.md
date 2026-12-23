@@ -2,7 +2,7 @@
 
 > 本仓库历史案例：2026-10-29 至 11-03 的 PPE、Andon V2/V3、1stage Andon、Raisehands 及问题记录，原文已在整理后删除；旧仓库案例来自 `IoT_pipeline_0918` 的 QNN、GStreamer/Builder 排障。历史实验结论须结合当前代码与实际板端再次核实。
 
-当前统一 PPE 1123 和 Light 1121 的模型描述、阈值及标签见 [数据契约](../architecture/data_contracts.md)。以下旧模型记录及配置随对应历史验收阅读。
+当前十路统一快照的人体检测入口见 [MOT17 模型配置](../../config_snapshots/unified_rtsp/models/human.txt)、[初次接入验收](../validation/2026-12-22-mot17-detector.md) 和 [GPU 预处理正式验收](../validation/2026-12-23-mot17-gpu-converter.md)。PPE 1123 和 Light 1121 的模型描述、阈值及标签随各自的历史验收阅读，参见 [数据契约](../architecture/data_contracts.md)。
 
 ## 1. 更换模型先锁定六层契约
 
@@ -58,6 +58,18 @@
 后续修改解析器时，应覆盖单模型连续排列、多模型各自连续排列、交错排列、首个模型前的孤立子 section 与必填字段缺失等边界；交错与孤立输入应明确拒绝或按新设计显式关联，不能静默归属。以上是**建议的回归用例**，不是当前 `tests/` 已执行结果。
 
 同轮源码核对确认 `src/pipeline/GstElementHelper.cpp` 用 `G_PARAM_SPEC_VALUE_TYPE(pspec)` 获取 enum/flags 属性类型，符合旧构建记录指出的修正方向；不代表所有 GObject 属性都可以在元素运行后修改。
+
+### 2.3 MOT17 接入与 HTP 性能档位
+
+- **先对齐输入和输出，再比较检测框。** Har8 原版 MOT17 W8A16 的输入是 RGB NHWC U16 `[1,608,1088,3]`。GLES 负责缩放并按左上放置，DMA 张量内再执行 FP32 归一化和 U16 量化，填充区使用像素值 114 对应的量化码。输入 Tensor 和元数据一起传给 QNN。输出的 `[1,13566,6]` 是 QNN 反量化后的 FLOAT32，前四列仍需用 stride 8、16、32 网格解码。分数使用 `objectness × person_score`，解码后先做 NMS，再去除 letterbox 填充并恢复坐标。[输入编码](../../include/aibox/pipeline/Mot17Input.hpp) · [后处理](../../plugins/mlpostprocess_roi/modules/object-detection/ml-postprocess-yolox-s-tracker-mot17.cc)
+- **一次只替换检测阶段。** MOT17 板端接入沿用自定义 `aiboxppetracker` 和既有 ReID。先比对单帧预处理的全部 U16 数值，再用板端真实 HTP 输出核对后处理。实流误检、漏检和交叉串号分别计分。第 10 路抽样改善可以指导下一轮取样，整轮十路精度仍需独立标注复核。[MOT17 数值和实流验收](../validation/2026-12-22-mot17-detector.md)
+- **同名 GStreamer factory 也有版本和 ABI 差异。** 165 的系统 `qtimlqnn` 拒绝 `htp-performance-mode` 和 `backend-options`。供应商补丁版接受前者，GitHub `a7ecc9cd` 编译版用 `backend-options="htp,perf-mode=burst"`。该 GitHub 版配套同源 ML 基础库时，`default` 和 `burst` 各完成 24 帧。用板上原装转换器混跑时出现 `GstMLBufferPool` 类型重复注册，推理未完成。验证时给测试进程独立的 `GST_PLUGIN_PATH` 和 `GST_REGISTRY`，用 `gst-inspect-1.0` 检查属性，并在实际进程的 `/proc/<pid>/maps` 核对加载的库及其摘要。
+- **性能请求要落到运行中的 QNN 设备。** 正式实现使用 `AIBOX_QNN_HTP_SDK_MODE`。应用在系统插件的检测引擎进入 `READY` 后为所用 HTP 设备调用 `setPowerConfig()`，成功日志需同时核对目标设备和返回值。两个检测组共用 HTP 0，因此应用只提交一次该设备的设置，并在 Pipeline 停止后释放。原 `AIBOX_QNN_HTP_PERFORMANCE_MODE` 仍对应补丁版插件属性。验证输入也要走正确的 Tensor 路径，系统插件配原装 `qtimlvconverter` 通过了单模型测试。正式十路吞吐结论以标注 RTSP 实际帧数为准。[运行配置](../architecture/runtime_lifecycle.md#22-qnn-htp-sdk-性能档位) · [正式验收](../validation/2026-12-23-qnn-sdk-burst.md)
+
+### 2.4 MOT17 GPU 转换器与逐帧合帧
+
+- **区分 DMA-BUF 传输与 HTP 提交。** `aiboxmot17converter` 通过高通 GLES 执行 NV12→RGB 和左上等比缩放，OpenCL 写出完成归一化、U16 量化和 114 补边的 DMA 张量。GStreamer 输入 pad 收到同一 DMA-BUF，正式系统 `qtimlqnn` 以 `RAW` 地址提交。隔离的 `MEMHANDLE` 路径需要在 QNN context 注册该缓冲区并维护引用和注销时序。两种路径的证据范围见 [正式验收](../validation/2026-12-23-mot17-gpu-converter.md#零拷贝的验证边界)。
+- **单帧数值与连续多帧时序都要验证。** `sequence-index` 表示当前时间戳内的条目索引，MOT17 单条结果应固定为 `1/1`。跨帧累加会让 `qtimetamux` 等待未完成的序列，积压的队列会让 TimeMux 覆盖更多原帧。排查时同时检查元数据是否完整、旁路与检测结果的时间戳是否配对、解码与编码帧计数，以及标注 RTSP 的实际到达间隔。 [复现与验收数据](../validation/2026-12-23-mot17-gpu-converter.md#踩坑与定位)
 
 ## 3. 五色输入的可复现数值验收（Andon 修复版）
 

@@ -1,40 +1,40 @@
 # Profile slots for site camera maps. Sync writes only the runtime stream files.
 [profiles.cam-001]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-002]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-003]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-004]
-cnn = "ppe"
+cnn = "human"
 scenes = ["aisle_cart_obstruction", "aisle_box_obstruction"]
 
 [profiles.cam-005]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-006]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-007]
-cnn = "ppe"
+cnn = "human"
 scenes = ["people_gathering"]
 
 [profiles.cam-008]
-cnn = "ppe"
+cnn = "human"
 scenes = ["workstation_organization"]
 
 [profiles.cam-009]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-010]
-cnn = "ppe"
+cnn = "human"
 
 [profiles.cam-011]
-cnn = "ppe"
+cnn = "human"
 scenes = ["material_obstruction"]
 
 [profiles.cam-012]
-cnn = "ppe"
+cnn = "human"

@@ -27,11 +27,13 @@ init 将字符串/caps 置 null、pts=GST_CLOCK_TIME_NONE、batch ID 置无效 s
 
 | 模型配置 | 已核对的配置事实 | 尚不能作出的结论 |
 |---|---|---|
-| [统一 PPE Head 1210](../../config_snapshots/unified_rtsp/models/ppe.txt) | W8A16，640×640 NHWC U16，中心 letterbox。输出 `[1,8400,10]`，类别依次 human、white_hat、white_cloth、gesture、head。`yolox-ppe-head1210`，公开置信度 0.70，NMS 0.45，results 50 | 低分跟踪候选的 0.10 只在新跟踪链启用。两者均不提供真值准确率 |
+| [本地统一快照 MOT17](../../config_snapshots/unified_rtsp/models/human.txt) | `human_mot17` 引用 YOLOX-S MOT17 W8A16。`aiboxmot17converter` 生成 RGB NHWC U16 DMA 张量，宽 1088、高 608、左上角 letterbox。每帧 `sequence-index=1`、`sequence-num-entries=1`，供 `qtimetamux` 按时间戳合帧。输出 Float32 `[1,13566,6]`，模块 `yolox-s-tracker-mot17` 解码网格，唯一类别 `human`。公开阈值 0.30，NMS 0.45，results 50 | [板端张量与时序验收](../validation/2026-12-23-mot17-gpu-converter.md)。识别精度按对应标注批次评估 |
+| [PPE1123](../../config_snapshots/unified_rtsp/models/ppe.txt) | 算法 `ppe_gesture1121`，W8A16，640×640 NHWC U16，左上角 letterbox。输出 U16 `[1,8400,9]`，[标签](../../config_snapshots/unified_rtsp/labels/ppe.txt) 依次为 human、white_hat、white_cloth、gesture。模块 `yolox-ppe-gesture1121`，公开阈值 0.70，NMS 0.45，results 50 | 读取选用 PPE 的实际快照确认后端、标签与模块身份 |
+| [PPE Head 1210 历史实现](../../tests/postprocess/ppe_head_postprocess_test.cpp) | 五类版本在前四类后增加 head，W8A16，640×640 NHWC U16，居中 letterbox，输出 `[1,8400,10]`，模块 `yolox-ppe-head1210` | 历史联合验收和后处理回归按各自输入解释 |
 | [SCRFD M](../../config_snapshots/unified_rtsp/models/scrfd_m_w16a16.txt) | W16A16，HTP 1。全帧用于打码，选中的原帧人体区域独立检测并还原关键点 | 放大回放不能证明远距小脸召回 |
 | [人脸质量与嵌入](../../plugins/adaface/InlineAdaFace.cpp) | eDifFIQA-T W16A16 与 AdaFace IR50 W8A16 共用 BGR、NHWC、U16、112×112×3。分别输出单个质量分和 512 维向量 | 归一化前的模型质量分可小于零，与身份匹配阈值分开 |
 | [人体](../../plugins/osnet/OsNetProducer.cpp) | OSNet x1.0 W8A16，RGB，输入高 256、宽 128，输出 512 维 | 不与 AdaFace 512 维或 SigLIP2 768 维共用匹配空间 |
-| [统一 Light 1121](../../config_snapshots/unified_rtsp/models/light.txt) | YOLOX-S W8A16，标签顺序 red/yellow/green/none，配置 output 1,8400,9，confidence=0.25，NMS=0.65，results=50，模块 `yolox-light1121`。框颜色对应红、黄、绿、灰 | 单帧灯框可供下游评估，灯色持续时长和触发行为由规则配置决定 |
+| [Light 1121](../../config_snapshots/unified_rtsp/models/light.txt) | YOLOX-S W8A16，标签顺序 red/yellow/green/none，配置 output 1,8400,9，confidence=0.25，NMS=0.65，results=50，模块 `yolox-light1121`。框颜色对应红、黄、绿、灰 | 启用 Light 的配置才产生该模型检测。规则单独配置灯色持续时长及触发行为 |
 | [历史 PPE descriptor](https://github.com/kikiFrank/IoT_pipeline0918_main/blob/5e40fe10b2d3057f59f3b40e2403f7e6680cfee3/config_snapshots/ppe_4cam/models/yolox_ppe_w8a16.txt) | `images`，NHWC，640×640×3，uint16。输出 `[1,8400,8]`，uint16。配置为 centre/reverse、GLES、confidence=0.05、NMS=0.45 | 历史工程记录的 QNN 下游 dtype 为 FLOAT32，具体转换位置和量化参数需按当时版本验证 |
 | [历史八类 Andon descriptor](https://github.com/kikiFrank/IoT_pipeline0918_main/blob/5e40fe10b2d3057f59f3b40e2403f7e6680cfee3/config_snapshots/1stage_andon_4cam/models/yolox_s_color8_640_w8a16.txt) | `images`，NHWC，640×640×3，uint16。输出 `[1,8400,13]`，uint16。8 类，confidence=0.25、NMS=0.65 | 运行期 Tensor 契约与精度按具体模型和后端验证 |
 | [Worker config](../../config_snapshots/siglip_worker/worker.txt) | 模型预期 SHA 已配置；uint16 NHWC 1,224,224,3；expected_embedding_dim=768；HTP device=1 | 配置 SHA 不等于本次核验了真实 BIN；模型 raw output 量化须以运行时 tensor meta/实际模型核对 |
@@ -86,7 +88,9 @@ SceneMain 使用两种 L2 归一化向量的点积为 cosine，以 `100 / (1 + e
 
 ## 7. 轨迹与最佳人脸
 
-2026-12-13 联调版本。生产者见 [轨迹序列化函数 Encode](../../src/pipeline/TrackManager.cpp)，转发见 [pipeline.rs](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/pipeline.rs)。沿用设备已有 MQTT 连接。一条消息对应一个 UTF-8 JSON 对象。两路 `retain=false`，独立开关默认关闭。没有额外 `track_features` 通道。
+下文两路上行记录对应 2026-12-13 联调版本。单盒本地采样模式继续发布位置，人体向量与最佳人脸样本留在盒内。后续联调应核对 Pipeline 的实际运行模式和相邻仓库所用版本，当前相邻工作区的轨迹桥接入口可从 `tracklets.rs` 定位。 [轨迹序列化](../../src/pipeline/TrackManager.cpp) · [相邻版本轨迹桥接](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/tracklets.rs) · [12 月 13 日验收](../validation/2026-12-13-face-reid.md)
+
+当次沿用设备已有 MQTT 连接，每条消息对应一个 UTF-8 JSON 对象。两路使用 `retain=false`，由各自的默认关闭开关控制。
 
 ```mermaid
 flowchart LR

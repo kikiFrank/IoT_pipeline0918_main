@@ -2,6 +2,42 @@
 
 记录自 2026-11-21 起 在主工作区完成的变更、板端现场处理和验收。日期为现场记录时间（北京时间）。独立模型、最简交付版和统一入口的测试批次分别记录，便于对应到当时的代码和配置。[当前架构](architecture/README.md) · [板端验收索引](validation/README.md)
 
+## 2026-12-23 · MOT17 GPU 预处理与正式部署
+
+- MOT17 切换到 `aiboxmot17converter`，GPU 生成左上角 letterbox 的 U16 DMA 张量，去掉 CPU probe。系统 `qtimlqnn` 保留 `RAW` 和 QNN SDK `burst`。
+- 修复每帧检测元数据的序号为 `1/1`，消除 `qtimetamux` 等待不完整序列导致的帧覆盖。正式十路合计 106.85 FPS，板内 P95 时延 517.9 ms，100 秒内没有超过 500 ms 的出帧间隔。 [改造与正式验收](validation/2026-12-23-mot17-gpu-converter.md)
+
+## 2026-12-23 · WSL 十路换源与正式 SDK burst
+
+- 将摄像头模拟器迁到本机 WSL，保留 23 条相机记录及对应视频，十路测试期间只启用对应的十路。165 实拉主码流为 20.00–20.06 FPS/路。[换源与测帧](engineering-notes/02_rtsp_codec_multistream_vpu.md#7-165-十路-wsl-回放换源与测帧)
+- 正式服务通过 systemd drop-in 启用应用层 QNN SDK `burst`，继续加载原系统插件。十路标注 RTSP 预热后采样 100 秒，合计 85.45 FPS。[档位操作](architecture/runtime_lifecycle.md#22-qnn-htp-sdk-性能档位) · [正式验收](validation/2026-12-23-qnn-sdk-burst.md)
+
+## 2026-12-22 · 正式 Pipeline 切换 MOT17
+
+以 Har8 原版 W8A16 接入人体检测，适配输入量化和网格解码，沿用自定义跟踪器及 ReID。隔离验收核对单帧 Tensor、十路实流和第 10 路抽样，再切换正式服务。[MOT17 接入与验收](validation/2026-12-22-mot17-detector.md)
+
+## 2026-12-20 · 十路固定槽位与 PPE 输入实验
+
+- **ReID**　165 板的十路固定回放启用三名演员的固定槽位，验证人脸优先绑定和标注输出。交叉复核版本完成首轮循环和第 10 路两次交叉的逐帧对照。 [初版联调](../tests/face_reid/20261220_actor_slots/REPORT.md) · [循环计分](../tests/face_reid/20261220_actor_slots/LOOP.md)
+- **PPE**　Direct 和 Wrapper 两种输入实验均通过各自的独立 GLES 转换测试，多路运行验收失败，两批次均回退。 [Direct 压测](validation/2026-12-20-ppe-direct.md) · [Wrapper 验收](validation/2026-12-20-ppe-wrapper.md)
+
+## 2026-12-19 · 恢复 PPE GLES 与限制 ReID 图库增长
+
+- **图形路径**　恢复 PPE GLES，独立 DMA 池用于稳定转换器输入。七路板端复测覆盖转换、标注和短时实流。 [GLES 与标注复测](validation/2026-12-19-gles.md)
+- **共享图库**　正式服务采用容量上限与闲置回收，七路短时采样观察到身份过期。 [图库策略与正式服务复核](validation/2026-12-19-reid.md)
+
+## 2026-12-18 · GPU 页错误与进程内存排查
+
+排查标注和 PPE 预处理的 GPU 故障线索，修正 DataManager 已完成任务持续留存的问题。FastCV 过渡版本完成该批次七路实流和短时资源观察。 [部署和验证范围](validation/2026-12-18-gpu-memory.md)
+
+## 2026-12-17 · 七路 WILDTRACK 跨镜 ReID
+
+用相机标定支持跨镜身份关联。在固定片段的共同标注观测中对照正确同号、误配和换号，并在 165 板正式服务复核七路标注输出。 [回放计分与部署记录](validation/2026-12-17-wildtrack.md)
+
+## 2026-12-14 · 单盒本地 ReID 与 PPE1123
+
+统一快照恢复四类 PPE1123。165 板当次正式服务启用单盒本地模式，Face 和 Body 名单各含 12 路，检查跨轨复用、落盘样本和标注流。 [正式服务复测与此前隔离测试](../tests/face_reid/20261214_single_box/REPORT.md)
+
 ## 2026-12-13 · 轨迹、人体特征与每轨最佳人脸
 
 - **跟踪**　五类 PPE 1210 在原有单镜 ByteTrack 前分出低分人体候选。新增 TrackManager，按相机聚合、五次观测起报、短时同镜重接和正常关轨。人体特征留在短期内存，按需随位置上报。[状态与采样](architecture/face_reid.md)

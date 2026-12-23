@@ -10,6 +10,8 @@
 
 ## 2. 统一 RTSP 启停
 
+在 165 板运行验证前，先确认已有实例的管理方式。若由 `aibox-pipeline.service` 管理，使用 `sudo systemctl stop aibox-pipeline.service`。若由脚本启动，在该实例的工作目录使用匹配的配置和停止入口。待 Pipeline 及所属 Worker 退出、运行资源释放后启动测试。通过验收后切换到 `aibox-pipeline.service`，复核正式运行再清理旧备份。 [项目验收流程](../../AGENTS.md#验收) · [服务定义](../../scripts/systemd/aibox-pipeline.service)
+
 在主工程根目录执行：
 
 ```bash
@@ -35,6 +37,27 @@ bash scripts/start_all/stop_rtsp.sh
 `--check` 做配置解析和校验。实际启动的 `preflight` 另校验资源、端口和人脸名单所需 BGR BIN 摘要。跟踪开启时，Supervisor 通过 CNN 环境传入开关、名单和帧率。人脸名单启用进程内 AdaFace，人体名单启用共享 OSNet Worker，未配置名单时跳过对应嵌入任务。[配置与日志](../engineering-notes/08_face_reid_runbook.md)
 
 [main.cpp](../../main.cpp) 使用 `TrackingRun` 管理聚合器。正常停止时 `track_run.Stop()` 撤下活动实例，关闭各相机会话，发送线程处理待发项并尝试 Flush。突然断电、发布失败或进程被强杀时不保证收到 end 和 session_end。摄像头重置会切换会话，旧向量不跨会话复用。[消息语义](data_contracts.md#7-轨迹与最佳人脸)
+
+### 2.2 QNN HTP SDK 性能档位
+
+165 正式服务使用系统版 `qtimlqnn`。应用在 Pipeline 到达 `READY` 后、进入 `PLAYING` 前，通过 QNN SDK 为检测链路所用的 HTP 设备设置性能档位，同一设备只申请一次配置。Pipeline 退出时释放配置。[应用实现](../../src/pipeline/QnnHtpPerformance.cpp)
+
+本地模板是 [50-qnn-sdk.conf](../../scripts/systemd/aibox-pipeline.service.d/50-qnn-sdk.conf)，板端实际读取 `/etc/systemd/system/aibox-pipeline.service.d/50-qnn-sdk.conf`。systemd 把该变量传给启动脚本和 Pipeline 进程。
+
+```ini
+[Service]
+# 切回普通模式时，将下面的值改为 default。
+Environment=AIBOX_QNN_HTP_SDK_MODE=burst
+```
+
+修改板端的 drop-in 后重载 systemd 并重启服务，切换期间标注流会短暂停顿。要同步以后部署的档位，也更新本地模板。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart aibox-pipeline.service
+```
+
+`burst` 生效时，在本轮 `output/unified_rtsp/run-*/cnn.log` 核对 `[QNN SDK HTP] mode=burst device=0 core=0 setPowerConfig rc=0`，再检查 `PIPELINE_READY` 和标注 RTSP 出帧。未配置变量或设为 `default` 时使用默认档。SDK 档位下发失败时记录 `burst unavailable, using default` 并继续使用默认档。[165 板十路验收](../validation/2026-12-23-qnn-sdk-burst.md)
 
 ## 3. 正常主进程收尾（verified）
 

@@ -4,7 +4,7 @@
 
 **实现边界**　保留现有解码、PPE、Light、ByteTrack、SCRFD、打码和 WebRTC 拓扑，保持现有分组、HTP 分配和 TXT 配置。OSNet 继续使用 `[osnet] enabled=0`。Gallery、人脸与人体轨迹关联、3DMM 姿态、跨摄像头身份匹配属于后续工作。
 
-**参考**　[face_reid_pipeline.pdf](<G:/Visteon/Dec_26/daily_record/12-11/face_reid_pipeline.pdf>) 第 2–6 页讨论分支、缓冲寿命和裁剪，第 10–12 页给出 Qualcomm 级联示例，第 14–20 页讨论帧关联、Best Face 和端云分工。[Qualcomm 人脸识别示例](https://docs.qualcomm.com/doc/80-70033-50/topic/gst-ai-face-recognition.html) 使用 `tee`、推理分支及 metadata 合流。AdaFace 保留项目里的 SCRFD 和提取模型，异步交付结果。
+**参考**　历史外部资料 `face_reid_pipeline.pdf` 第 2–6 页讨论分支、缓冲寿命和裁剪，第 10–12 页给出 Qualcomm 级联示例，第 14–20 页讨论帧关联、Best Face 和端云分工。Qualcomm 示例使用 `tee`、推理分支及 metadata 合流。当时计划保留项目里的 SCRFD 和 AdaFace 提取模型，异步交付结果。 [Qualcomm 人脸识别示例](https://docs.qualcomm.com/doc/80-70033-50/topic/gst-ai-face-recognition.html) · [项目当前 Face/ReID 架构](../../architecture/face_reid.md)
 
 ## 现有证据和工作区状态
 

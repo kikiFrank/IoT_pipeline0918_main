@@ -1,6 +1,7 @@
 #include "aibox/common/CodecProfile.hpp"
 #include "aibox/pipeline/GstPipelineBuilder.hpp"
 #include "aibox/pipeline/YoloxInput.hpp"
+#include "aibox/pipeline/Mot17Input.hpp"
 #include "aibox/pipeline/PpeGlesInput.hpp"
 #include "aibox/face/DetectedFrameView.hpp"
 #include "aibox/media/FaceCropWriter.hpp"
@@ -49,6 +50,8 @@ namespace aibox::pipeline {
 
 namespace {
 constexpr char kPpeHeadModule[] = "yolox-ppe-head1210";
+constexpr char kMot17Module[] = "yolox-s-tracker-mot17";
+constexpr char kMot17Preprocess[] = "bytetrack_mot17_rgb_u16";
 
 bool UsesYoloxByteBgr(const StagePlan& stage) {
   return stage.postprocess_module == "yolox-ppe-gesture1121" ||
@@ -57,7 +60,8 @@ bool UsesYoloxByteBgr(const StagePlan& stage) {
 }
 
 bool IsPpeStage(const StagePlan& stage) {
-  return stage.postprocess_module == "yolox-ppe-gesture1121" ||
+  return stage.postprocess_module == kMot17Module ||
+         stage.postprocess_module == "yolox-ppe-gesture1121" ||
          stage.postprocess_module == kPpeHeadModule ||
          stage.postprocess_module == "yolox-ppe";
 }
@@ -99,7 +103,8 @@ struct YoloxInputEncoding {
   bool logged = false;
 };
 
-bool ReadYoloxTensorRegion(GstBuffer* buffer, GstVideoRectangle& region) {
+bool ReadYoloxTensorRegion(GstBuffer* buffer, GstVideoRectangle& region,
+                           int width = kYoloxSide, int height = kYoloxSide) {
   // These are the QTI converter's source-region fields on batch protection
   // metadata, also consumed by qtimlpostprocess_roi to restore coordinates.
   gpointer state = nullptr;
@@ -112,8 +117,8 @@ bool ReadYoloxTensorRegion(GstBuffer* buffer, GstVideoRectangle& region) {
         gst_structure_get_int(layout, "input-region-width", &region.w) &&
         gst_structure_get_int(layout, "input-region-height", &region.h)) {
       return region.x >= 0 && region.y >= 0 && region.w > 0 && region.h > 0 &&
-             region.x < kYoloxSide && region.y < kYoloxSide &&
-             region.w <= kYoloxSide - region.x && region.h <= kYoloxSide - region.y;
+             region.x < width && region.y < height &&
+             region.w <= width - region.x && region.h <= height - region.y;
     }
   }
   return false;
@@ -191,6 +196,7 @@ GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
   }
   return GST_PAD_PROBE_OK;
 }
+
 }  // namespace
 
 // ===================================================================
@@ -2490,7 +2496,8 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           if (stage.time_mux_group_id == tmux.time_mux_group_id &&
               (stage.postprocess_module == "yolox-ppe" ||
                stage.postprocess_module == "yolox-stacklight" ||
-               stage.postprocess_module == "yolox-color8" || UsesYoloxByteBgr(stage))) {
+               stage.postprocess_module == "yolox-color8" ||
+               stage.postprocess_module == kMot17Module || UsesYoloxByteBgr(stage))) {
             g_object_set_data(G_OBJECT(overlay), "aibox-ppe-filter-empty-roi",
                               GINT_TO_POINTER(1));
             break;
@@ -2925,6 +2932,25 @@ GstPadProbeReturn ExpandClassifierRois(GstPad* pad, GstPadProbeInfo* info, gpoin
 
 Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
                                                   const StagePlan& stage) const {
+  if (stage.postprocess_module == kMot17Module) {
+    const auto& in = stage.model_input;
+    if (stage.converter_factory != "aiboxmot17converter" ||
+        stage.preprocess_type != kMot17Preprocess ||
+        stage.input_source_type != InputSourceType::kFrame ||
+        stage.input_crop != InputCropType::kFull || stage.model_batch != 1 ||
+        in.name != "images" || in.layout != "NHWC" ||
+        in.width != kMot17Width || in.height != kMot17Height ||
+        in.channels != kMot17Channels || in.dtype != TensorDataType::kUInt16 ||
+        stage.converter_output_tensor_type != TensorDataType::kUInt16 ||
+        stage.converter_engine != "gles" || stage.image_disposition != "top-left" ||
+        stage.subpixel_layout != "regular" || !stage.converter_mean.empty() ||
+        !stage.converter_sigma.empty() || std::abs(in.quant_scale - kMot17InputScale) > 1e-12 ||
+        in.quant_offset != kMot17InputOffset)
+      return Status::Error("MOT17_INPUT_CONFIG",
+                           "requires aiboxmot17converter and the full-frame RGB U16 model contract");
+    return Status::Ok();
+  }
+
   std::string err;
   // Converter engine / letterbox / colour layout come from ModelPreprocessConfig
   // via StagePlan. yolo26 defaults remain gles / centre / reverse; pp-yoloe
@@ -3320,7 +3346,8 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
   if (conf <= 1.0) conf *= 100.0;  // 0-1 小数 -> 百分制
   char settings[128];
   if (stage.postprocess_module == "yolox-ppe" ||
-      stage.postprocess_module == "yolox-color8" || UsesYoloxByteBgr(stage)) {
+      stage.postprocess_module == "yolox-color8" ||
+      stage.postprocess_module == kMot17Module || UsesYoloxByteBgr(stage)) {
     const float nms = stage.model_postprocess.nms_iou_thresh;
     if (!std::isfinite(nms) || nms <= 0.0f || nms > 1.0f)
       return Status::Error("PPE_NMS_RANGE", "nms_iou_thresh must be in (0,1]");
@@ -3373,7 +3400,10 @@ Status GstPipelineBuilder::BuildStage(const StagePlan& stage,
   gst_bin_add_many(GST_BIN(pipeline), conv, qnn, post, nullptr);
   bool linked = false;
   if (stage.model_input.dtype == TensorDataType::kUInt16) {
-    GstCaps* required = gst_caps_from_string("neural-network/tensors,type=UINT16");
+    const char* input_caps = stage.postprocess_module == kMot17Module
+        ? "neural-network/tensors,type=(string)UINT16,dimensions=<<1,608,1088,3>>"
+        : "neural-network/tensors,type=UINT16";
+    GstCaps* required = gst_caps_from_string(input_caps);
     linked = required && gst_element_link_filtered(conv, qnn, required) &&
              gst_element_link(qnn, post);
     if (required) gst_caps_unref(required);

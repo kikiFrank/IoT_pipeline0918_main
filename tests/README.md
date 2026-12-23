@@ -1,44 +1,85 @@
 # 测试索引
 
-这里维护可重复执行的核心回归和 SigLIP2 告警图片 Worker 的板端验证工具。已退役测试的用途与判据见 [实验逻辑归档](EXPERIMENTS_ARCHIVE.md)。
+这里收录 CTest、Supervisor 的 Python 回归、板端专项入口和任务证据。历史试验见 [实验逻辑归档](EXPERIMENTS_ARCHIVE.md)，实流与正式服务复核见 [板端验收索引](../docs/validation/README.md)。
 
 ## CTest 回归
 
-七路实流复核可使用 [WILDTRACK 计分脚本](face_reid/regression/evaluate_wildtrack.py)。输入要求、重连窗口及指标定义见[七路图库验证记录](../docs/validation/2026-12-19-reid.md)。
-
-| 源文件 | CTest | 覆盖 |
-| --- | --- | --- |
-| `unit/ppe_gles_input_test.cpp` | `ppe_gles_input_test` | 直接向 qtimlvconverter 提交 300 帧 NV12 DMA-BUF，验证两种步长、11 次 flush、PTS 和输出灰度。缺少 DMA heap 或转换器时跳过。跟踪标注另用 `--overlay` 验证 |
-| `unit/nv12_overlay_test.cpp` | `nv12_overlay_test` | Linux 上通过真实 qtivideotemplate 验证 NV12 双平面、越界保护、编号、PTS 和 ROI。缺少元素时跳过。有可用 /dev/dma_heap/system 时额外检查 128 帧 DMA 切换和 4 种共享读者场景 |
-| `unit/yolox_input_test.cpp` | `yolox_input_test` | 验证 FastCV 实测色块的范围修正、RGB 转 BGR、全范围直通、补边保护及原 GLES 顺序 |
-| `unit/frame_cache_policy_test.cpp` | `frame_cache_policy_test` | 帧采样、容量、精确与最近帧匹配 |
-| `unit/snapshot_service_test.cpp` | `snapshot_service_test` | 告警抓拍复用、回调和停止竞态 |
-| `unit/pipeline_control_test.cpp` | `pipeline_control_test` | 模拟 GStreamer 管线与 NATS 控制 RPC。通过 `AIBOX_TEST_NATS_URL` 指定隔离的 NATS。未指定地址或连接失败时，CTest 标记跳过 |
-| `postprocess/ppe_gesture_postprocess_test.cpp` | `ppe_gesture_postprocess_test` | 使用统一 PPE 标签和合成张量，检查逐人互斥及帽子、工服保留 |
-| `postprocess/light_postprocess_test.cpp` | `light_postprocess_test` | 使用当前四分类 Light 模块和颜色标签，覆盖类别顺序、颜色、阈值、同类 NMS、FLOAT32 和 UINT16 |
-| `siglip_worker/embedding_outbox_test.cpp` | `siglip_worker_core_test` | 告警图片 Worker 的向量 JSON、PTS、畸形 JPEG 与 outbox 幂等 |
-
-在具备项目依赖的 Linux 开发树根目录执行。下例中的 NATS 地址应指向专用于测试的实例。
+统一板端构建脚本使用 `BUILD_TESTING=OFF`。在具备项目依赖的 Linux 工作区，另用 `build-tests` 构建回归。`ctest -N` 用于确认当前环境实际注册的用例。
 
 ```bash
 cmake -S . -B build-tests -DBUILD_TESTING=ON
 cmake --build build-tests -j3
-AIBOX_TEST_NATS_URL=nats://127.0.0.1:45223 ctest --test-dir build-tests --output-on-failure
-ctest --test-dir build-tests --output-on-failure -R '^(ppe_gesture|light)_postprocess_test$'
+ctest --test-dir build-tests -N
+ctest --test-dir build-tests --output-on-failure
 ```
 
-165 板可额外执行以下硬件测试。需将可执行文件路径换成实际的构建目录。
+测试注册见 [根 CMakeLists.txt](../CMakeLists.txt) 和 [私有跟踪器 CMakeLists.txt](../plugins/aiboxppetracker/CMakeLists.txt)。
+
+| 源文件 | CTest | 覆盖 |
+| --- | --- | --- |
+| `unit/yolox_input_test.cpp` | `yolox_input_test` | 验证 FastCV 实测色块的范围修正、RGB 转 BGR、全范围直通、补边保护及原 GLES 顺序 |
+| `postprocess/ppe_gesture_postprocess_test.cpp` | `ppe_gesture_postprocess_test` | PPE1123 四类标签及合成张量，覆盖逐人互斥和帽子、工服保留 |
+| `postprocess/ppe_head_postprocess_test.cpp` | `ppe_head_postprocess_test` | PPE1210 五类标签及合成张量，覆盖头框与帽框互斥、中心补边坐标还原及私有跟踪候选 |
+| `postprocess/light_postprocess_test.cpp` | `light_postprocess_test` | Light 四类标签、颜色、阈值、同类 NMS 和 FLOAT32／UINT16 |
+| `unit/mot17_input_test.cpp`、`postprocess/yolox_s_tracker_mot17_postprocess_test.cpp` | `mot17_input_test`、`yolox_s_tracker_mot17_postprocess_test` | 当前 MOT17 工作树的 RGB 量化和右下补边，单类输出的网格解码、NMS、低分跟踪候选和张量边界 |
+| `unit/adaface_precheck_test.cpp` | `adaface_precheck_test` | 人脸几何门槛、五点对齐及 NV12 ROI 边界 |
+| `unit/track_manager_test.cpp` | `track_manager_test`、`track_replay_test`、`track_uplink_16dec_test`、`actor_replay_test` | 轨迹状态与样本、合成 ReID 回放、16 路协议配置下的上报语义及固定演员槽位 |
+| `face_reid/regression/` | `body_quality_test`、`body_identity_manager_test`、`track_sample_writer_test` | 人体质量、身份匹配和生命周期、样本落盘和清理 |
+| `unit/person_association_test.cpp` | `person_association_test` | 旧人体特征关联的匹配规则 |
+| `face_reid/20261220_actor_slots/` | `actor_face_test`、`actor_body_test`、`preview_pacer_test` | 固定演员槽位的人脸与人体图库，以及标注预览的发送节奏 |
+| `../plugins/aiboxppetracker/tests/ppe_tracking_test.cpp` | `ppe_tracking_test`、`ppe_tracker_coexistence_test` | 私有 ByteTrack 回归需要 QTI utils 和 Eigen。设置 `AIBOX_OFFICIAL_TRACKER_PLUGIN` 后额外注册与官方插件共存的测试 |
+| `unit/keyframe_policy_test.cpp`、`unit/disabled_cameras_test.cpp` | `keyframe_policy_test`、`disabled_cameras_test` | 关键帧策略及精确相机 ID 的禁用状态 |
+| `unit/frame_cache_policy_test.cpp` | `frame_cache_policy_test` | 帧采样、容量、精确与最近帧匹配 |
+| `unit/snapshot_service_test.cpp` | `snapshot_service_test` | 告警抓拍复用、回调和停止竞态 |
+| `unit/pipeline_control_test.cpp` | `pipeline_control_test` | 模拟 GStreamer 管线与 NATS 控制 RPC。未指定 `AIBOX_TEST_NATS_URL` 或连接失败时，CTest 标记跳过 |
+| `siglip_worker/embedding_outbox_test.cpp` | `siglip_worker_core_test` | 告警图片 Worker 的向量 JSON、PTS、畸形 JPEG 与 outbox 幂等 |
+| `unit/ppe_gles_input_test.cpp` | `ppe_gles_input_test` | 直接向 `qtimlvconverter` 提交 300 帧 NV12 DMA-BUF，验证两种步长、11 次 flush、PTS 和输出灰度。缺少 DMA heap 或转换器时跳过 |
+| `unit/nv12_overlay_test.cpp` | `nv12_overlay_test` | 验证 NV12 双平面、越界保护、编号、PTS 和 ROI。缺少 `qtivideotemplate` 时跳过。有可用的 `/dev/dma_heap/system` 时额外检查 128 帧 DMA 切换和 4 种共享读者场景 |
+
+按模型及依赖运行定向回归。NATS 地址使用专用于测试的实例。
+
+```bash
+ctest --test-dir build-tests --output-on-failure -R '^(ppe_gesture|ppe_head|light)_postprocess_test$'
+ctest --test-dir build-tests --output-on-failure -R '^(mot17_input|yolox_s_tracker_mot17_postprocess)_test$'
+AIBOX_TEST_NATS_URL=nats://127.0.0.1:45223 ctest --test-dir build-tests --output-on-failure -R '^pipeline_control_test$'
+```
+
+### 图形专项
+
+两个图形 CTest 在 Linux 且有 `aibox_trackid_overlay` 目标时注册，返回 `77` 记为跳过。在 165 板启用图形运行环境后，还可显式执行以下模式。
 
 ```bash
 export AIBOX_ROOT="$PWD"
 source scripts/runtime_graphics_env.sh
-build_tests/ppe_gles_input_test --gles
-build_tests/ppe_gles_input_test --overlay
+build-tests/ppe_gles_input_test --gles
+build-tests/ppe_gles_input_test --overlay
 ```
 
-`--overlay` 使用真实 qtivoverlay 测试 90 帧，检查两种步长、框与三种编号状态、像素边界及原始 ROI 和 PTS。硬件测试需要 QTI 插件和可用的 DMA heap。
+`--overlay` 另用真实 `qtivoverlay` 测试 90 帧，检查两种步长、框与三种编号状态、像素边界及原始 ROI 和 PTS。真实 RTSP 的输入、分组、持续出帧和场景评分按本轮配置与判据走统一启停入口。 [运行生命周期](../docs/architecture/runtime_lifecycle.md#2-统一-rtsp-启停)
 
-这些测试覆盖代码契约。统一 12 路的 RTSP、4+4 分组和实时场景评分仍通过统一启停入口做板端验收。
+## Supervisor Python 回归
+
+在 Pipeline 根目录用 Linux Python 执行。进程归属、信号和日志轮转用例需要 Linux 进程及文件系统接口。
+
+```bash
+python3 -B -m unittest discover -s tests -p 'test_rtsp_*.py'
+python3 -B -m unittest discover -s tools/tests -p 'test_rtsp_runtime_recovery.py'
+```
+
+| 入口 | 覆盖 |
+| --- | --- |
+| [相机状态](test_rtsp_camera_state.py) | 快照生成、禁用状态、按路健康检查及相机同步 |
+| [Tracking 配置](test_rtsp_tracking.py) | 相机名单、模型依赖、本地采样与 16 路配置渲染 |
+| [嵌入 Worker](test_rtsp_adaface_worker.py) | 进程内 AdaFace、OSNet 配置和可选 Worker 的恢复 |
+| [运行恢复](../tools/tests/test_rtsp_runtime_recovery.py) | 逐路进展、日志截断、实例归属与监督退出 |
+
+部分相机状态和 Tracking 用例仍以 `ppe_gesture1121` 与 `ppe-algorithm.txt` 为预期。使用 MOT17 工作树时，先核对各用例对应的快照及预期。
+
+## ReID 回放和计分
+
+- 七路 WILDTRACK 计分使用 [评估脚本](face_reid/regression/evaluate_wildtrack.py)。输入要求、重连窗口和指标见 [七路图库验证记录](../docs/validation/2026-12-19-reid.md)。
+- 单盒本地模式的板端构建、合成回放与实流范围见 [12 月 14 日报告](face_reid/20261214_single_box/REPORT.md)。
+- 固定演员槽位的回归命令见 [任务入口](face_reid/20261220_actor_slots/README.md#回归)，两轮循环播放的计分与条件见 [十路回放报告](face_reid/20261220_actor_slots/LOOP.md)。
 
 ## SigLIP2 告警图片 Worker 板端工具
 

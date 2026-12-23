@@ -1,0 +1,18 @@
+{
+  "task": "classification",
+  "manifest": "test_inputs/manifest.json",
+  "class_labels": ["red", "green", "off"],
+  "decoder": {"type": "logits"},
+  "baseline": {
+    "source": "onnx",
+    "path": "float.onnx",
+    "input_root": "test_inputs",
+    "inputs": ["images"],
+    "outputs": {"logits": {"name": "logits", "dtype": "float32", "shape": [1, 3]}}
+  },
+  "candidate": {
+    "source": "qnn-raw",
+    "path": "qnn_results",
+    "outputs": {"logits": {"name": "logits", "file": "logits.raw", "dtype": "<f4", "shape": [1, 3]}}
+  }
+}

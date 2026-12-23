@@ -58,7 +58,7 @@ decoder=v4l2h265dec
 output_caps=video/x-raw,format=NV12
 
 [streams]
-# All camera slots share the PPE and Light chain. SigLIP2 scenes are set per stream.
+# All camera slots use the Human detector. SigLIP2 scenes are set per stream.
 include=streams/cam-005.txt
 include=streams/cam-006.txt
 include=streams/cam-010.txt
@@ -73,16 +73,13 @@ include=streams/cam-008.txt
 include=streams/cam-011.txt
 
 [algorithms]
-include=algorithms/ppe.txt
-include=algorithms/light.txt
+include=algorithms/human.txt
 
 [models]
-include=models/ppe.txt
-include=models/light.txt
+include=models/human.txt
 
 [light]
-# Set to 0 to run just the PPE detector, preserving the stream order and groups.
-enabled=1
+enabled=0
 
 [tracking]
 include=tracking/face_policy.txt

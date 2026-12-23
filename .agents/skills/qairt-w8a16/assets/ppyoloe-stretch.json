@@ -1,0 +1,13 @@
+{
+  "image_input": "image",
+  "scale_factor_input": "scale_factor",
+  "size_wh": [640, 640],
+  "resize": "stretch",
+  "interpolation": "linear",
+  "color": "RGB",
+  "pixel_divisor": 255,
+  "mean": [0, 0, 0],
+  "std": [1, 1, 1],
+  "onnx_layout": "NCHW",
+  "qnn_layout": "NHWC"
+}

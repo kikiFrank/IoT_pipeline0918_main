@@ -53,15 +53,17 @@ Builder 可按 `AIBOX_WEBRTC_SPLITTER=camsplit` 使用 appsink/appsrc 拷贝式 
 
 ## 6. 统一 RTSP 当前拓扑
 
-12 路统一入口均从 PPE 开始。`[light] enabled=0` 时配置层移除串联的 Light，`[siglip2] enabled=0` 时不再为这些相机生成场景任务。与两个开关无关的跟踪探针装在 PPE 合帧后。人脸启用时，全图隐私推理在终端绘制之前。跟踪模式下识别分支另取同帧人体 ROI。[完整模块及信号时序](face_reid.md)
+当前本地 12 路统一快照使用单类人体检测 `human_mot17` 并关闭 Light。PPE 配置通过 `then=light1121` 和 Light 开关选择是否串接 Light。支持跟踪的检测阶段在合帧后挂接逐路跟踪探针。人脸启用时，全图隐私推理在终端绘制前完成，识别分支读取同帧人体 ROI。启用 SigLIP2 且列有场景的相机才生成对应 Scene 任务。 [本地快照](system_overview.md#3-本地统一快照) · [跟踪与人脸时序](face_reid.md)
+
+MOT17 推理支路使用 `aiboxmot17converter → qtimlqnn → qtimlpostprocess_roi`，GPU 在 DMA-BUF 中生成 RGB U16 张量，系统 QNN 以 `RAW` 提交。MOT17 每帧提供 `1/1` 元数据，经 `qtimetamux` 和原视频配对后进入跟踪。 [GPU 输入与合帧验收](../validation/2026-12-23-mot17-gpu-converter.md)
 
 ```mermaid
 flowchart LR
     I["多路源帧"] --> M["TimeMux · latest"]
-    M --> D["PPE → qtimetamux"]
+    M --> D["所选检测模型 → qtimetamux"]
     D --> P["跟踪探针"]
-    P -->|"Light 开"| L["Light → qtimetamux"]
-    P -->|"Light 关"| E["末级原帧"]
+    P -->|"PPE 配置串接 Light"| L["Light → qtimetamux"]
+    P -->|"单级检测"| E["末级原帧"]
     L --> E
     P -. "启用聚合" .-> T["TrackManager"]
     E -. "场景开启" .-> S["Scene 共享帧"]
@@ -78,7 +80,7 @@ Linux 跟踪组默认在 `tee_post` 前用 `qtivoverlay` 合成框和编号。�
 
 TimeMux 使用 `max_group_size=6` 切分 CNN 输入，SigLIP2 进程由 supervisor 根据启用了场景的相机生成。TimeMux 的 `canonical_raw` 组 caps 为 1920×1080 NV12、progressive。插件比较可归一化差异时去掉 framerate 和 colorimetry，输出 canonical caps 声明可变帧率 `0/1`。这些协商规则允许同组输入的帧率不同，保留其他 caps 检查。输出吞吐与每路标注播放仍需用实际连接测量。[TimeMux 实现](../../plugins/aiboxtimemux/gstaiboxtimemux.cpp)
 
-Linux 全帧 PPE1123 使用 `engine=gles` 时，`qtimlvconverter` 直接接收上游 NV12 DMA-BUF，执行缩放和颜色转换。PPE 输入不再分配三槽池、复制像素或创建 Wrapper。RTSP 重连只刷新对应相机的解码器。下游跟踪标注的 DMA 池与 OSNet 请求槽独立保留。
+PPE1123 的 GLES 配置由 `qtimlvconverter` 执行缩放和颜色转换。12 月 20 日的 DMA-BUF 直通和 Wrapper 都是特定构建上的实验，分别验证了独立转换与多路压力场景。两批多路试验均有失败并记录了回退。核对当前运行路径时查看对应二进制、插件和运行配置。 [直通记录](../validation/2026-12-20-ppe-direct.md) · [Wrapper 记录](../validation/2026-12-20-ppe-wrapper.md)
 
 ## 7. 历史快照与运行证据
 

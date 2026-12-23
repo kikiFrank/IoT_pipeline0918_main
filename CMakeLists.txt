@@ -13,6 +13,11 @@ pkg_check_modules(UUID      REQUIRED uuid)
 find_package(Threads REQUIRED)
 option(BUILD_TESTING "Build development tests" OFF)
 include(CTest)
+if(BUILD_TESTING)
+    add_executable(mot17_input_test tests/unit/mot17_input_test.cpp)
+    target_include_directories(mot17_input_test PRIVATE include)
+    add_test(NAME mot17_input_test COMMAND mot17_input_test)
+endif()
 
 # --- NATS / detection.frame / annotated RTSP data plane ---
 
@@ -76,6 +81,7 @@ target_include_directories(aibox_frame_cache PUBLIC
 target_link_libraries(aibox_frame_cache PUBLIC Threads::Threads)
 
 add_executable(aibox_stream_pipeline_demo ${MAIN_SOURCES})
+target_sources(aibox_stream_pipeline_demo PRIVATE src/pipeline/QnnHtpPerformance.cpp)
 
 find_library(AIBOX_QTI_UTILS_LIBRARY NAMES gstqtiutilsbase libgstqtiutilsbase.so.1)
 if(AIBOX_QTI_UTILS_LIBRARY)
@@ -186,6 +192,11 @@ target_link_libraries(aibox_siglip_worker PRIVATE
 
 # The AdaFace worker reuses the cached-context loader without linking GStreamer.
 find_path(AIBOX_QNN_INCLUDE_DIR NAMES QnnInterface.h PATHS /usr/include /usr/include/QNN)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
+   EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpDevice.h")
+    target_compile_definitions(aibox_stream_pipeline_demo PRIVATE AIBOX_HAVE_QNN_HTP_PERFORMANCE=1)
+    target_include_directories(aibox_stream_pipeline_demo PRIVATE ${AIBOX_QNN_INCLUDE_DIR})
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
    EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpMem.h")
     foreach(worker IN ITEMS aibox_adaface_worker aibox_osnet_worker)
@@ -349,7 +360,11 @@ if(BUILD_TESTING)
     target_compile_definitions(ppe_head_postprocess_test PRIVATE AIBOX_YOLOX_PPE_HEAD1210=1)
     add_executable(light_postprocess_test tests/postprocess/light_postprocess_test.cpp)
     target_compile_definitions(light_postprocess_test PRIVATE AIBOX_YOLOX_LIGHT1121=1)
-    foreach(test_target ppe_gesture_postprocess_test ppe_head_postprocess_test light_postprocess_test)
+    add_executable(yolox_s_tracker_mot17_postprocess_test
+        tests/postprocess/yolox_s_tracker_mot17_postprocess_test.cpp
+        plugins/mlpostprocess_roi/modules/object-detection/ml-postprocess-yolox-s-tracker-mot17.cc)
+    foreach(test_target ppe_gesture_postprocess_test ppe_head_postprocess_test light_postprocess_test
+            yolox_s_tracker_mot17_postprocess_test)
         target_include_directories(${test_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/plugins/mlpostprocess_roi/modules)
     endforeach()
@@ -359,6 +374,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/ppe_head1210.txt)
     add_test(NAME light_postprocess_test COMMAND light_postprocess_test
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/light1121/labels/classes.json)
+    add_test(NAME yolox_s_tracker_mot17_postprocess_test COMMAND yolox_s_tracker_mot17_postprocess_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/human.txt)
 endif()
 
 # --- install ---

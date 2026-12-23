@@ -14,7 +14,7 @@
 | `plugins/aiboxppetracker/`、`plugins/mlpostprocess_roi/` | 私有 ByteTrack 与低分候选的生成和移除 | 跟踪参数、常规告警隔离 |
 | `plugins/qtifaceinfer/`、`plugins/adaface/` | 全图隐私与原帧局部人脸、五点对齐、BGR FIQA 与 AdaFace | 信号、GPU 和 QNN 输入 |
 | `plugins/osnet/`、`src/adaface_worker/` | GPU 裁剪、共享槽交接、按构建目标区分 OSNet 与 AdaFace Worker | 人体模型和回调归属 |
-| [微服务转发](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/pipeline.rs) | 仓库外的相邻 Rust 组件，补设备序列号、检查两种消息并转 MQTT | 配置、主题、缓存、QoS |
+| [微服务轨迹桥接](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/tracklets.rs) | 此工作区相邻的 Rust 组件，按对应版本订阅和转发轨迹 | 配置、主题、消息版本 |
 | `include/aibox/runtime/` | RuntimeRegistry 等运行句柄记录 | 元素、pads、probes、释放顺序 |
 | `src/aggregator/` | ResultAggregator | 每帧检测聚合 |
 | `src/detection/` | FrameEventBuilder、FrameEventPublisher、NatsFrameTransport、CaptureTimestampTracker、Uuid | Protobuf、时间、ID、发布语义 |
@@ -55,7 +55,7 @@ FrameMeta common 是共享库与元数据注册插件，不是带 sink/src pad �
 
 ## 4. 当前测试与文档（verified）
 
-`tests/unit/` 保留缓存、媒体和控制相关测试。`tests/postprocess/` 保留现役 PPE／Gesture 和 Light 后处理回归。`tests/siglip_worker/` 保留告警图片 Worker 测试。统一入口使用五类 PPE 1210，算法标识保留 `ppe_gesture1121`，后处理使用 `yolox-ppe-head1210`。新增 [TrackManager 测试](../../tests/unit/track_manager_test.cpp)、[私有跟踪测试](../../plugins/aiboxppetracker/tests/ppe_tracking_test.cpp) 和 [RTSP 配置测试](../../tests/test_rtsp_tracking.py)。入口和历史实验分别见 [测试 README](../../tests/README.md) 与 [实验归档](../../tests/EXPERIMENTS_ARCHIVE.md)。
+`tests/unit/` 收录输入、ReID、缓存、媒体和控制回归。`tests/postprocess/` 保留各检测模型的后处理回归，`tests/siglip_worker/` 保留告警图片 Worker 测试。统一入口实际使用的模型由相机的算法引用选择。 [本地快照](system_overview.md#3-本地统一快照) · [模型契约](data_contracts.md) · [测试索引](../../tests/README.md) · [实验归档](../../tests/EXPERIMENTS_ARCHIVE.md)
 
 新需求/修复按功能任务目录组织脚本、日志和报告，具体规则沿用 tests README。架构、经验、ADR、正式验收分别由 [docs 总索引](../README.md) 定义，不移动现有业务目录来迁就文档。
 

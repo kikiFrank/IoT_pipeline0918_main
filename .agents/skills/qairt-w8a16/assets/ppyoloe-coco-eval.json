@@ -1,0 +1,32 @@
+{
+  "task": "coco-bbox",
+  "manifest": "test_inputs/manifest.json",
+  "coco": {"annotations": "annotations.json", "category_ids": [1, 2, 3, 4]},
+  "decoder": {
+    "type": "split-xyxy-scores",
+    "category_ids": [1, 2, 3, 4],
+    "score_layout": "CN",
+    "score_threshold": 0.01,
+    "nms_threshold": 0.7,
+    "nms_top_k": 1000,
+    "keep_top_k": 300
+  },
+  "baseline": {
+    "source": "onnx",
+    "path": "float.onnx",
+    "input_root": "test_inputs",
+    "inputs": ["image", "scale_factor"],
+    "outputs": {
+      "boxes": {"name": "save_infer_model/scale_0.tmp_0", "dtype": "float32", "shape": [1, 8400, 4]},
+      "scores": {"name": "save_infer_model/scale_1.tmp_0", "dtype": "float32", "shape": [1, 4, 8400]}
+    }
+  },
+  "candidate": {
+    "source": "qnn-raw",
+    "path": "qnn_results",
+    "outputs": {
+      "boxes": {"name": "save_infer_model/scale_0.tmp_0", "file": "save_infer_model_scale_0_tmp_0.raw", "dtype": "<f4", "shape": [1, 8400, 4]},
+      "scores": {"name": "save_infer_model/scale_1.tmp_0", "file": "save_infer_model_scale_1_tmp_0.raw", "dtype": "<f4", "shape": [1, 4, 8400]}
+    }
+  }
+}

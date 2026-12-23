@@ -1,10 +1,10 @@
 # 人体轨迹、OSNet 与最佳人脸
 
-2026-12-14 · 统一 RTSP 入口。仓库快照与 165 板正式服务均为 12 路 Face 与 ReID 开启单盒本地模式。第 1–5 节描述 `tracking.enabled=1` 且 `local_sample_output=0` 的上报路径。启用条件及排障见 [运行手册](../engineering-notes/08_face_reid_runbook.md)，实测范围见 [165 板测试记录](../../tests/face_reid/20261214_single_box/REPORT.md)。
+当前本地统一快照在 12 个相机槽位配置 Face 和 Body 名单，开启 Tracking、单盒本地采样、进程内 AdaFace 及独立 OSNet Worker。12 月 14 日正式服务实测使用了该日部署的单盒配置。下文第 1–5 节的独立轨迹与最佳人脸上报语义对应旧上报路径 `tracking.enabled=1`、`local_sample_output=0`、`uplink_16dec=0`。 [统一快照](../../config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt) · [运行手册](../engineering-notes/08_face_reid_runbook.md) · [12 月 14 日板端记录](../../tests/face_reid/20261214_single_box/REPORT.md)
 
 ## 单盒本地模式
 
-在 `[tracking]` 设 `enabled=1`、`local_sample_output=1`，按 `face_cameras` 和 `body_cameras` 名单取样。开关缺省为 0。开启后仍发轨迹位置，不发布最佳人脸事件，不在轨迹内携带人体特征。原有全图隐私绘制继续运行。
+当前快照将 `[tracking]` 的 `enabled` 和 `local_sample_output` 显式设为 1，`uplink_16dec` 为 0。Supervisor 对未声明的两个启用开关分别按 0 处理。单盒模式按 `face_cameras` 和 `body_cameras` 名单取样，发布轨迹位置，把最佳人脸和人体特征留在本地。若启用全图隐私绘制，仍按 Face 配置运行。 [配置校验](../../tools/rtsp_supervisor.py)
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     S["Supervisor 解析 TXT、校验模型与相机"] --> C["主进程 · 多路 NV12 与帧时钟"]
-    C --> D["PPE 1210 · 人体和手势"]
+    C --> D["检测模型 · 人体候选"]
     D --> P["PpeTracking · 每路 ByteTrack"]
     P --> T["TrackManager · 按相机和会话维护轨迹"]
     P --> R["公开检测结果 · 按配置串接 Light"]
@@ -63,7 +63,7 @@ flowchart TB
 
 ## 2. 人体候选与生命周期
 
-PPE Head 1210 的 `human` 与 `gesture` 合并作为人体跟踪候选。跟踪模式打开时，后处理将正常阈值以下、达到跟踪下限的候选临时标为 `AiboxTrackPerson`。在 PPE 合帧探针中取走私有数据，常规告警与画框仍按 0.70。独立轨迹消息允许包含低置信度的续轨观测。
+PPE1123 和历史 PPE1210 以 `human` 与 `gesture` 作为人体候选，当前本地 MOT17 检测只输出 `human`。支持私有候选的后处理用 `AiboxTrackPerson` 标记低于公开阈值且达到跟踪下限的框，跟踪探针在合帧后取走私有元数据。独立轨迹可包含这类续轨观测。公开检测使用所选模型的阈值，PPE1123 为 0.70，MOT17 描述为 0.30。 [模型契约](data_contracts.md) · [跟踪探针](../../src/pipeline/PpeTracking.cpp)
 
 | 参数 | 当前实现与含义 |
 |---|---|

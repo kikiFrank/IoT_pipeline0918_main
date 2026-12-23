@@ -179,13 +179,21 @@ def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
     if len({row["rtsp_url"] for row in rows}) != 12:
         raise ValueError("Expected 12 unique camera URLs (duplicate DB URLs?)")
 
-    groups = {"ppe": [], "light": [], "scene": []}
+    expected = {}
+    for profile in slots.values():
+        kind = "scene" if profile.get("scenes") else profile["cnn"]
+        expected[kind] = expected.get(kind, 0) + 1
+    # Preserve the legacy PPE/Light/scene order and support other CNN profiles.
+    kinds = sorted(expected, key=lambda kind: (kind == "scene", kind != "ppe", kind))
+    groups = {kind: [] for kind in kinds}
     changes = {}
     for row in rows:
         cid = row["camera_id"]
         profile = profiles[cid]
         scenes = profile.get("scenes", [])
         kind = "scene" if scenes else profile["cnn"]
+        if kind not in groups:
+            raise ValueError(f"{cid}: camera profile {kind} has no configured slot")
         groups[kind].append(cid)
         code = config["cnn"]["profiles"][profile["cnn"]]["algorithm"]["algorithm"]["code"]
         file = Path("streams") / f"{cid}.txt"
@@ -198,14 +206,10 @@ def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
         if scenes:
             text = text.rstrip("\n") + "\nscenes=" + ",".join(scenes) + "\n"
         changes[file] = text
-    expected = dict.fromkeys(groups, 0)
-    for profile in slots.values():
-        kind = "scene" if profile.get("scenes") else profile["cnn"]
-        expected[kind] += 1
     actual = {kind: len(ids) for kind, ids in groups.items()}
     if actual != expected:
         raise ValueError(f"Camera profiles do not match the configured slots: expected {expected}, got {actual}")
-    order = [*groups["ppe"], *groups["light"], *groups["scene"]]
+    order = [cid for members in groups.values() for cid in members]
     includes = "".join(f"include=streams/{cid}.txt\n" for cid in order)
     content = snapshot.read_text(encoding="utf-8")
     content, count = re.subn(r"(?m)(?:^include=streams/cam-\d{3}\.txt\n){12}", includes, content)
