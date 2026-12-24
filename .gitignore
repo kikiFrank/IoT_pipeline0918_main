@@ -4,6 +4,7 @@ plugins/*/build_board/
 plugins/*.so
 plugins/ml_modules/
 runtime_plugins/
+/qti-objtracker-a7ecc9cd/**/*.so
 runtime_plugins.bak_pre_phase2/
 runtime_vendor_libs/libfastcvopt.so
 
