@@ -1,8 +1,8 @@
 #include "aibox/siglip_worker/ImagePreprocess.hpp"
 #include "aibox/siglip_worker/WorkerConfig.hpp"
+#include "../../plugins/trackidoverlay/overlay_memory.hpp"
 
 #include <jpeglib.h>
-#include <png.h>
 #include <algorithm>
 #include <cmath>
 #include <csetjmp>
@@ -47,45 +47,53 @@ std::uint8_t RoundByte(double value) {
 }
 }  // namespace
 
-std::vector<std::uint8_t> PrepareRgbImage(const std::uint8_t* rgb, int width,
-                                         int height, std::size_t stride) {
+OwnedBuffer PrepareRgbImage(const std::uint8_t* rgb, int width, int height,
+                            std::size_t stride, std::string* pixel_sha256) {
   if (!rgb || width < 1 || height < 1 || stride < static_cast<std::size_t>(width) * 3)
     throw std::runtime_error("invalid RGB image");
-  constexpr int target = 224;
+  constexpr int target = kImageSide;
   const auto x_taps = BilinearTaps(width, target);
   const auto y_taps = BilinearTaps(height, target);
   std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(target) * height * 3);
   for (int y = 0; y < height; ++y)
-    for (int x = 0; x < target; ++x)
-      for (int channel = 0; channel < 3; ++channel) {
-        double value = 0;
-        for (const auto& tap : x_taps[x])
-          value += rgb[static_cast<std::size_t>(y) * stride + tap.index * 3 + channel] * tap.weight;
-        horizontal[(static_cast<std::size_t>(y) * target + x) * 3 + channel] = RoundByte(value);
+    for (int x = 0; x < target; ++x) {
+      // Reuse each tap for RGB, preserving accumulation order and per-pass rounding.
+      double sum[3]{};
+      for (const auto& tap : x_taps[x]) {
+        const auto* pixel = rgb + static_cast<std::size_t>(y) * stride + tap.index * 3;
+        for (int c = 0; c < 3; ++c) sum[c] += pixel[c] * tap.weight;
       }
-  std::vector<std::uint8_t> resized(static_cast<std::size_t>(target) * target * 3);
-  for (int y = 0; y < target; ++y)
+      auto* dst = horizontal.data() + (static_cast<std::size_t>(y) * target + x) * 3;
+      for (int c = 0; c < 3; ++c) dst[c] = RoundByte(sum[c]);
+    }
+  OwnedBuffer frame(gst_buffer_new());
+  if (!frame) throw std::bad_alloc();
+  auto* memory = overlay::AllocateDmaMemory(kRgbStride * target);
+  gst_buffer_append_memory(frame.get(), memory);
+  gsize offsets[GST_VIDEO_MAX_PLANES]{};
+  int strides[GST_VIDEO_MAX_PLANES]{kRgbStride};
+  if (!gst_buffer_add_video_meta_full(frame.get(), GST_VIDEO_FRAME_FLAG_NONE,
+          GST_VIDEO_FORMAT_RGB, target, target, 1, offsets, strides))
+    throw std::runtime_error("cannot attach SigLIP RGB stride");
+  overlay::MappedMemory mapped;
+  mapped.Open(memory, pixel_sha256 ? GST_MAP_READWRITE : GST_MAP_WRITE);
+  auto* resized = mapped.At(0, kRgbStride * target);
+  std::unique_ptr<GChecksum, decltype(&g_checksum_free)> hash(
+      pixel_sha256 ? g_checksum_new(G_CHECKSUM_SHA256) : nullptr, g_checksum_free);
+  for (int y = 0; y < target; ++y) {
+    auto* row = resized + y * kRgbStride;
     for (int x = 0; x < target; ++x)
       for (int channel = 0; channel < 3; ++channel) {
         double value = 0;
         for (const auto& tap : y_taps[y])
           value += horizontal[(static_cast<std::size_t>(tap.index) * target + x) * 3 + channel] * tap.weight;
-        resized[(static_cast<std::size_t>(y) * target + x) * 3 + channel] = RoundByte(value);
+        row[x * 3 + channel] = RoundByte(value);
       }
-  png_image image{};
-  image.version = PNG_IMAGE_VERSION;
-  image.width = target;
-  image.height = target;
-  image.format = PNG_FORMAT_RGB;
-  std::vector<std::uint8_t> png_bytes;
-  png_alloc_size_t size = 0;
-  if (!png_image_write_to_memory(&image, nullptr, &size, 0, resized.data(), 0, nullptr))
-    throw std::runtime_error("PNG sizing failed");
-  png_bytes.resize(size);
-  if (!png_image_write_to_memory(&image, png_bytes.data(), &size, 0, resized.data(), 0, nullptr))
-    throw std::runtime_error("PNG encoding failed");
-  png_bytes.resize(size);
-  return png_bytes;
+    if (hash) g_checksum_update(hash.get(), row, kRgbRowBytes);
+  }
+  if (!mapped.Close()) throw std::runtime_error("cannot sync SigLIP RGB DMA buffer");
+  if (hash) *pixel_sha256 = g_checksum_get_string(hash.get());
+  return frame;
 }
 
 PreparedImage PrepareImage(const std::vector<std::uint8_t>& jpeg) {
@@ -137,8 +145,8 @@ PreparedImage PrepareImage(const std::vector<std::uint8_t>& jpeg) {
   jpeg_destroy_decompress(&decoder);
   std::unique_ptr<unsigned char, decltype(&std::free)> pixels(error->pixels, &std::free);
   error->pixels = nullptr;
-  result.png = PrepareRgbImage(pixels.get(), width, height, static_cast<std::size_t>(width) * 3);
-  result.inference_sha256 = Sha256(result.png.data(), result.png.size());
+  result.rgb = PrepareRgbImage(pixels.get(), width, height, static_cast<std::size_t>(width) * 3,
+                               &result.inference_sha256);
   return result;
 }
 }  // namespace aibox::siglip

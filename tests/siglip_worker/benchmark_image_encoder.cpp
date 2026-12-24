@@ -13,13 +13,14 @@ int main(int argc, char** argv) {
     const auto config = aibox::siglip::LoadConfig(argv[1]);
     std::ifstream file(argv[2], std::ios::binary);
     const std::vector<std::uint8_t> jpeg(std::istreambuf_iterator<char>{file}, {});
-    const auto image = aibox::siglip::PrepareImage(jpeg);
     aibox::siglip::SiglipPipelineBuilder pipeline(config);
     pipeline.WaitReady();
+    const auto image = aibox::siglip::PrepareImage(jpeg);
     std::vector<double> latency;
     for (int i = 0; i < 60; ++i) {
       const auto begin = std::chrono::steady_clock::now();
-      pipeline.Infer(image.png, config.infer_timeout_ms, {});
+      pipeline.Infer(aibox::siglip::OwnedBuffer(gst_buffer_copy(image.rgb.get())),
+                     config.infer_timeout_ms, {});
       latency.push_back(std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - begin).count());
       std::this_thread::sleep_until(begin + std::chrono::milliseconds(500));

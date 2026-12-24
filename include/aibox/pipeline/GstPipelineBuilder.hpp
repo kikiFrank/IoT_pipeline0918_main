@@ -71,7 +71,9 @@ class GstPipelineBuilder {
   // YOLO stage (Step 7)
   Status BuildStage(const StagePlan& stage, GstElement* pipeline,
                     RuntimeRegistry* reg,
-                    StageElements* out) const;
+                    StageElements* out,
+                    const TimeMuxGroupPlan* mixed_group = nullptr,
+                    const std::vector<GstElement*>* previous = nullptr) const;
 
   // Link postprocess metadata src pad -> queue -> qtimetamux.data_0.
   // Used by the chained-metamux serial topology (Phase 1). The raw frame

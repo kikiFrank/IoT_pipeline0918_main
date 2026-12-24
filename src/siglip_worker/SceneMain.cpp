@@ -247,7 +247,7 @@ class SceneImagePreprocessor {
  public:
   explicit SceneImagePreprocessor(const std::array<double, 4>& roi) : roi_(roi) {}
 
-  std::vector<std::uint8_t> Prepare(GstSample* sample) {
+  siglip::OwnedBuffer Prepare(GstSample* sample) {
     GstVideoInfo info{};
     if (!gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) ||
         GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12)
@@ -316,7 +316,7 @@ std::uint64_t MonotonicMs() {
 
 struct SceneFrame {
   media::CachedFrame snapshot;
-  std::vector<std::uint8_t> png;
+  siglip::OwnedBuffer rgb;
   std::uint64_t tick = 0;
 };
 
@@ -384,7 +384,7 @@ class CameraStream {
       if (!media::AnomalySnapshotService::CopySampleToPackedNv12(
               sample.get(), frame.packed_nv12, frame.width, frame.height))
         throw std::runtime_error("cannot copy scene snapshot frame");
-      prepared.png = preprocess_.Prepare(sample.get());
+      prepared.rgb = preprocess_.Prepare(sample.get());
       if (offline_) {
         std::cout << "[SIGLIP_SCENE_SOURCE_RECOVERED] camera=" << config_.camera_id << std::endl;
         offline_ = false;
@@ -470,7 +470,7 @@ void RunStreams(const WorkerConfig& config, std::vector<CameraStream>& cameras,
       auto prepared = camera.TryPrepare();
       if (!prepared) continue;
       // Infer waits for the matching PTS before the next camera can submit a frame.
-      const auto embedding = image.Infer(prepared->png, kInferTimeoutMs, [] {
+      const auto embedding = image.Infer(std::move(prepared->rgb), kInferTimeoutMs, [] {
         if (stopping) throw std::runtime_error("scene stopping");
       });
       disabled_cameras.Refresh();

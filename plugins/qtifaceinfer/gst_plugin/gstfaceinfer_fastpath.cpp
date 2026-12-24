@@ -53,7 +53,7 @@
 GstFlowReturn
 gst_face_infer_fail_closed (GstFaceInfer *self, const char *why)
 {
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
     if (priv) priv->n_err++;
     GST_ELEMENT_ERROR (self, STREAM, FAILED, ("%s", why),
         ("qtifaceinfer fail-closed"));
@@ -105,7 +105,7 @@ emit_face_sample (GObject* source, const face_async::TaskRecord& task,
 }
 
 static std::vector<face_infer::FaceResult>
-detect_person_roi (GstFaceInfer* self, const face_async::TaskRecord& task, cl_mem nv12,
+detect_person_roi (GstFaceInfer* self, FaceBackend* backend, const face_async::TaskRecord& task, cl_mem nv12,
     const face_infer::FramePlaneInfo& plane, guint& track_id, guint64& track_epoch, bool& face_only)
 {
     const guint signal = g_signal_lookup ("person-roi", G_OBJECT_TYPE (self));
@@ -132,7 +132,7 @@ detect_person_roi (GstFaceInfer* self, const face_async::TaskRecord& task, cl_me
         !gst_structure_get_uint (request.get (), "height", &roi.height)) return {};
     const auto view = roi.View (plane);
     if (!view) return {};
-    auto faces = self->priv->processor->ProcessFrame (nv12, *view);
+    auto faces = backend->processor->ProcessFrame (nv12, *view);
     // Two faces inside one person region have no unambiguous owner.
     if (faces.size () != 1) return {};
     roi.Restore (faces.front ().det);
@@ -177,14 +177,18 @@ emit_adaface_metadata (GObject* source, const face_async::TaskRecord& task,
 static std::vector<face_async::FaceBox>
 face_infer_fn (const face_async::TaskRecord &task, void *user_data)
 {
-    auto *self = GST_FACE_INFER (user_data);
-    auto *priv = self->priv;
+    auto *priv = static_cast<FaceBackend*> (user_data);
     std::vector<face_async::FaceBox> out;
     if (!priv || !priv->processor || !priv->processor_initialized)
         throw std::runtime_error ("Face processor is unavailable");
     if (task.slot_idx >= priv->slots.size ())
         throw std::runtime_error ("Face input slot is unavailable");
 
+    const auto weak_source = priv->slot_sources[task.slot_idx];
+    const std::unique_ptr<void, decltype(&g_object_unref)> source_ref (
+        g_weak_ref_get (weak_source.get ()), g_object_unref);
+    if (!source_ref || !task.current ()) return {};
+    auto *self = GST_FACE_INFER (source_ref.get ());
     face_infer::DmaBuffer &slot = *priv->slots[task.slot_idx];
     const face_infer::FramePlaneInfo &plane = priv->slot_planes[task.slot_idx];
     const cl_mem nv12_cl = slot.cl_mem_handle ();
@@ -210,7 +214,7 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
     bool face_only = false;
     if (tracked && priv->adaface_inline) {
         try {
-            roi_faces = detect_person_roi (self, task, nv12_cl, plane, track_id, track_epoch, face_only);
+            roi_faces = detect_person_roi (self, priv, task, nv12_cl, plane, track_id, track_epoch, face_only);
             if (face_only && faces.size () == 1) roi_faces.push_back (faces.front ());
         } catch (const std::exception& error) {
             GST_WARNING_OBJECT (self, "ROI detection failed: %s", error.what ());
@@ -273,9 +277,9 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
             auto entries_ref = std::make_shared<const std::vector<GstFaceDetectionEntry>> (std::move (entries));
             std::function<bool(const aibox::adaface::InlineAdaFace::ScoredResult&)> admit;
             if (local) {
-                auto check = [weak = priv->adaface_result_source, task, track_id, track_epoch, geometry,
+                auto check = [weak = weak_source, task, track_id, track_epoch, geometry,
                               entries_ref](size_t index, const double* quality) {
-                    if (index >= entries_ref->size ()) return false;
+                    if (!task.current () || index >= entries_ref->size ()) return false;
                     const auto& face = (*entries_ref)[index];
                     auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
                     if (!source) return false;
@@ -312,14 +316,14 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
                 };
             }
             priv->adaface_inline->Submit (priv->adaface_producer, queue, frame, candidates,
-                [store = priv->result_store, caps = task.caps_gen, stream = task.stream_gen] {
-                    return store->current_epoch (caps, stream);
+                [store = priv->result_store, task] {
+                    return task.current () && store->current_epoch (task.caps_gen, task.stream_gen);
                 },
-                [weak = priv->adaface_result_source, store = priv->result_store, task, track_id, track_epoch,
+                [weak = weak_source, store = priv->result_store, task, track_id, track_epoch,
                  entries_ref, geometry, face_only](
                     const aibox::adaface::InlineAdaFace::ScoredResult& result) {
                     const auto index = result.request.face_index;
-                    if (index >= entries_ref->size () ||
+                    if (!task.current () || index >= entries_ref->size () ||
                         !store->current_epoch (task.caps_gen, task.stream_gen)) return;
                     auto* source = G_OBJECT (g_weak_ref_get (weak.get ()));
                     if (!source) return;
@@ -334,7 +338,8 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
                 [](const auto& a, const auto& b) { return a.det.score < b.det.score; });
             const auto index = static_cast<uint32_t> (highest - faces.begin ());
             priv->adaface_producer.Submit (queue, frame, highest->det.landmarks, index,
-              [weak = priv->adaface_result_source](const aibox::adaface::Result& result) {
+              [weak = weak_source, task](const aibox::adaface::Result& result) {
+                if (!task.current ()) return;
                 auto* source = g_weak_ref_get(weak.get());
                 if (!source) return;
                 g_signal_emit_by_name(source, "adaface-embedding", &result);
@@ -361,7 +366,7 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         }
         out.push_back (std::move (b));
     }
-    if (!out.empty ()) {
+    if (task.current () && !out.empty ()) {
         const guint signal = g_signal_lookup ("detected-frame", G_OBJECT_TYPE (self));
         if (g_signal_has_handler_pending (self, signal, 0, FALSE)) {
             aibox::face::RawBox boxes[FACE_META_MAX_FACES];
@@ -388,11 +393,10 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
 void
 gst_face_infer_worker_loop (gpointer user_data)
 {
-    auto *self = GST_FACE_INFER (user_data);
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = static_cast<FaceBackend*> (user_data);
     if (!priv->worker)
         return;
-    priv->worker->worker_loop (face_infer_fn, self);
+    priv->worker->worker_loop (face_infer_fn, priv);
 }
 
 /* ------------------------------------------------------------------ */
@@ -409,15 +413,14 @@ gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
      *   2 = attach both (default, production behavior)
      * Read once per process; combine with AIBOX_FACE_MASKS_OFF=1 in the
      * Builder probe to also skip the overlay masks setter. */
-    static int meta_mode = -1;
-    if (meta_mode < 0) {
+    static const int meta_mode = [] {
         const char *m = g_getenv ("AIBOX_FACE_META_MODE");
-        meta_mode = (m && m[0] >= '0' && m[0] <= '2') ? (m[0] - '0') : 2;
-    }
+        return (m && m[0] >= '0' && m[0] <= '2') ? (m[0] - '0') : 2;
+    } ();
     if (meta_mode == 0)
         return TRUE;
 
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
 
     gint64 age_us = -1;
     auto entry = priv->worker
@@ -433,8 +436,8 @@ gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
     sm->abi_version = FACE_RESULT_STATE_META_ABI_VERSION;
     sm->struct_size = sizeof (GstFaceResultStateMeta);
     sm->applied_video_frame_id = video_frame_id;
-    sm->frame_width  = GST_VIDEO_INFO_WIDTH (&priv->vinfo);
-    sm->frame_height = GST_VIDEO_INFO_HEIGHT (&priv->vinfo);
+    sm->frame_width  = GST_VIDEO_INFO_WIDTH (&self->priv->vinfo);
+    sm->frame_height = GST_VIDEO_INFO_HEIGHT (&self->priv->vinfo);
     sm->result_age_ms = (entry && age_us >= 0)
         ? static_cast<guint32> (age_us / 1000) : 0;
 
@@ -493,15 +496,15 @@ gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
 static gboolean
 copy_nv12_to_slot (GstFaceInfer *self, GstBuffer *buffer, guint32 slot_idx)
 {
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
     if (slot_idx >= priv->slots.size ())
         return FALSE;
 
     /* rate-limited diagnostics for copy rejections (every ~2s) */
     auto reject = [&](const char *why) {
         const gint64 now = g_get_monotonic_time ();
-        if (now - priv->copy_err_last_us > 2 * G_TIME_SPAN_SECOND) {
-            priv->copy_err_last_us = now;
+        if (now - self->priv->copy_err_last_us > 2 * G_TIME_SPAN_SECOND) {
+            self->priv->copy_err_last_us = now;
             fprintf (stderr, "[faceinfer] copy reject: %s\n", why);
         }
     };
@@ -518,7 +521,7 @@ copy_nv12_to_slot (GstFaceInfer *self, GstBuffer *buffer, guint32 slot_idx)
     }
 
     GstVideoFrame vframe;
-    if (!gst_video_frame_map (&vframe, &priv->vinfo, buffer, GST_MAP_READ)) {
+    if (!gst_video_frame_map (&vframe, &self->priv->vinfo, buffer, GST_MAP_READ)) {
         reject ("gst_video_frame_map failed");
         return FALSE;
     }
@@ -533,7 +536,15 @@ copy_nv12_to_slot (GstFaceInfer *self, GstBuffer *buffer, guint32 slot_idx)
     lay.buffer_size = gst_buffer_get_size (buffer);
 
     std::string err;
-    if (!face_async::validate_frame_layout (lay, priv->slot_capacity, &err)) {
+    // Only this producer owns the acquired COPYING slot. Grow just this slot
+    // when a larger camera lands on it, never invalidate another in-flight slot.
+    auto& slot = priv->slots[slot_idx];
+    const guint64 required = guint64(lay.y_stride) * lay.height +
+                             guint64(lay.uv_stride) * (lay.height / 2);
+    const auto slot_capacity = priv->shared_group.empty () ? slot->size () :
+        std::max<guint64> (required, slot->size ());
+    if (slot_capacity > G_MAXUINT32 ||
+        !face_async::validate_frame_layout (lay, slot_capacity, &err)) {
         char diag[256];
         snprintf (diag, sizeof (diag),
             "%s (w=%u h=%u y_off=%llu y_stride=%u uv_off=%llu uv_stride=%u "
@@ -542,16 +553,28 @@ copy_nv12_to_slot (GstFaceInfer *self, GstBuffer *buffer, guint32 slot_idx)
             (unsigned long long)lay.y_offset, lay.y_stride,
             (unsigned long long)lay.uv_offset, lay.uv_stride,
             (unsigned long long)lay.buffer_size,
-            (unsigned long long)priv->slot_capacity);
+            (unsigned long long)slot_capacity);
         reject (diag);
         gst_video_frame_unmap (&vframe);
         return FALSE;
     }
 
+    if (slot_capacity > slot->size ()) {
+        auto next = std::make_unique<face_infer::DmaBuffer> ();
+        if (!next->Init (slot_capacity) ||
+            !next->BindOpenCl (priv->processor->GetContext (), face_infer::OpenClLoader::Get ())) {
+            reject ("failed to grow shared input slot");
+            gst_video_frame_unmap (&vframe);
+            return FALSE;
+        }
+        slot = std::move (next);
+    }
+    priv->slot_sources[slot_idx] = self->priv->adaface_result_source;
+
     /* independent TARGET slot layout (never reuse source offsets verbatim) */
     face_infer::FramePlaneInfo dst_plane {};
     dst_plane.fd = priv->slots[slot_idx]->fd ();
-    dst_plane.frame_len = static_cast<uint32_t> (priv->slot_capacity);
+    dst_plane.frame_len = static_cast<uint32_t> (slot_capacity);
     dst_plane.y_offset = 0;
     dst_plane.y_stride = lay.y_stride;
     dst_plane.uv_offset = static_cast<uint32_t> (
@@ -609,7 +632,8 @@ copy_nv12_to_slot (GstFaceInfer *self, GstBuffer *buffer, guint32 slot_idx)
 void
 gst_face_infer_heartbeat (GstFaceInfer *self, gint64 now_us)
 {
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
+    std::lock_guard<std::mutex> heartbeat (priv->heartbeat_mutex);
     priv->n_vframes++;
     if (priv->last_hb_us == 0)
         priv->last_hb_us = now_us;
@@ -702,7 +726,7 @@ GstFlowReturn
 gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
 {
     GstFaceInfer *self = GST_FACE_INFER (base);
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
 
     try {
         const gint64 tip_t0 = g_get_monotonic_time ();
@@ -726,8 +750,8 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
             camera_id = fm->camera_id;
             frame_id = fm->frame_id;
         } else {
-            if (!priv->warned_no_cam) {
-                priv->warned_no_cam = TRUE;
+            if (!self->priv->warned_no_cam) {
+                self->priv->warned_no_cam = TRUE;
                 GST_WARNING_OBJECT (self,
                     "buffer without camera_id: full-mask, no inference");
             }
@@ -746,7 +770,9 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
          *    never a wait. */
         guint32 slot_idx = 0;
         face_async::Epoch epoch;
-        if (!priv->worker->try_acquire_slot (slot_idx, camera_id, &epoch)) {
+        const auto active = std::atomic_load (&self->priv->active);
+        if ((!priv->shared_group.empty () && (!active || self->priv->flushing)) ||
+            !priv->worker->try_acquire_slot (slot_idx, camera_id, &epoch)) {
             if (!gst_face_infer_attach_result_state (self, buffer,
                     camera_id, frame_id))
                 return gst_face_infer_fail_closed (self,
@@ -780,6 +806,7 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
          *    A FLUSH that completes fully inside the copy window bumps
          *    stream_gen => epoch mismatch => slot cancelled, task abandoned. */
         face_async::TaskRecord task;
+        task.active = active;
         task.slot_idx = slot_idx;
         task.camera_id = camera_id;
         task.det_frame_id = frame_id;
@@ -787,8 +814,8 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
         task.caps_gen = epoch.caps_gen;
         task.stream_gen = epoch.stream_gen;
         task.sample_mono_us = sample_us;
-        task.width  = GST_VIDEO_INFO_WIDTH (&priv->vinfo);
-        task.height = GST_VIDEO_INFO_HEIGHT (&priv->vinfo);
+        task.width  = GST_VIDEO_INFO_WIDTH (&self->priv->vinfo);
+        task.height = GST_VIDEO_INFO_HEIGHT (&self->priv->vinfo);
         priv->worker->commit_task (task);
 
         /* ④ attach latest result (best-effort; STALE => UNAVAILABLE meta) */

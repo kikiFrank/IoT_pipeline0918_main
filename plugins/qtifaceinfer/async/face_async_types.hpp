@@ -8,6 +8,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -48,6 +50,9 @@ struct TaskRecord {
   std::int64_t sample_mono_us = 0;///< frame receipt time (monotonic us)
   std::uint32_t width = 0;        ///< frame dims for full-frame mask
   std::uint32_t height = 0;
+  // Optional per-input lifetime for independent post-demux stream resets.
+  std::shared_ptr<const std::atomic<bool>> active;
+  bool current() const { return !active || active->load(); }
 };
 
 /// Immutable result snapshot published by the worker.
@@ -62,6 +67,9 @@ struct FaceResultEntry {
   std::int64_t sample_mono_us = 0; ///< TTL basis: sample time, not completion
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+  // Optional per-input lifetime for independent post-demux stream resets.
+  std::shared_ptr<const std::atomic<bool>> active;
+  bool current() const { return !active || active->load(); }
 };
 
 }  // namespace face_async

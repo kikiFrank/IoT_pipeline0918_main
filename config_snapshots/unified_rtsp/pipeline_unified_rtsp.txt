@@ -24,7 +24,8 @@ soc_id=77
 interval_ms=200
 
 [timemux]
-caps_mode=canonical_raw
+# Full-frame detection keeps each camera's native resolution. group_caps is used by canonical_raw only.
+caps_mode=mixed_raw
 group_caps=video/x-raw,format=NV12,width=1920,height=1080,interlace-mode=progressive
 enabled=1
 plugin=aiboxtimemux
@@ -120,7 +121,8 @@ device_id=1
 include=tracking/reid_policy.txt
 
 [siglip2]
-enabled=1
+# Shared scene frames require caps_mode=canonical_raw.
+enabled=0
 include=models/siglip2.txt
 
 [scenes]

@@ -53,14 +53,35 @@ struct LatencyRing {
     }
 };
 
-struct _GstFaceInferPrivate {
+struct FaceSettings {
+    std::string shared_group;
     std::string config_path;
     gint backend_device_id = -1;
+    guint32 pool_size = 6;
+    guint32 stale_ttl_ms = 250;
+    gboolean stage_log = FALSE;
+#ifdef FACE_ASYNC_TEST_HOOKS
+    gint debug_infer_delay_ms = 0;
+    gboolean debug_infer_gate = FALSE;
+#endif
+
+};
+
+// One backend per pipeline/group. A slot belongs exclusively to its producer
+// until commit, then exclusively to the worker until inference completes.
+struct FaceBackend : FaceSettings {
+    explicit FaceBackend (const FaceSettings& settings) : FaceSettings (settings) {
+        g_rec_mutex_init (&task_lock);
+    }
+    ~FaceBackend () {
+        if (task) gst_object_unref (task);
+        g_rec_mutex_clear (&task_lock);
+    }
+    std::mutex init_mutex;
+    std::vector<std::shared_ptr<GWeakRef>> slot_sources;
     std::unique_ptr<face_infer::FaceProcessor> processor;
     aibox::adaface::Producer adaface_producer;
     std::shared_ptr<aibox::adaface::InlineAdaFace> adaface_inline;
-    std::shared_ptr<GWeakRef> adaface_result_source;
-    GstVideoInfo vinfo {};
     gboolean processor_initialized = FALSE;
     /* NOTE: caps/stream generations live INSIDE FaceWorker's state mutex —
        the plugin must never read/write its own generation counters. */
@@ -75,22 +96,13 @@ struct _GstFaceInferPrivate {
     std::vector<face_infer::FramePlaneInfo> slot_planes;
     guint64 slot_capacity = 0;
 
-    guint32 pool_size = 6;
-    guint32 stale_ttl_ms = 250;
-    gboolean stage_log = FALSE;
-#ifdef FACE_ASYNC_TEST_HOOKS
-    gint debug_infer_delay_ms = 0;
-    gboolean debug_infer_gate = FALSE;
-#endif
-
     GstTask *task = nullptr;
     GRecMutex task_lock;
-    gint64 copy_err_last_us = 0;
-
     /* counters / heartbeat */
+    std::mutex heartbeat_mutex;
     guint64 n_vframes = 0;
-    guint64 n_iframes = 0;
-    guint64 n_err = 0;
+    std::atomic<guint64> n_iframes{0};
+    std::atomic<guint64> n_err{0};
     gint64 last_hb_us = 0;
     guint64 hb_vframes = 0;
     guint64 hb_iframes = 0;
@@ -99,6 +111,24 @@ struct _GstFaceInferPrivate {
     LatencyRing copy_ring;
     LatencyRing tip_ring;
     LatencyRing infer_ring;
+
+};
+
+struct _GstFaceInferPrivate : FaceSettings {
+    std::shared_ptr<FaceBackend> backend;
+    std::shared_ptr<GWeakRef> adaface_result_source;
+    GstVideoInfo vinfo {};
+    std::atomic<bool> flushing{false};
+    std::shared_ptr<std::atomic<bool>> active;
+    void invalidate () {
+        if (auto old = std::atomic_exchange (&active, std::shared_ptr<std::atomic<bool>>{}))
+            old->store (false);
+    }
+    void renew () {
+        invalidate ();
+        std::atomic_store (&active, std::make_shared<std::atomic<bool>> (true));
+    }
+    gint64 copy_err_last_us = 0;
 
     gboolean warned_no_cam = FALSE;
 };

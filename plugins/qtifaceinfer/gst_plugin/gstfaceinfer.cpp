@@ -27,6 +27,7 @@ GST_DEBUG_CATEGORY_STATIC (gst_face_infer_debug);
 enum {
     PROP_0,
     PROP_CONFIG_PATH,
+    PROP_SHARED_GROUP,
     PROP_BACKEND_DEVICE_ID,
     PROP_STALE_TTL_MS,
     PROP_POOL_SIZE,
@@ -105,6 +106,11 @@ gst_face_infer_class_init (GstFaceInferClass *klass)
     g_signal_new ("person-roi", G_TYPE_FROM_CLASS (klass),
         G_SIGNAL_RUN_LAST, 0, nullptr, nullptr, g_cclosure_marshal_VOID__POINTER,
         G_TYPE_NONE, 1, G_TYPE_POINTER);
+
+    g_object_class_install_property (gobject_class, PROP_SHARED_GROUP,
+        g_param_spec_string ("shared-group", "Shared group",
+            "Share SCRFD, AdaFace and a bounded worker pool within one pipeline group",
+            "", (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
     g_object_class_install_property (gobject_class, PROP_CONFIG_PATH,
         g_param_spec_string ("config-path", "Config Path",
@@ -191,14 +197,6 @@ gst_face_infer_init (GstFaceInfer *self)
     });
     g_weak_ref_init(priv->adaface_result_source.get(), G_OBJECT(self));
 
-    priv->stage_reporter = std::make_shared<face_async::StageReporter> (
-        []() -> std::int64_t { return g_get_monotonic_time (); });
-    priv->result_store = std::make_shared<face_async::ResultStore> (
-        []() -> std::int64_t { return g_get_monotonic_time (); });
-    /* FaceWorker is created in start_impl AFTER all properties are final
-       (pool-size / stale-ttl-ms are NULL/READY-only) so the SlotPool size
-       always matches the final pool-size. */
-
     gst_base_transform_set_in_place (GST_BASE_TRANSFORM (self), TRUE);
 }
 
@@ -208,10 +206,6 @@ gst_face_infer_finalize (GObject *object)
     GstFaceInfer *self = GST_FACE_INFER (object);
     if (self->priv) {
         try {
-            if (self->priv->task) {
-                gst_object_unref (self->priv->task);
-                self->priv->task = nullptr;
-            }
             self->priv->~GstFaceInferPrivate ();
         } catch (...) {
             GST_WARNING_OBJECT (self,
@@ -235,6 +229,12 @@ gst_face_infer_set_property (GObject *object, guint prop_id,
                                     GST_STATE (self) == GST_STATE_READY);
 
     switch (prop_id) {
+        case PROP_SHARED_GROUP:
+            if (mutable_phase) {
+                const auto* group = g_value_get_string (value);
+                priv->shared_group = group ? group : "";
+            }
+            break;
         case PROP_CONFIG_PATH:
             if (mutable_phase)
                 priv->config_path = g_value_get_string (value);
@@ -287,6 +287,9 @@ gst_face_infer_get_property (GObject *object, guint prop_id,
     GstFaceInfer *self = GST_FACE_INFER (object);
     GstFaceInferPrivate *priv = self->priv;
     switch (prop_id) {
+        case PROP_SHARED_GROUP:
+            g_value_set_string (value, priv->shared_group.c_str ());
+            break;
         case PROP_CONFIG_PATH:
             g_value_set_string (value, priv->config_path.c_str ());
             break;

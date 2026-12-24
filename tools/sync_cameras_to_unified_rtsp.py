@@ -41,6 +41,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from rtsp_config import read_sections, section_enabled
 from rtsp_supervisor import CONFIG, ROOT, load_split_config, validate
 
 BRIDGE_CONF = Path("/etc/mediamtx/bridge/cameras.conf")
@@ -156,7 +157,16 @@ def plan_updates(snapshot, config, cameras, bridge_map, mapping=None):
         # right-hand side against the packaged profiles every time.
         profiles = {cid: slots[slot] for cid, slot in mapping.items()}
     else:
-        by_source = {canonical(row["source"], bridge_map): row for row in config["cameras"].values()}
+        by_source = {}
+        for cid, camera in config["cameras"].items():
+            profile = dict(camera)
+            # The runtime omits disabled SigLIP2 scenes. Preserve their source
+            # assignments when a camera moves to another slot.
+            if not section_enabled(config, "siglip2"):
+                stream = read_sections(snapshot.parent / "streams" / f"{cid}.txt")
+                scenes = stream["inference"].get("scenes", "")
+                profile["scenes"] = [name.strip() for name in scenes.split(",") if name.strip()]
+            by_source[canonical(camera["source"], bridge_map)] = profile
         if len(by_source) != 12:
             raise ValueError("Snapshot profiles do not resolve to 12 distinct sources")
         profiles = {}

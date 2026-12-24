@@ -39,6 +39,7 @@ typedef struct _GstAiboxDemuxQueueItem {
 
 typedef struct _GstAiboxStreamDemuxSrcPad {
   GstPad  *pad;
+  GstPad  *text;
   gchar   *camera_id;       /* real camera_id matching GstAiboxFrameMeta (e.g. "cam-001").
                                 Initialized lazily from pad qdata on first find_src_by_camera_id. */
   gboolean sticky_sent;      /* stream-start + caps + segment pushed once */

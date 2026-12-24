@@ -4,6 +4,7 @@ project(aiboxmot17converter VERSION 1.0.0 LANGUAGES CXX)
 find_package(PkgConfig REQUIRED)
 find_package(OpenCL REQUIRED)
 include(GNUInstallDirs)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../aiboxframemeta_common/FindAiboxFrameMetaLib.cmake)
 pkg_check_modules(GST REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-base-1.0
                   gstreamer-video-1.0 gstreamer-allocators-1.0)
 
@@ -18,7 +19,9 @@ target_compile_features(gstaiboxmot17converter PRIVATE cxx_std_17)
 target_compile_definitions(gstaiboxmot17converter PRIVATE CL_TARGET_OPENCL_VERSION=200
                            PACKAGE="aiboxmot17converter")
 target_include_directories(gstaiboxmot17converter PRIVATE ../../include "${AIBOX_QTI_HEADERS}")
-target_link_libraries(gstaiboxmot17converter PRIVATE PkgConfig::GST OpenCL::OpenCL
+target_link_directories(gstaiboxmot17converter PRIVATE "${GST_AIBOX_FRAME_META_DIR}")
+set_target_properties(gstaiboxmot17converter PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+target_link_libraries(gstaiboxmot17converter PRIVATE PkgConfig::GST OpenCL::OpenCL gstaiboxframemeta
     "${AIBOX_QTI_VIDEO}" "${AIBOX_QTI_ML}" "${AIBOX_QTI_UTILS}" "${AIBOX_QTI_ALLOC}")
 install(TARGETS gstaiboxmot17converter LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/gstreamer-1.0)
 

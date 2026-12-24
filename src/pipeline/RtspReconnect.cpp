@@ -80,13 +80,19 @@ RtspReconnect::RtspReconnect(std::string camera, GstElement* bin, GstElement* de
 void RtspReconnect::ChangeState(GstState target) {
   transition_started_us_ = g_get_monotonic_time();
   transition_overdue_ = false;
-  transition_ = std::async(std::launch::async, [bin = bin_, decoder = decoder_, target] {
+  // Only reconnects reuse the decoder. During final shutdown the encoder
+  // can still own its DMA buffers. Flushing the decoder first can deadlock
+  // V4L2 pool release. Let the parent tear down sinks before sources.
+  const bool reconnect = state_ == State::kClosing;
+  transition_ = std::async(std::launch::async, [bin = bin_, decoder = decoder_, target, reconnect] {
     const auto result = gst_element_set_state(bin, target);
     if (result == GST_STATE_CHANGE_FAILURE) return false;
     if (target != GST_STATE_NULL) return true;
     GstState current = GST_STATE_VOID_PENDING;
     const auto settled = gst_element_get_state(bin, &current, nullptr, 3 * GST_SECOND);
     if (settled != GST_STATE_CHANGE_SUCCESS || current != GST_STATE_NULL) return false;
+
+    if (!reconnect) return true;
 
     // Reset old compressed/decoded frames while retaining this camera's VPU
     // session. Reopening the device can exhaust Venus sessions while other

@@ -114,7 +114,7 @@ class FaceWorker {
   bool commit_task(TaskRecord task) {
     std::lock_guard<std::mutex> lk(mtx_);
     task.seq = ++seq_ctr_;
-    const bool ok = accepting_locked() &&
+    const bool ok = task.current() && accepting_locked() &&
                     task.caps_gen == caps_gen_ &&
                     task.stream_gen == stream_gen_ &&
                     pool_.state(task.slot_idx) == SlotState::COPYING;
@@ -330,6 +330,7 @@ class FaceWorker {
         // From here on, the slot returns to FREE on EVERY path.
         InferenceSlotGuard slot_guard(this, task.slot_idx);
 
+        if (!task.current()) continue;
         // Inference: all blocking vendor calls happen HERE, never under a lock.
         std::vector<FaceBox> boxes;
         ResultStatus st = ResultStatus::VALID_FACES;
@@ -358,6 +359,7 @@ class FaceWorker {
           entry->sample_mono_us = task.sample_mono_us;
           entry->width = task.width;
           entry->height = task.height;
+          entry->active = task.active;
 
           // Atomic publish: epoch+seq+TTL validated inside the store lock.
           if (stage_reporter_) stage_reporter_->enter(FaceStage::PUBLISH_RESULT);

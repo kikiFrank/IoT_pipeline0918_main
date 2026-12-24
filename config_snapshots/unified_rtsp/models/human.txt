@@ -5,7 +5,7 @@ model_id=bytetrack_s_mot17_w8a16
 name=YOLOX-S MOT17 Human W8A16 HTP
 framework=qnn
 backend=htp
-htp_device_id=0
+# Leave htp_device_id unset to distribute MOT17 groups across available devices.
 model_path=data/models/bytetrack/bytetrack_s_mot17_w8a16_qcs9075_nhwc.bin
 batch=1
 labels_path=../labels/human.txt

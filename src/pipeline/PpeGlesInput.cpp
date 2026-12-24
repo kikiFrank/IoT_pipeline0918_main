@@ -171,9 +171,11 @@ struct Input {
         info.width % 2 || info.height % 2)
       throw std::runtime_error("expected linear NV12");
     if (pool) {
-      if (info.width != format.width || info.height != format.height)
-        throw std::runtime_error("NV12 resolution changed, recreate overlay");
-      return;
+      if (info.width == format.width && info.height == format.height) return;
+      // The synchronous renderer returned the previous frame before CAPS.
+      // Each mixed branch owns its pool independently of the other cameras.
+      gst_buffer_pool_set_active(pool, FALSE);
+      gst_clear_object(&pool);
     }
     format = info;
     pitch = GST_ROUND_UP_128(info.width);

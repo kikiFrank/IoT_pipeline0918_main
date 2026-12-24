@@ -290,6 +290,12 @@ def worker_settings(config):
 def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
     cnn = config["cnn"]
+    mux = cnn["settings"].get("timemux", {})
+    group_size = str(mux.get("max_group_size", 4))
+    if not re.fullmatch(r"[0-9]+", group_size) or not 1 <= int(group_size) <= 16:
+        raise ValueError("timemux max_group_size must be an integer between 1 and 16")
+    if mux.get("caps_mode") == "mixed_raw" and str(mux.get("attach_meta", 1)) not in ("1", "true", "yes"):
+        raise ValueError("mixed_raw requires timemux attach_meta=1 for per-camera routing")
     if "htp_device_id" in config["siglip2"] and str(config["siglip2"]["htp_device_id"]) not in ("0", "1"):
         raise ValueError("SigLIP2 htp_device_id must be 0 or 1")
     if embedding_config(config, "adaface") and "face" not in cnn:

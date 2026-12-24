@@ -49,6 +49,7 @@ set(MAIN_SOURCES
     src/pipeline/GstElementHelper.cpp
     src/pipeline/GstLinkHelper.cpp
     src/pipeline/GstPipelineBuilder.cpp
+    src/pipeline/MixedPreprocess.cpp
     src/pipeline/RtspReconnect.cpp
     src/pipeline/GstDotDumper.cpp
     src/pipeline/AppSinkCallbacks.cpp
@@ -151,7 +152,6 @@ target_link_libraries(aibox_stream_pipeline_demo ${JSONGLIB_LIBRARIES} PkgConfig
 pkg_check_modules(JPEG REQUIRED libjpeg)
 target_include_directories(aibox_stream_pipeline_demo PRIVATE ${JPEG_INCLUDE_DIRS})
 target_link_libraries(aibox_stream_pipeline_demo ${JPEG_LIBRARIES})
-pkg_check_modules(PNG REQUIRED libpng)
 find_package(OpenSSL REQUIRED)
 add_library(aibox_track_samples STATIC
     src/reid/BodyIdentityManager.cpp
@@ -173,10 +173,10 @@ add_library(aibox_siglip_core STATIC
 target_include_directories(aibox_siglip_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${JSONGLIB_INCLUDE_DIRS}
-    ${JPEG_INCLUDE_DIRS}
-    ${PNG_INCLUDE_DIRS})
+    ${JPEG_INCLUDE_DIRS})
 target_link_libraries(aibox_siglip_core PUBLIC
-    ${JSONGLIB_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} OpenSSL::Crypto)
+    ${JSONGLIB_LIBRARIES} ${JPEG_LIBRARIES} OpenSSL::Crypto
+    PkgConfig::OVERLAY_ALLOCATORS ${GST_VIDEO_LIBRARIES})
 add_executable(aibox_siglip_worker
     src/siglip_worker/main.cpp
     src/siglip_worker/SiglipWorker.cpp
@@ -241,8 +241,11 @@ if(QTI_SOURCE_ROOT)
 endif()
 if(BUILD_TESTING)
     target_compile_definitions(aibox_siglip_worker PRIVATE SIGLIP_TEST_HOOKS=1)
-    add_executable(siglip_preprocess_probe tests/siglip_worker/prepare_image_probe.cpp)
-    target_link_libraries(siglip_preprocess_probe PRIVATE aibox_siglip_core)
+    pkg_check_modules(SIGLIP_CHECK REQUIRED IMPORTED_TARGET gstreamer-check-1.0)
+    add_executable(siglip_preprocess_probe tests/siglip_worker/prepare_image_probe.cpp
+        src/siglip_worker/SiglipPipelineBuilder.cpp src/pipeline/GstElementHelper.cpp)
+    target_link_libraries(siglip_preprocess_probe PRIVATE aibox_siglip_core
+        PkgConfig::SIGLIP_CHECK ${GST_APP_LIBRARIES} Threads::Threads)
     add_executable(siglip_isolated_harness tests/siglip_worker/nats_worker_test_harness.cpp)
     target_include_directories(siglip_isolated_harness PRIVATE ${NATS_INCLUDE_DIRS})
     target_link_libraries(siglip_isolated_harness PRIVATE aibox_siglip_core ${NATS_LIBRARIES})

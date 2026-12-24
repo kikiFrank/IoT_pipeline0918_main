@@ -22,6 +22,7 @@ GType gst_aibox_time_mux_drop_policy_get_type (void);
 typedef enum {
   GST_AIBOX_TIME_MUX_CAPS_MODE_STRICT = 0,
   GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW = 1,
+  GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW = 2,
 } GstAiboxTimeMuxCapsMode;
 GType gst_aibox_time_mux_caps_mode_get_type (void);
 

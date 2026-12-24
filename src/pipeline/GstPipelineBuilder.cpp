@@ -2,6 +2,7 @@
 #include "aibox/pipeline/GstPipelineBuilder.hpp"
 #include "aibox/pipeline/YoloxInput.hpp"
 #include "aibox/pipeline/Mot17Input.hpp"
+#include "aibox/pipeline/MixedPreprocess.hpp"
 #include "aibox/pipeline/PpeGlesInput.hpp"
 #include "aibox/face/DetectedFrameView.hpp"
 #include "aibox/media/FaceCropWriter.hpp"
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -97,9 +99,6 @@ constexpr gsize kYoloxTensorBytes =
 
 struct YoloxInputEncoding {
   YoloxCodes codes{};
-  YoloxCodes expanded{};
-  bool fastcv_rgb = false;
-  bool centered = false;
   bool logged = false;
 };
 
@@ -124,54 +123,35 @@ bool ReadYoloxTensorRegion(GstBuffer* buffer, GstVideoRectangle& region,
   return false;
 }
 
-GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
-                                          gpointer data) {
+// Legacy five-class head uses a centred grey canvas. The four-class
+// detectors consume the converter's U16 DMA buffer without a write probe.
+GstPadProbeReturn EncodePpeHeadTensor(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
   auto& encoding = *static_cast<YoloxInputEncoding*>(data);
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buffer || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_GAP))
     return GST_PAD_PROBE_OK;
 
-  GstElement* converter = gst_pad_get_parent_element(pad);
-  if (!converter) return GST_PAD_PROBE_DROP;
-  GstPad* sink = gst_element_get_static_pad(converter, "sink");
-  GstCaps* caps = sink ? gst_pad_get_current_caps(sink) : nullptr;
-  GstVideoInfo video_info;
-  const bool valid_video = caps && gst_video_info_from_caps(&video_info, caps);
-  if (caps) gst_caps_unref(caps);
-  if (sink) gst_object_unref(sink);
-
   GstVideoRectangle region{};
-  const bool valid_dimensions = valid_video && video_info.width > 0 && video_info.height > 0;
-  bool valid_region = false;
-  if (valid_dimensions && encoding.centered) {
-    valid_region = ReadYoloxTensorRegion(buffer, region) &&
-        region.x == (kYoloxSide - region.w) / 2 &&
-        region.y == (kYoloxSide - region.h) / 2;
-  } else if (valid_dimensions) {
-    const int longest = std::max(video_info.width, video_info.height);
-    region.w = kYoloxSide * video_info.width / longest;
-    region.h = kYoloxSide * video_info.height / longest;
-    valid_region = region.w > 0 && region.h > 0;
-  }
+  const bool valid_region = ReadYoloxTensorRegion(buffer, region) &&
+      region.x == (kYoloxSide - region.w) / 2 &&
+      region.y == (kYoloxSide - region.h) / 2;
 
   GstMapInfo map = GST_MAP_INFO_INIT;
   if (!valid_region ||
       gst_buffer_get_size(buffer) != kYoloxTensorBytes ||
       !gst_buffer_is_writable(buffer) || !gst_buffer_is_all_memory_writable(buffer) ||
       !gst_buffer_map(buffer, &map, GST_MAP_READWRITE)) {
+    GstElement* converter = gst_pad_get_parent_element(pad);
+    if (!converter) return GST_PAD_PROBE_DROP;
     GST_ELEMENT_ERROR(converter, STREAM, FORMAT,
                       ("Cannot encode YOLOX input"),
                       ("Expected a valid image region and a writable NHWC 640x640x3 U16 tensor"));
     gst_object_unref(converter);
     return GST_PAD_PROBE_DROP;
   }
-  gst_object_unref(converter);
 
   auto* values = reinterpret_cast<std::uint16_t*>(map.data);
   const auto padding = encoding.codes[114];
-  const bool expand = encoding.fastcv_rgb &&
-                      video_info.colorimetry.range != GST_VIDEO_COLOR_RANGE_0_255;
-  const auto& codes = expand ? encoding.expanded : encoding.codes;
   const int first_pixel = region.x * kYoloxChannels;
   const int last_pixel = (region.x + region.w) * kYoloxChannels;
   for (int y = 0; y < kYoloxSide; ++y) {
@@ -183,15 +163,13 @@ GstPadProbeReturn EncodeYoloxByteBgrTensor(GstPad* pad, GstPadProbeInfo* info,
     }
     std::fill(row, row + first_pixel, padding);
     // Converter U16 represents scaled bytes. The model encodes byte-valued BGR.
-    EncodeYoloxRow(row + first_pixel, row + last_pixel, codes, encoding.fastcv_rgb);
+    EncodeYoloxRow(row + first_pixel, row + last_pixel, encoding.codes, false);
     std::fill(row + last_pixel, end, padding);
   }
   gst_buffer_unmap(buffer, &map);
   if (!encoding.logged) {
-    fprintf(stderr, "[YOLOX_INPUT] BGR %s region=%d,%d,%d,%d in 640x640 U16 pad=114 code=%u engine=%s expand=%d\n",
-            encoding.centered ? "centre" : "top-left", region.x, region.y,
-            region.w, region.h, static_cast<unsigned>(padding),
-            encoding.fastcv_rgb ? "fcv" : "gles", static_cast<int>(expand));
+    fprintf(stderr, "[YOLOX_INPUT] BGR centre region=%d,%d,%d,%d in 640x640 U16 pad=114 code=%u engine=gles\n",
+            region.x, region.y, region.w, region.h, static_cast<unsigned>(padding));
     encoding.logged = true;
   }
   return GST_PAD_PROBE_OK;
@@ -2373,11 +2351,15 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
       GstElement* mux_q = MakeElement("queue",
           "queue_after_mux_" + tmux.time_mux_group_id, &err);
       // Shed old frames before the tee, so both sides still receive the same set.
-      ConfigureBoundedQueue(mux_q, serial ? 2 : 10, serial ? 2 : 0);
+      const bool mixed = tmux.mux_scheduler.caps_mode == "mixed_raw";
+      ConfigureBoundedQueue(mux_q, (serial || mixed) ? 2 : 10, serial && !mixed ? 2 : 0);
       gst_bin_add(GST_BIN(result.pipeline), mux_q);
       if (!gst_element_link(mux, mux_q))
         return {Status::Error("LINK_FAILED", "mux -> mux_q"), GstPipelineBuildResult{}};
 
+      if (mixed && !tmux.mux_scheduler.attach_meta)
+        return {Status::Error("MIXED_CONFIG", "mixed_raw requires attach_meta"), GstPipelineBuildResult{}};
+      std::vector<GstElement*> terminals;
       GstElement* prev_src     = mux_q;
       GstElement* last_metamux = nullptr;
       bool track_people = false;
@@ -2389,8 +2371,47 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         const std::string sfx = sp.stage_id + "_" + tmux.time_mux_group_id;
 
         StageElements elems;
-        Status st = BuildStage(sp, result.pipeline, reg, &elems);
+        Status st = BuildStage(sp, result.pipeline, reg, &elems,
+                               mixed ? &tmux : nullptr, terminals.empty() ? nullptr : &terminals);
         if (!st.ok) { gst_object_unref(result.pipeline); return {st, GstPipelineBuildResult{}}; }
+
+        if (mixed) {
+          const bool people = IsPpeStage(sp);
+          const bool first_stage = terminals.empty();
+          terminals.clear();
+          auto* split = MakeElement("aiboxstreamdemux", "paired_" + sfx, &err);
+          if (!split) return {Status::Error("MIXED_DEMUX", err), GstPipelineBuildResult{}};
+          g_object_set(split, "max-srcs", guint(tmux.stream_inputs.size()), "output-fps", 0u, nullptr);
+          g_object_set_data(G_OBJECT(split), "aibox-paired", GINT_TO_POINTER(1));
+          gst_bin_add(GST_BIN(result.pipeline), split);
+          if ((first_stage && !gst_element_link(mux_q, elems.first)) ||
+              !gst_element_link(elems.post, split))
+            return {Status::Error("MIXED_STAGE_LINK", sfx), GstPipelineBuildResult{}};
+          for (const auto& input : tmux.stream_inputs) {
+            const auto idx = std::to_string(input.mux_slot_id);
+            const auto& cam = input.camera_id;
+            const auto tag = serial ? sfx + "_" + cam : cam;
+            auto* mm = MakeElement("qtimetamux", "metamux_" + tag, &err);
+            auto* text = MakeElement("queue", "q_text_" + tag, &err);
+            if (!mm || !text) return {Status::Error("MIXED_META", err), GstPipelineBuildResult{}};
+            gst_bin_add_many(GST_BIN(result.pipeline), mm, text, nullptr);
+            ConfigureBoundedQueue(text, 2, 0);
+            gst_util_set_object_arg(G_OBJECT(mm), "mode", "sync");
+            g_object_set(mm, "latency", guint64(2 * GST_SECOND), "queue-size", 3u, nullptr);
+            auto* src = gst_element_request_pad_simple(split, ("src_" + idx).c_str());
+            if (!src) return {Status::Error("MIXED_PAD", cam), GstPipelineBuildResult{}};
+            g_object_set_data_full(G_OBJECT(src), "camera-id", g_strdup(cam.c_str()), g_free);
+            gst_object_unref(src);
+            if (!gst_element_link_pads(split, ("src_" + idx).c_str(), mm, "sink") ||
+                !gst_element_link_pads(split, ("result_" + idx).c_str(), text, "sink") ||
+                !gst_element_link_pads(text, "src", mm, "data_0") ||
+                (people && !AttachPpeTracking(mm, {cam}, &err, TrackFrames(), TrackerFps())))
+              return {Status::Error("MIXED_LINK", cam + err), GstPipelineBuildResult{}};
+            terminals.push_back(mm);
+          }
+          track_people |= people;
+          continue;
+        }
 
         GstElement* tee   = MakeElement("tee",         "tee_"      + sfx, &err);
         GstElement* q_inf = MakeElement("queue",       "q_inf_"    + sfx, &err);
@@ -2449,11 +2470,21 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         last_metamux = mmux;
       }
 
-      if (!last_metamux)
+      if (mixed ? terminals.empty() : !last_metamux)
         return {Status::Error("NO_STAGE_FOR_GROUP", tmux.time_mux_group_id),
                 GstPipelineBuildResult{}};
 
-      st = AttachSceneFrameExport(result.pipeline, last_metamux, tmux, opts_.scene_frame_sockets);
+      if (!mixed) terminals.push_back(last_metamux);
+      for (size_t index = 0; index < terminals.size(); ++index) {
+      last_metamux = terminals[index];
+      auto branch = tmux;
+      if (mixed) {
+        const auto& camera = tmux.stream_inputs[index];
+        branch.time_mux_group_id += "_" + camera.camera_id;
+        branch.stream_inputs = {camera};
+        branch.camera_ids = {camera.camera_id};
+      }
+      st = AttachSceneFrameExport(result.pipeline, last_metamux, branch, opts_.scene_frame_sockets);
       if (!st.ok) {
         gst_object_unref(result.pipeline);
         return {st, GstPipelineBuildResult{}};
@@ -2478,15 +2509,15 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         // stable scratch surfaces, never the live decoder or encoder buffer.
         const bool cpu_overlay = track_people && g_strcmp0(g_getenv("AIBOX_TRACK_OVERLAY"), "cpu") == 0;
         GstElement* overlay = MakeElement(cpu_overlay ? "qtivideotemplate" : "qtivoverlay",
-            "overlay_" + tmux.time_mux_group_id, &err);
+            "overlay_" + branch.time_mux_group_id, &err);
         tee_post = MakeElement("tee",
-            "tee_post_" + tmux.time_mux_group_id, &err);
+            "tee_post_" + branch.time_mux_group_id, &err);
         if (!overlay || !tee_post)
           return {Status::Error("TERMINAL_TEE_FAILED", err),
                   GstPipelineBuildResult{}};
         gst_bin_add_many(GST_BIN(result.pipeline), overlay, tee_post, nullptr);
         if (cpu_overlay) {
-          Status st = ConfigureTrackingOverlay(overlay, tmux.time_mux_group_id);
+          Status st = ConfigureTrackingOverlay(overlay, branch.time_mux_group_id);
           if (!st.ok) {
             gst_object_unref(result.pipeline);
             return {st, GstPipelineBuildResult{}};
@@ -2508,7 +2539,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         // Topology: term_src → q_face_in(max=1,leaky=downstream)
         //           → faceinfer → q_face_out(max=2,non-leaky) → overlay
         if (plan.face_plan.enabled) {
-          const std::string grp = tmux.time_mux_group_id;
+          const std::string grp = branch.time_mux_group_id;
           // Expert A/B single-variable switch (2026-09-06 round 3):
           //   A (default): last_metamux → q_face_in(max=1,leaky) → faceinfer
           //                → q_face_out → overlay
@@ -2517,23 +2548,28 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           // The pre-infer queue is named "qfi_g<ordinal>" so its src-task
           // thread comm survives the 15-char truncation → unambiguous
           // LWP↔group mapping in gdb/comm dumps.
-          const bool skip_qfi =
+          const bool skip_qfi = mixed ||
               (g_getenv("AIBOX_FACE_SKIP_QFACE_IN") != nullptr);
           GstElement* q_face_in = nullptr;
           if (!skip_qfi) {
             q_face_in = MakeElement("queue",
-                "qfi_g" + std::to_string(this_group), &err);
+                "qfi_g" + grp, &err);
           }
           GstElement* faceinfer  = MakeElement(
               plan.face_plan.element.c_str(), "face_infer_" + grp, &err);
           // short name: src-task thread comm survives 15-char truncation
           GstElement* q_face_out = MakeElement("queue",
-              "qfo_g" + std::to_string(this_group), &err);
+              "qfo_g" + grp, &err);
           if ((!skip_qfi && !q_face_in) || !faceinfer || !q_face_out)
             return {Status::Error("FACE_BRANCH_FAILED",
                     "create face elements for " + grp + ": " + err),
                     GstPipelineBuildResult{}};
 
+          if (mixed) {
+            if (!g_object_class_find_property(G_OBJECT_GET_CLASS(faceinfer), "shared-group"))
+              return {Status::Error("MIXED_FACE", "shared-group is required"), GstPipelineBuildResult{}};
+            g_object_set(faceinfer, "shared-group", tmux.time_mux_group_id.c_str(), nullptr);
+          }
           if (q_face_in)
             ConfigureBoundedQueue(q_face_in, 1, 2);
           ConfigureBoundedQueue(q_face_out, 2, 0);
@@ -2642,7 +2678,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         }  // plan.face_plan.enabled
 
         if (track_people && !plan.face_plan.enabled && !AttachOverlayMemoryProbe(overlay))
-          return {Status::Error("OVERLAY_MEMORY_PROBE_FAILED", tmux.time_mux_group_id),
+          return {Status::Error("OVERLAY_MEMORY_PROBE_FAILED", branch.time_mux_group_id),
                   GstPipelineBuildResult{}};
         const bool blur_faces = plan.face_plan.enabled && plan.face_plan.draw == "blur";
         const bool draw_white_mask = plan.face_plan.draw != "none" && !blur_faces;
@@ -2650,13 +2686,13 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           std::string probe_err;
           if (!AttachOverlayMaskProbe(overlay, this_group, &probe_err))
             return {Status::Error("FACE_PROBE_FAILED",
-                    probe_err + " for " + tmux.time_mux_group_id),
+                    probe_err + " for " + branch.time_mux_group_id),
                     GstPipelineBuildResult{}};
         }
 #ifdef __linux__
         if (track_people && !cpu_overlay) {
           if (!AttachTrackedGlesOverlay(overlay))
-            return {Status::Error("TRACK_OVERLAY_STAGE_FAILED", tmux.time_mux_group_id),
+            return {Status::Error("TRACK_OVERLAY_STAGE_FAILED", branch.time_mux_group_id),
                     GstPipelineBuildResult{}};
         } else
 #endif
@@ -2670,7 +2706,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           gst_object_unref(src);
         }
         if (blur_faces) {
-          const auto& group = tmux.time_mux_group_id;
+          const auto& group = branch.time_mux_group_id;
           std::error_code path_error;
           const auto executable = std::filesystem::read_symlink("/proc/self/exe", path_error);
           const auto library = executable.parent_path() / "lib" / "libaibox_faceblur.so";
@@ -2696,9 +2732,9 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         // Pure passthrough elements; never inserted in production runs.
         if (FlowTapEnabled()) {
           GstElement* tap_t0 = MakeElement("aiboxflowtap",
-              "tap_t0_" + tmux.time_mux_group_id, &err);
+              "tap_t0_" + branch.time_mux_group_id, &err);
           GstElement* tap_t1 = MakeElement("aiboxflowtap",
-              "tap_t1_" + tmux.time_mux_group_id, &err);
+              "tap_t1_" + branch.time_mux_group_id, &err);
           if (!tap_t0 || !tap_t1)
             return {Status::Error("FLOWTAP_FAILED", err),
                     GstPipelineBuildResult{}};
@@ -2709,13 +2745,13 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
               !gst_element_link(tap_t1, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> T0 -> overlay -> T1 -> tee_post " +
-                                  tmux.time_mux_group_id),
+                                  branch.time_mux_group_id),
                     GstPipelineBuildResult{}};
         } else if (draw_white_mask && aibox::pipeline::FaceOcEnabled()) {
           // POC: stock overlaycomposition between qtivoverlay and tee_post.
           // Draws opaque white face rectangles from GstFaceDetectionMeta.
           GstElement* oc_el = MakeElement("overlaycomposition",
-                                          "oc_" + tmux.time_mux_group_id, &err);
+                                          "oc_" + branch.time_mux_group_id, &err);
           if (!oc_el)
             return {Status::Error("FACE_OC_FAILED", err),
                     GstPipelineBuildResult{}};
@@ -2729,39 +2765,39 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
               !gst_element_link(oc_el, tee_post))
             return {Status::Error("LINK_FAILED",
                                   "metamux -> overlay -> overlaycomposition -> "
-                                  "tee_post " + tmux.time_mux_group_id),
+                                  "tee_post " + branch.time_mux_group_id),
                     GstPipelineBuildResult{}};
         } else if (!gst_element_link(term_src, overlay) ||
                    !gst_element_link(overlay, tee_post))
           return {Status::Error("LINK_FAILED",
                                 "metamux -> overlay -> tee_post " +
-                                tmux.time_mux_group_id),
+                                branch.time_mux_group_id),
                   GstPipelineBuildResult{}};
         const char* why = opts_.enable_mosaic_recording ?
             (opts_.enable_annotated_rtsp ? "recording+annotated" : "recording")
             : "annotated";
         fprintf(stderr, "[%s] overlay_%s before tee_post (writable DMA-BUF path)\n",
-                why, tmux.time_mux_group_id.c_str());
+                why, branch.time_mux_group_id.c_str());
         term_src = tee_post;
       } else if (NowebFpsEnabled(opts_)) {
         GstElement* tee_fps = MakeElement("tee",
-            "tee_fps_" + tmux.time_mux_group_id, &err);
+            "tee_fps_" + branch.time_mux_group_id, &err);
         if (!tee_fps)
           return {Status::Error("NOWEB_FPS_TEE_FAILED", err),
                   GstPipelineBuildResult{}};
         gst_bin_add(GST_BIN(result.pipeline), tee_fps);
         if (!gst_element_link(term_src, tee_fps))
           return {Status::Error("LINK_FAILED",
-                                "metamux -> tee_fps " + tmux.time_mux_group_id),
+                                "metamux -> tee_fps " + branch.time_mux_group_id),
                   GstPipelineBuildResult{}};
         term_src = tee_fps;
       }
 
       // Branch A — appsink
       GstElement* q_out   = MakeElement("queue",
-          "queue_terminal_" + tmux.time_mux_group_id, &err);
+          "queue_terminal_" + branch.time_mux_group_id, &err);
       GstElement* appsink = MakeElement("appsink",
-          "appsink_terminal_" + tmux.time_mux_group_id, &err);
+          "appsink_terminal_" + branch.time_mux_group_id, &err);
       if (!q_out || !appsink)
         return {Status::Error("TERMINAL_CREATE_FAILED", err),
                 GstPipelineBuildResult{}};
@@ -2790,7 +2826,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
 
       if (NowebFpsEnabled(opts_)) {
         Status st = BuildNowebFpsDisplayBranch(
-            result.pipeline, term_src, tmux, reg);
+            result.pipeline, term_src, branch, reg);
         if (!st.ok) {
           gst_object_unref(result.pipeline);
           return {st, GstPipelineBuildResult{}};
@@ -2800,7 +2836,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
       // Branch B — mosaic recording (demux only; overlay already applied)
       if (opts_.enable_mosaic_recording) {
         GstElement* q_overlay = MakeElement("queue",
-            "q_overlay_" + tmux.time_mux_group_id, &err);
+            "q_overlay_" + branch.time_mux_group_id, &err);
         if (!q_overlay)
           return {Status::Error("TERMINAL_CREATE_FAILED", "q_overlay: " + err),
                   GstPipelineBuildResult{}};
@@ -2809,16 +2845,16 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
         gst_bin_add(GST_BIN(result.pipeline), q_overlay);
         if (!gst_element_link(tee_post, q_overlay))
           return {Status::Error("LINK_FAILED",
-                                "tee_terminal -> q_overlay " + tmux.time_mux_group_id),
+                                "tee_terminal -> q_overlay " + branch.time_mux_group_id),
                   GstPipelineBuildResult{}};
 
         std::vector<std::string> cam_ids;
-        for (const auto& sip : tmux.stream_inputs)
+        for (const auto& sip : branch.stream_inputs)
           cam_ids.push_back(sip.camera_id);
 
         Status st = BuildGroupRecordingBranch(
             result.pipeline, q_overlay,
-            tmux.time_mux_group_id,
+            branch.time_mux_group_id,
             group_recording_slot_base,
             cam_ids,
             reg);
@@ -2826,19 +2862,20 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           gst_object_unref(result.pipeline);
           return {st, GstPipelineBuildResult{}};
         }
-        group_recording_slot_base += static_cast<int>(tmux.stream_inputs.size());
+        group_recording_slot_base += static_cast<int>(branch.stream_inputs.size());
       }
 
       // Branch C — annotated RTSP encode chains (per-group split + per-cam enc)
       if (opts_.enable_annotated_rtsp && tee_post) {
         Status st = BuildWebrtcAnnotatedBranch(
-            result.pipeline, tee_post, tmux, reg);
+            result.pipeline, tee_post, branch, reg);
         if (!st.ok) {
           gst_object_unref(result.pipeline);
           return {st, GstPipelineBuildResult{}};
         }
       }
 
+      }  // one terminal per camera in mixed mode
     } else {
       // P1: mux -> queue -> fakesink (no YOLO)
       std::string err;
@@ -2968,12 +3005,7 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
   if (!SetEnumPropertyByNick(conv, "image-disposition",
                              stage.image_disposition.c_str(), &err))
     return Status::Error("CONV_DISPOSITION_FAILED", err);
-  // On the 165 FastCV backend "reverse" swaps NV12 chroma rather than
-  // R and B. Request RGB and restore the model's BGR contract in the probe.
-  const bool fastcv_ppe = stage.postprocess_module == "yolox-ppe-gesture1121" &&
-                          stage.converter_engine == "fcv";
-  if (!SetEnumPropertyByNick(conv, "subpixel-layout",
-                             fastcv_ppe ? "regular" : stage.subpixel_layout.c_str(), &err))
+  if (!SetEnumPropertyByNick(conv, "subpixel-layout", stage.subpixel_layout.c_str(), &err))
     return Status::Error("CONV_LAYOUT_FAILED", err);
 
   if (stage.roi_expand_ratio > 0.0) {
@@ -3120,31 +3152,37 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
   if (!arr_status.ok || !UsesYoloxByteBgr(stage)) return arr_status;
 
   const auto& input = stage.model_input;
-  const bool centered = stage.postprocess_module == kPpeHeadModule;
-  const char* disposition = centered ? "centre" : "top-left";
+  const bool legacy_head = stage.postprocess_module == kPpeHeadModule;
+  const char* disposition = legacy_head ? "centre" : "top-left";
   if (roi_input || input.name != "images" || input.layout != "NHWC" ||
       input.width != kYoloxSide || input.height != kYoloxSide ||
       input.channels != kYoloxChannels || input.dtype != TensorDataType::kUInt16 ||
       stage.converter_output_tensor_type != TensorDataType::kUInt16 ||
       stage.image_disposition != disposition || stage.subpixel_layout != "reverse" ||
-      (!fastcv_ppe && stage.converter_engine != "gles") || !stage.converter_mean.empty() ||
+      stage.converter_engine != "gles" || !stage.converter_mean.empty() ||
       !stage.converter_sigma.empty() || !std::isfinite(input.quant_scale) ||
       input.quant_scale <= 0.0 || input.quant_offset != 0) {
     return Status::Error("YOLOX_INPUT_CONFIG",
-        std::string("requires full-frame BGR U16 GLES (or FastCV for PPE1121), positive input scale with zero offset and disposition ") +
+        std::string("requires full-frame BGR U16 GLES, positive input scale with zero offset and disposition ") +
         disposition);
+  }
+  if (!legacy_head) {
+    // GLES expands each BGR byte to pixel * 257. FastCV would require a
+    // CPU channel swap and range expansion on this board.
+    if (std::abs(input.quant_scale * 257.0 - 1.0) > 1e-6)
+      return Status::Error("YOLOX_INPUT_CONFIG", "direct GLES U16 requires scale=1/257");
+    fprintf(stderr, "[YOLOX_INPUT] module=%s direct=gles-bgr-u16 probe=off\n",
+            stage.postprocess_module.c_str());
+    return Status::Ok();
   }
   GstPad* src = gst_element_get_static_pad(conv, "src");
   if (!src) return Status::Error("YOLOX1121_INPUT_PAD", "missing converter src pad");
   auto encoding = std::make_unique<YoloxInputEncoding>();
-  encoding->centered = centered;
-  encoding->fastcv_rgb = fastcv_ppe;
   for (size_t pixel = 0; pixel < encoding->codes.size(); ++pixel) {
     const double code = std::round(static_cast<double>(pixel) / input.quant_scale);
     encoding->codes[pixel] = static_cast<std::uint16_t>(std::clamp(code, 0.0, 65535.0));
   }
-  if (fastcv_ppe) encoding->expanded = ExpandYoloxRange(encoding->codes);
-  gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, EncodeYoloxByteBgrTensor,
+  gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BUFFER, EncodePpeHeadTensor,
       encoding.release(), [](gpointer context) { delete static_cast<YoloxInputEncoding*>(context); });
   gst_object_unref(src);
   return Status::Ok();
@@ -3371,20 +3409,39 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
 Status GstPipelineBuilder::BuildStage(const StagePlan& stage,
                                        GstElement* pipeline,
                                        RuntimeRegistry* reg,
-                                       StageElements* out) const {
+                                       StageElements* out,
+                                       const TimeMuxGroupPlan* mixed_group,
+                                       const std::vector<GstElement*>* previous) const {
   std::string err;
   fprintf(stderr, "[STAGE_CONFIG] stage=%s model=%s crop=%d input=%d module=%s\n",
           stage.stage_id.c_str(),stage.model_id.c_str(),static_cast<int>(stage.input_crop),
           static_cast<int>(stage.input_source_type),stage.postprocess_module.c_str());
 
-  GstElement* conv = MakeElement(stage.converter_factory, stage.converter_name, &err);
-  GstElement* qnn  = MakeElement(stage.inference_factory, stage.inference_name, &err);
-  GstElement* post = MakeElement(stage.postprocess_factory, stage.postprocess_name, &err);
-  if (!conv || !qnn || !post)
-    return Status::Error("STAGE_ELEMENT_FAILED", stage.stage_id + ": " + err);
+  const auto& in = stage.model_input;
+  const size_t count = mixed_group ? mixed_group->stream_inputs.size() : 1;
+  if (mixed_group && (count == 0 || count > 16 || (previous && previous->size() != count) ||
+      stage.role != StageRole::kDetector || stage.input_crop != InputCropType::kFull ||
+      stage.input_source_type != (previous ? InputSourceType::kStage : InputSourceType::kFrame) ||
+      stage.model_batch != 1 || !stage.class_filter.empty() ||
+      stage.inference_factory != "qtimlqnn" || stage.postprocess_factory != "qtimlpostprocess_roi" ||
+      in.layout != "NHWC" || in.width <= 0 || in.height <= 0 || in.channels != 3 ||
+      in.dtype != TensorDataType::kUInt16 || stage.converter_output_tensor_type != in.dtype ||
+      (stage.converter_factory != "qtimlvconverter" && stage.converter_factory != "aiboxmot17converter") ||
+      (stage.converter_factory == "aiboxmot17converter") != (stage.postprocess_module == kMot17Module) ||
+      stage.postprocess_module == kPpeHeadModule))
+    return Status::Error("MIXED_MODEL", stage.stage_id + ": requires a full-frame 1:1 GPU detector (NHWC U16)");
 
-  Status st = ConfigQtimlVConverter(conv, stage);
-  if (!st.ok) return st;
+  auto add = [&](const std::string& factory, const std::string& name) -> GstElement* {
+    auto* elem = MakeElement(factory, name, &err);
+    if (!elem) return nullptr;
+    if (gst_bin_add(GST_BIN(pipeline), elem)) return elem;
+    gst_object_unref(elem);
+    return nullptr;
+  };
+  auto* qnn = add(stage.inference_factory, stage.inference_name);
+  auto* post = add(stage.postprocess_factory, stage.postprocess_name);
+  if (!qnn || !post) return Status::Error("STAGE_ELEMENT_FAILED", stage.stage_id + ": " + err);
+  Status st = Status::Ok();
   if (stage.inference_factory == "qtimlqnn") {
     st = ConfigQtimlQnn(qnn, stage);
   } else if (stage.inference_factory == "qtimlsnpe") {
@@ -3397,27 +3454,69 @@ Status GstPipelineBuilder::BuildStage(const StagePlan& stage,
   st = ConfigQtimlPostProcess(post, stage);
   if (!st.ok) return st;
 
-  gst_bin_add_many(GST_BIN(pipeline), conv, qnn, post, nullptr);
-  bool linked = false;
-  if (stage.model_input.dtype == TensorDataType::kUInt16) {
-    const char* input_caps = stage.postprocess_module == kMot17Module
-        ? "neural-network/tensors,type=(string)UINT16,dimensions=<<1,608,1088,3>>"
-        : "neural-network/tensors,type=UINT16";
-    GstCaps* required = gst_caps_from_string(input_caps);
-    linked = required && gst_element_link_filtered(conv, qnn, required) &&
-             gst_element_link(qnn, post);
-    if (required) gst_caps_unref(required);
-  } else {
-    linked = gst_element_link_many(conv, qnn, post, nullptr);
-  }
-  if (!linked)
-    return Status::Error("STAGE_LINK_FAILED", stage.stage_id);
+  if (!gst_element_link(qnn, post))
+    return Status::Error("STAGE_LINK_FAILED", stage.stage_id + ": inference -> post");
 
-  AttachStageLatProbes(conv, stage.converter_name, reg);
+  GstElement* router = nullptr;
+  GstElement* funnel = nullptr;
+  GstElement* tensor_sink = qnn;
+  if (mixed_group || stage.postprocess_module == kMot17Module) {
+    tensor_sink = add("queue", "q_tensor_" + stage.inference_name);
+    if (!tensor_sink || !gst_element_link(tensor_sink, qnn))
+      return Status::Error("STAGE_LINK_FAILED", stage.stage_id + ": tensor queue -> inference");
+    ConfigureBoundedQueue(tensor_sink, 1, 0);
+  }
+  if (mixed_group) {
+    // Only the first stage receives the scheduled mixed frame. Subsequent
+    // full-frame stages use the corresponding per-camera MetaMux directly.
+    if (!previous) {
+      router = NewRawRouter("route_" + stage.converter_name, mixed_group->camera_ids);
+      if (!router || !gst_bin_add(GST_BIN(pipeline), router))
+        return Status::Error("MIXED_ROUTER", stage.stage_id);
+    }
+    funnel = add("funnel", "join_" + stage.inference_name);
+    if (!funnel || !gst_element_link(funnel, tensor_sink))
+      return Status::Error("MIXED_FUNNEL", stage.stage_id);
+    // The first tensor can come from any sink, especially in a serial stage.
+    // Replay that sink's sticky events before its buffer. PairFrame keeps
+    // the model stream stable on subsequent camera switches.
+    g_object_set(funnel, "forward-sticky-events", TRUE, nullptr);
+  }
+
+  std::vector<GstElement*> converters;
+  for (size_t i = 0; i < count; ++i) {
+    const auto name = stage.converter_name + (mixed_group ? "_" + mixed_group->stream_inputs[i].camera_id : "");
+    auto* conv = add(stage.converter_factory, name);
+    if (!conv) return Status::Error("STAGE_ELEMENT_FAILED", name + ": " + err);
+    st = ConfigQtimlVConverter(conv, stage);
+    if (!st.ok) return st;
+    if (mixed_group) {
+      if (mixed_group->stream_inputs[i].mux_slot_id != static_cast<int>(i) ||
+          !(previous ? gst_element_link(previous->at(i), conv) :
+                       gst_element_link_pads(router, ("src_" + std::to_string(i)).c_str(), conv, "sink")))
+        return Status::Error("MIXED_RAW_LINK", name);
+    }
+    auto* target = funnel ? funnel : tensor_sink;
+    if (in.dtype == TensorDataType::kUInt16) {
+      std::string spec = "neural-network/tensors,type=(string)UINT16";
+      if (mixed_group || stage.postprocess_module == kMot17Module)
+        spec += ",dimensions=<<1," + std::to_string(in.height) + "," +
+                std::to_string(in.width) + "," + std::to_string(in.channels) + ">>";
+      g_autoptr(GstCaps) required = gst_caps_from_string(spec.c_str());
+      if (!required || !gst_element_link_filtered(conv, target, required))
+        return Status::Error("STAGE_LINK_FAILED", name + ": " + spec);
+    } else if (!gst_element_link(conv, target)) {
+      return Status::Error("STAGE_LINK_FAILED", name);
+    }
+    AttachStageLatProbes(conv, name, reg);
+    converters.push_back(conv);
+  }
+  if (mixed_group && !AttachMixedPairing(converters, funnel, post))
+    return Status::Error("MIXED_PAIRING", stage.stage_id);
   AttachStageLatProbes(qnn, stage.inference_name, reg);
   AttachStageLatProbes(post, stage.postprocess_name, reg);
 
-  out->first = conv;
+  out->first = mixed_group ? router : converters.front();
   out->last  = post;
   out->post  = post;
   return Status::Ok();
@@ -3540,6 +3639,10 @@ Status GstPipelineBuilder::BuildWebrtcAnnotatedBranch(
             "[WARN] AIBOX_CAMSPLIT_MAX_ENC is ignored in annotated RTSP mode\n");
   }
 
+  const bool direct = tmux.mux_scheduler.caps_mode == "mixed_raw";
+  bool use_camsplit = false;
+  GstElement* demux = nullptr;
+  if (!direct) {
   // Queue between tee_post and splitter
   GstElement* q_demux = MakeElement("queue", "q_demux_webrtc_" + group_id, &err);
   if (!q_demux) return Status::Error("WEBRTC_QUEUE_FAILED", err);
@@ -3600,7 +3703,7 @@ Status GstPipelineBuilder::BuildWebrtcAnnotatedBranch(
   // 1. Create splitter: default = aiboxstreamdemux (zero-copy async).
   //    Set AIBOX_WEBRTC_SPLITTER=camsplit to restore appsink→appsrc deep-copy.
   const char* splitter_env = g_getenv("AIBOX_WEBRTC_SPLITTER");
-  const bool use_camsplit =
+  use_camsplit =
       (splitter_env && g_strcmp0(splitter_env, "camsplit") == 0);
   const char* splitter_factory =
       use_camsplit ? "aiboxcamsplit" : "aiboxstreamdemux";
@@ -3608,7 +3711,7 @@ Status GstPipelineBuilder::BuildWebrtcAnnotatedBranch(
       std::string(use_camsplit ? "camsplit_webrtc_" : "demux_webrtc_") +
       group_id;
 
-  GstElement* demux = MakeElement(splitter_factory, splitter_name, &err);
+  demux = MakeElement(splitter_factory, splitter_name, &err);
   if (!demux)
     return Status::Error("WEBRTC_BRANCH_FAILED", group_id + ": " + err);
 
@@ -3637,6 +3740,7 @@ Status GstPipelineBuilder::BuildWebrtcAnnotatedBranch(
   DiagAttach(q_demux, "sink", D_QDM_SINK);
   DiagAttach(q_demux, "src", D_QDM_SRC);
 
+  }
   // 2. Per-camera branches
   for (int slot = 0; slot < cams_in_group; ++slot) {
     const auto& input = tmux.stream_inputs[static_cast<size_t>(slot)];
@@ -3644,7 +3748,8 @@ Status GstPipelineBuilder::BuildWebrtcAnnotatedBranch(
 
     gchar demux_src_name[16];
     g_snprintf(demux_src_name, sizeof(demux_src_name), "src_%d", slot);
-    GstPad* demux_src = gst_element_request_pad_simple(demux, demux_src_name);
+    GstPad* demux_src = direct ? gst_element_request_pad_simple(tee_post, "src_%u")
+                               : gst_element_request_pad_simple(demux, demux_src_name);
     if (!demux_src)
       return Status::Error("WEBRTC_SPLITTER_PAD_FAILED",
                            group_id + " slot " + std::to_string(slot));

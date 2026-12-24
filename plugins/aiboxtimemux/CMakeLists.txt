@@ -37,3 +37,15 @@ set_target_properties(gstaiboxtimemux PROPERTIES
 install(TARGETS gstaiboxtimemux
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/gstreamer-1.0
 )
+
+option(BUILD_TESTING "Build TimeMux tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    pkg_check_modules(GST_APP REQUIRED IMPORTED_TARGET gstreamer-app-1.0)
+    add_executable(timemux_mixed_test tests/mixed_raw.cpp)
+    target_compile_features(timemux_mixed_test PRIVATE cxx_std_17)
+    target_include_directories(timemux_mixed_test PRIVATE ../aiboxframemeta_common)
+    target_link_directories(timemux_mixed_test PRIVATE ${GST_AIBOX_FRAME_META_DIR})
+    target_link_libraries(timemux_mixed_test PRIVATE PkgConfig::GST_APP gstaiboxframemeta)
+    add_test(NAME timemux_mixed_test COMMAND timemux_mixed_test $<TARGET_FILE:gstaiboxtimemux>)
+endif()

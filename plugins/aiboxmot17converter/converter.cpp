@@ -1,4 +1,5 @@
 #include "aibox/pipeline/Mot17Input.hpp"
+#include "../aiboxframemeta_common/gstaiboxframemeta.h"
 
 #include <CL/cl.h>
 #include <CL/cl_ext_qcom.h>
@@ -20,6 +21,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <list>
 #include <memory>
@@ -33,6 +35,7 @@ GST_DEBUG_CATEGORY_STATIC(mot17_debug);
 constexpr char kTensorCaps[] =
     "neural-network/tensors,type=(string)UINT16,dimensions=<<1,608,1088,3>>";
 constexpr char kNv12Caps[] = "video/x-raw,format=(string)NV12";
+constexpr char kMixedCaps[] = "application/x-aibox-frame";
 constexpr char kQuantizeKernel[] = R"CLC(
 __kernel void quantize(__global const uchar* rgb, __global ushort* tensor,
                        __constant const ushort* lut, int rgb_offset, int rgb_stride,
@@ -84,6 +87,35 @@ struct ImportedBuffer {
   cl_int offset = 0;
   dev_t device = 0;
   ino_t inode = 0;
+};
+
+// One slot per camera on this TimeMux. Hold the caps reference to detect
+// renegotiation without comparing strings or parsing caps in the hot path.
+struct Geometry {
+  GstCaps* caps = nullptr;
+  GstVideoInfo info{};
+  GstVideoRectangle region{};
+
+  ~Geometry() { gst_clear_caps(&caps); }
+
+  bool Configure(GstCaps* raw) {
+    if (!raw) return false;
+    if (raw == caps) return true;
+    GstVideoInfo next{};
+    if (!gst_video_info_from_caps(&next, raw) ||
+        GST_VIDEO_INFO_FORMAT(&next) != GST_VIDEO_FORMAT_NV12)
+      return false;
+    const int width = next.width, height = next.height;
+    if (width < 2 || height < 2 || width % 2 || height % 2) return false;
+    const double ratio = std::min(double(kMot17Width) / width, double(kMot17Height) / height);
+    const GstVideoRectangle scaled{0, 0, GST_ROUND_DOWN_2(static_cast<int>(width * ratio)),
+                                         GST_ROUND_DOWN_2(static_cast<int>(height * ratio))};
+    if (scaled.w == 0 || scaled.h == 0) return false;
+    gst_caps_replace(&caps, raw);
+    info = next;
+    region = scaled;
+    return true;
+  }
 };
 
 struct Converter {
@@ -139,16 +171,8 @@ struct Converter {
   }
 
   bool Configure(GstCaps* input, GstCaps* output) {
-    if (!gst_video_info_from_caps(&source_info, input) ||
-        GST_VIDEO_INFO_FORMAT(&source_info) != GST_VIDEO_FORMAT_NV12)
-      return false;
-    const int width = GST_VIDEO_INFO_WIDTH(&source_info);
-    const int height = GST_VIDEO_INFO_HEIGHT(&source_info);
-    if (width < 2 || height < 2 || width % 2 || height % 2) return false;
-    const double ratio = std::min(double(kMot17Width) / width, double(kMot17Height) / height);
-    region = {0, 0, GST_ROUND_DOWN_2(static_cast<int>(width * ratio)),
-                  GST_ROUND_DOWN_2(static_cast<int>(height * ratio))};
-    if (region.w == 0 || region.h == 0) return false;
+    mixed = gst_structure_has_name(gst_caps_get_structure(input, 0), kMixedCaps);
+    if (!mixed && !sources[0].Configure(input)) return false;
 
     if (output_pool) return true;  // The tensor shape is independent of the input caps.
     if (!gst_video_info_set_format(&rgb_info, GST_VIDEO_FORMAT_RGB, kMot17Width, kMot17Height))
@@ -204,10 +228,19 @@ struct Converter {
     return {handle, static_cast<cl_int>(offset), identity.st_dev, identity.st_ino};
   }
 
-  bool Convert(GstElement* element, GstBuffer* input, GstBuffer* output) {
+  const Geometry* Source(GstBuffer* input) {
+    if (!mixed) return &sources[0];
+    const auto* frame = gst_buffer_get_aibox_frame_meta(input);
+    if (!frame || frame->mux_slot_id >= sources.size()) return nullptr;
+    auto& source = sources[frame->mux_slot_id];
+    return source.Configure(frame->source_raw_caps) ? &source : nullptr;
+  }
+
+  bool Convert(GstElement* element, GstBuffer* input, GstBuffer* output, const Geometry& source) {
     // Passing opaque/tiled layouts to the vendor engine preserves its NV12
     // import and color conversion. The OpenCL kernel sees only linear RGB8.
-    GstVideoInfo frame_info = source_info;
+    GstVideoInfo frame_info = source.info;
+    const auto& region = source.region;
     if (const auto* meta = gst_buffer_get_video_meta(input)) {
       if (meta->format != GST_VIDEO_FORMAT_NV12 || meta->n_planes != 2 ||
           meta->width != guint(frame_info.width) || meta->height != guint(frame_info.height))
@@ -280,8 +313,9 @@ struct Converter {
     std::unique_ptr<DmaImport> memory;
   };
   std::list<CacheEntry> imports;
-  GstVideoInfo source_info{}, rgb_info{};
-  GstVideoRectangle region{};
+  bool mixed = false;
+  std::array<Geometry, 16> sources{};
+  GstVideoInfo rgb_info{};
   GstBuffer* scratch = nullptr;
   GstBufferPool* output_pool = nullptr;
   GstVideoConvEngine* engine = nullptr;
@@ -354,7 +388,8 @@ GstFlowReturn PrepareOutput(GstBaseTransform* base, GstBuffer* input, GstBuffer*
 
 GstFlowReturn Transform(GstBaseTransform* base, GstBuffer* input, GstBuffer* output) {
   auto* state = State(base);
-  if (gst_buffer_get_size(output) && !state->Convert(GST_ELEMENT(base), input, output)) {
+  const Geometry* source = state->Source(input);
+  if (!source || (gst_buffer_get_size(output) && !state->Convert(GST_ELEMENT(base), input, output, *source))) {
     GST_ELEMENT_ERROR(base, STREAM, FAILED, ("MOT17 GPU conversion failed"),
                       ("Expected FD-backed NV12 and a single writable DMA tensor"));
     return GST_FLOW_ERROR;
@@ -375,7 +410,8 @@ GstFlowReturn Transform(GstBaseTransform* base, GstBuffer* input, GstBuffer* out
     }
     break;
   }
-  gst_ml_structure_set_source_region(batch, &state->region);
+  auto region = source->region;
+  gst_ml_structure_set_source_region(batch, &region);
   gst_ml_structure_set_source_dimensions(batch, kMot17Width, kMot17Height);
   gst_buffer_add_protection_meta(output, batch);
   GST_BUFFER_OFFSET(output) = 1;
@@ -401,6 +437,7 @@ void aibox_mot17_converter_class_init(AiboxMot17ConverterClass* klass) {
   auto* input = gst_caps_from_string(kNv12Caps);
   auto* gbm = gst_caps_from_string("video/x-raw(memory:GBM),format=(string)NV12");
   gst_caps_append(input, gbm);
+  gst_caps_append(input, gst_caps_new_empty_simple(kMixedCaps));
   auto* output = gst_caps_from_string(kTensorCaps);
   gst_element_class_add_pad_template(element, gst_pad_template_new("sink", GST_PAD_SINK, GST_PAD_ALWAYS, input));
   gst_element_class_add_pad_template(element, gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, output));

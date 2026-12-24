@@ -27,6 +27,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <map>
+
+// No strong registry references. The last frontend joins the worker before
+// releasing its DMA imports. Different pipelines may reuse a group name.
+namespace {
+using GroupKey = std::pair<GstObject*, std::string>;
+std::mutex groups_lock;
+std::map<GroupKey, std::weak_ptr<FaceBackend>> groups;
+}
+
 #include <new>
 
 /* ------------------------------------------------------------------ */
@@ -51,13 +61,14 @@ gst_face_infer_slot_capacity_for_vinfo (const GstVideoInfo *vinfo)
 gboolean
 gst_face_infer_allocate_pool (GstFaceInfer *self, guint64 slot_capacity)
 {
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
     auto ocl = face_infer::OpenClLoader::Get ();
     const cl_context ctx = priv->processor ? priv->processor->GetContext ()
                                            : nullptr;
 
     priv->slots.clear ();
     priv->slot_planes.clear ();
+    priv->slot_sources.resize (priv->pool_size);
     priv->slots.reserve (priv->pool_size);
     priv->slot_planes.resize (priv->pool_size);
 
@@ -93,7 +104,7 @@ gst_face_infer_set_caps_impl (GstBaseTransform *base,
 {
     (void) outcaps;
     GstFaceInfer *self = GST_FACE_INFER (base);
-    GstFaceInferPrivate *priv = self->priv;
+    auto *priv = self->priv->backend.get ();
 
     GstVideoInfo new_info;
     if (!gst_video_info_from_caps (&new_info, incaps)) {
@@ -104,9 +115,15 @@ gst_face_infer_set_caps_impl (GstBaseTransform *base,
     GST_INFO_OBJECT (self, "set_caps: %dx%d NV12",
         GST_VIDEO_INFO_WIDTH (&new_info), GST_VIDEO_INFO_HEIGHT (&new_info));
 
-    /* generations live inside the worker's state mutex */
-    const auto gens = priv->worker->bump_caps_and_stream_gen ();
-    priv->vinfo = new_info;
+    self->priv->vinfo = new_info;
+    std::lock_guard<std::mutex> init (priv->init_mutex);
+    if (priv->shared_group.empty ()) {
+        const auto gens = priv->worker->bump_caps_and_stream_gen ();
+        priv->result_store->reset_epoch (gens.first, gens.second);
+        priv->result_store->clear ();
+    } else {
+        self->priv->renew ();
+    }
 
     if (!priv->processor_initialized) {
         if (priv->config_path.empty ()) {
@@ -139,7 +156,7 @@ gst_face_infer_set_caps_impl (GstBaseTransform *base,
                 }
             });
 
-        const guint64 cap = gst_face_infer_slot_capacity_for_vinfo (&priv->vinfo);
+        const guint64 cap = gst_face_infer_slot_capacity_for_vinfo (&new_info);
         if (!gst_face_infer_allocate_pool (self, cap))
             return FALSE;
 
@@ -148,9 +165,9 @@ gst_face_infer_set_caps_impl (GstBaseTransform *base,
         priv->worker->set_caps_compatible (TRUE);
         GST_INFO_OBJECT (self, "FaceProcessor initialized (ArcFace=%s)",
             priv->processor->HasArcFace () ? "on" : "off");
-    } else {
+    } else if (priv->shared_group.empty ()) {
         /* renegotiation: NEVER join the worker, NEVER rebuild the pool here */
-        const guint64 cap = gst_face_infer_slot_capacity_for_vinfo (&priv->vinfo);
+        const guint64 cap = gst_face_infer_slot_capacity_for_vinfo (&new_info);
         if (cap > priv->slot_capacity) {
             priv->worker->set_caps_compatible (FALSE);
             GST_WARNING_OBJECT (self,
@@ -161,8 +178,6 @@ gst_face_infer_set_caps_impl (GstBaseTransform *base,
         }
     }
 
-    priv->result_store->reset_epoch (gens.first, gens.second);
-    priv->result_store->clear ();
     return TRUE;
 }
 
@@ -173,8 +188,29 @@ gboolean
 gst_face_infer_start_impl (GstBaseTransform *base)
 {
     GstFaceInfer *self = GST_FACE_INFER (base);
-    GstFaceInferPrivate *priv = self->priv;
-
+    auto *input = self->priv;
+    input->flushing = false;
+    const GroupKey key{GST_OBJECT_PARENT (self), input->shared_group};
+    std::unique_lock<std::mutex> guard (groups_lock);
+    if (!input->shared_group.empty ()) {
+        if (auto existing = groups[key].lock ()) {
+            if (input->pool_size != existing->pool_size ||
+                input->backend_device_id != existing->backend_device_id ||
+                input->config_path != existing->config_path ||
+                input->stale_ttl_ms != existing->stale_ttl_ms) {
+                GST_ERROR_OBJECT (self, "inconsistent shared-group settings");
+                return FALSE;
+            }
+            input->backend = std::move (existing);
+            return TRUE;
+        }
+    }
+    input->backend = std::make_shared<FaceBackend> (*input);
+    auto *priv = input->backend.get ();
+    priv->stage_reporter = std::make_shared<face_async::StageReporter> (
+        []() -> std::int64_t { return g_get_monotonic_time (); });
+    priv->result_store = std::make_shared<face_async::ResultStore> (
+        []() -> std::int64_t { return g_get_monotonic_time (); });
     if (const char* model = g_getenv ("AIBOX_ADAFACE_INLINE_MODEL"); model && *model) {
         const auto* device = g_getenv ("AIBOX_ADAFACE_INLINE_DEVICE");
         const auto* sample = g_getenv ("AIBOX_ADAFACE_INLINE_SAMPLE_MS");
@@ -228,7 +264,7 @@ gst_face_infer_start_impl (GstBaseTransform *base)
 
     priv->worker->set_running (TRUE);
     if (!priv->task) {
-        priv->task = gst_task_new (gst_face_infer_worker_loop, self, NULL);
+        priv->task = gst_task_new (gst_face_infer_worker_loop, priv, NULL);
         /* GstTask REQUIRES a lock before it can start ("task without a lock
          * can't be set to state started"). QTI batch/metamux use the same
          * GRecMutex idiom; the loop itself uses its own internal locks. */
@@ -237,8 +273,10 @@ gst_face_infer_start_impl (GstBaseTransform *base)
 
     /* task_lock is owned by GstTask while the loop runs; take it only here */
     g_rec_mutex_lock (&priv->task_lock);
-    gst_task_start (priv->task);
+    const gboolean started = gst_task_start (priv->task);
     g_rec_mutex_unlock (&priv->task_lock);
+    if (!started) return FALSE;
+    if (!input->shared_group.empty ()) groups[key] = input->backend;
     fprintf (stderr,
         "[faceinfer] async worker started pool=%u worker_slots=%u ttl=%ums\n",
         priv->pool_size, priv->worker->pool_size (), priv->stale_ttl_ms);
@@ -249,8 +287,15 @@ gboolean
 gst_face_infer_stop_impl (GstBaseTransform *base)
 {
     GstFaceInfer *self = GST_FACE_INFER (base);
-    GstFaceInferPrivate *priv = self->priv;
-
+    self->priv->invalidate ();
+    std::unique_lock<std::mutex> guard (groups_lock);
+    auto backend = std::move (self->priv->backend);
+    if (!backend) return TRUE;
+    if (backend.use_count () > 1) return TRUE;
+    auto *priv = backend.get ();
+    if (!priv->shared_group.empty ())
+        groups.erase ({GST_OBJECT_PARENT (self), priv->shared_group});
+    guard.unlock ();
     /* ① stop new tasks + release the debug gate + drain ALL QUEUED slots
      *    (evict) under the state lock — nothing queued survives the stop */
     if (priv->worker)
@@ -308,9 +353,28 @@ gboolean
 gst_face_infer_sink_event_impl (GstBaseTransform *base, GstEvent *event)
 {
     GstFaceInfer *self = GST_FACE_INFER (base);
-    GstFaceInferPrivate *priv = self->priv;
-
-    if (priv->worker) {
+    auto *input = self->priv;
+    auto *priv = input->backend.get ();
+    if (!input->shared_group.empty ()) {
+        // Flush/EOS/caps changes on one pad must never suspend the group.
+        switch (GST_EVENT_TYPE (event)) {
+            case GST_EVENT_FLUSH_START:
+                input->flushing = true;
+                input->invalidate ();
+                break;
+            case GST_EVENT_FLUSH_STOP:
+                input->renew ();
+                input->flushing = false;
+                break;
+            case GST_EVENT_EOS:
+                input->invalidate ();
+                break;
+            case GST_EVENT_STREAM_START:
+                input->renew ();
+                break;
+            default: break;
+        }
+    } else if (priv && priv->worker) {
         switch (GST_EVENT_TYPE (event)) {
             case GST_EVENT_FLUSH_START:
                 /* flushing + ++stream_gen + drain QUEUED under ONE state
