@@ -45,8 +45,19 @@ public:
               const std::string& model_path,      // .bin cached model
               int device_id = 0);
 
-    /// 执行推理: memcpy 输入 → graphExecute → 反量化输出
-    bool Execute(const void* input_data, size_t input_bytes);
+    // Borrowed writable buffer for the owning SCRFD worker. Fill all bytes
+    // before Execute() and never retain the pointer across Destroy().
+    void* NativeU16Input(size_t bytes);
+    struct CopyStats {
+        uint64_t bytes = 0;
+        uint64_t us = 0;
+    };
+    bool Execute(const void* input_data, size_t input_bytes, CopyStats* copy = nullptr);
+
+    // One fixed OpenCL output DMA-BUF per synchronous SCRFD worker. The owner
+    // must keep the allocation alive until Destroy() releases this context.
+    bool RegisterSharedInput(int fd, size_t bytes);
+    bool ExecuteSharedInput(int fd);
 
     ScrfdInput GetScrfdInput() const;
 
@@ -68,6 +79,7 @@ public:
     void Destroy();
 
 private:
+    bool ExecuteGraph(bool shared);
     std::function<void(face_async::FaceStage, bool)> stage_cb_;
     struct Impl;
     Impl* impl_ = nullptr;

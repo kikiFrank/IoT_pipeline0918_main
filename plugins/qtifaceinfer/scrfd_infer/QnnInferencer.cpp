@@ -8,6 +8,7 @@
 #include "FaceTypes.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,11 @@
 #include <QnnLog.h>
 #include <QnnProfile.h>
 #include <QnnMem.h>
+#if __has_include(<HTP/QnnHtpMem.h>)
+#include <HTP/QnnHtpMem.h>
+#include <sys/stat.h>
+#define AIBOX_SCRFD_HAS_HTP_MEM 1
+#endif
 #include <System/QnnSystemInterface.h>
 #include <System/QnnSystemContext.h>
 
@@ -382,6 +388,8 @@ struct QnnInferencer::Impl {
     uint32_t      n_graphs    = 0;
 
     std::vector<uint8_t> input_buf;
+    Qnn_MemHandle_t input_handle = nullptr;
+    int shared_fd = -1;
 
     std::vector<std::vector<uint8_t>> raw_output_bufs;
     std::vector<std::vector<float>>   output_bufs;
@@ -759,8 +767,63 @@ ScrfdInput QnnInferencer::GetScrfdInput() const {
     return {ScrfdInput::Format::U16Nhwc, inverse_scale, encoding.offset};
 }
 
-bool QnnInferencer::Execute(const void* input_data, size_t input_bytes) {
+void* QnnInferencer::NativeU16Input(size_t bytes) {
+    if (GetScrfdInput().format != ScrfdInput::Format::U16Nhwc ||
+        !bytes || bytes != impl_->input_buf.size()) return nullptr;
+    const auto* tensor = &impl_->graph_infos[0]->inputTensors[0];
+    const auto& client = QNN_TENSOR_CLIENTBUF(tensor);
+    if (client.dataSize != bytes || client.data != impl_->input_buf.data()) return nullptr;
+    return client.data;
+}
+
+bool QnnInferencer::RegisterSharedInput(int fd, size_t bytes) {
+#ifdef AIBOX_SCRFD_HAS_HTP_MEM
+    struct stat identity{};
+    if (fd < 0 || !NativeU16Input(bytes) || impl_->input_handle ||
+        !impl_->interface.memRegister || !impl_->interface.memDeRegister ||
+        fstat(fd, &identity) != 0 || identity.st_size != static_cast<off_t>(bytes)) {
+        fprintf(stderr, LOG_TAG "SCRFD shared input incompatible: fd=%d bytes=%zu\n", fd, bytes);
+        return false;
+    }
+    const auto& input = QNN_GET_TENSOR(impl_->graph_infos[0]->inputTensors);
+    Qnn_MemDescriptor_t descriptor = QNN_MEM_DESCRIPTOR_INIT;
+    descriptor.memShape = {input.rank, input.dimensions, nullptr};
+    descriptor.dataType = input.dataType;
+    descriptor.memType = QNN_MEM_TYPE_CUSTOM;
+    QnnMemHtp_Descriptor_t shared{};
+    shared.type = QNN_HTP_MEM_SHARED_BUFFER;
+    shared.size = bytes;
+    shared.sharedBufferConfig = {fd, 0};
+    descriptor.customInfo = &shared;
+    const auto rc = impl_->interface.memRegister(impl_->context, &descriptor, 1,
+                                                 &impl_->input_handle);
+    if (rc != QNN_SUCCESS || !impl_->input_handle) {
+        fprintf(stderr, LOG_TAG "SCRFD memRegister failed (0x%lx)\n",
+                static_cast<unsigned long>(QNN_GET_ERROR_CODE(rc)));
+        return false;
+    }
+    impl_->shared_fd = fd;
+    fprintf(stderr, LOG_TAG "SCRFD registered MEMHANDLE fd=%d dev=%llu ino=%llu offset=0 bytes=%zu\n",
+            fd, static_cast<unsigned long long>(identity.st_dev),
+            static_cast<unsigned long long>(identity.st_ino), bytes);
+    return true;
+#else
+    (void)fd;
+    (void)bytes;
+    fprintf(stderr, LOG_TAG "SCRFD MEMHANDLE requires HTP/QnnHtpMem.h\n");
+    return false;
+#endif
+}
+
+bool QnnInferencer::ExecuteSharedInput(int fd) {
+    if (!initialized_ || !impl_ || !impl_->input_handle ||
+        fd < 0 || fd != impl_->shared_fd) return false;
+    return ExecuteGraph(true);
+}
+
+bool QnnInferencer::Execute(const void* input_data, size_t input_bytes, CopyStats* copy) {
     if (!initialized_ || !impl_) return false;
+    if (copy) *copy = {};
 
     const GraphInfo_t* gi = impl_->graph_infos[0];
 
@@ -790,7 +853,12 @@ bool QnnInferencer::Execute(const void* input_data, size_t input_bytes) {
         return false;
     }
 
-    if (stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, true);
+    // The worker may have filled the bound U16 client buffer under DMA
+    // synchronization. Avoid a second (overlapping) memcpy in that case.
+    const bool prepared = in_dt == QNN_DATATYPE_UFIXED_POINT_16 &&
+                          input_data == impl_->input_buf.data();
+    if (prepared && NativeU16Input(input_bytes) != input_data) return false;
+    if (!prepared && stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, true);
     if (in_dt == QNN_DATATYPE_UFIXED_POINT_8) {
         const size_t n_elem = impl_->input_buf.size();           // uint8 元素数
         const size_t expect_fbytes = n_elem * sizeof(float);
@@ -849,17 +917,36 @@ bool QnnInferencer::Execute(const void* input_data, size_t input_bytes) {
             else if (q >  127) q =  127;
             dst[i] = static_cast<int8_t>(q);
         }
-    } else {
+    } else if (!prepared) {
         // Copy native U16 or the legacy floating-point byte stream.
         size_t copy_size = std::min(input_bytes, impl_->input_buf.size());
+        using Clock = std::chrono::steady_clock;
+        const auto start = copy ? Clock::now() : Clock::time_point{};
         std::memcpy(impl_->input_buf.data(), input_data, copy_size);
+        if (copy) {
+            copy->bytes = copy_size;
+            copy->us = std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start).count();
+        }
     }
-    if (stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, false);
+    if (!prepared && stage_cb_) stage_cb_(face_async::FaceStage::QNN_COPY, false);
 
+    return ExecuteGraph(false);
+}
+
+bool QnnInferencer::ExecuteGraph(bool shared) {
+    const auto* gi = impl_->graph_infos[0];
+    // Only the call-local descriptor borrows the handle. RAW clientBuf is a
+    // union member, so never overwrite the descriptor used for rollback.
+    auto input = gi->inputTensors[0];
+    if (shared) {
+        QNN_GET_TENSOR(&input).memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+        QNN_GET_TENSOR(&input).memHandle = impl_->input_handle;
+    }
     if (stage_cb_) stage_cb_(face_async::FaceStage::GRAPH_EXECUTE, true);
     auto status = impl_->interface.graphExecute(
         gi->graph,
-        gi->inputTensors,  gi->numInputTensors,
+        shared ? &input : gi->inputTensors, gi->numInputTensors,
         gi->outputTensors, gi->numOutputTensors,
         impl_->profiler, nullptr);
     if (stage_cb_) stage_cb_(face_async::FaceStage::GRAPH_EXECUTE, false);
@@ -925,6 +1012,19 @@ std::string QnnInferencer::GetOutputTensorName(uint32_t tensor_idx) const {
 void QnnInferencer::Destroy() {
     if (!impl_) return;
 
+#ifdef AIBOX_SCRFD_HAS_HTP_MEM
+    if (impl_->input_handle) {
+        const auto rc = impl_->interface.memDeRegister(&impl_->input_handle, 1);
+        if (rc != QNN_SUCCESS) {
+            fprintf(stderr, LOG_TAG "SCRFD memDeRegister failed (0x%lx)\n",
+                    static_cast<unsigned long>(QNN_GET_ERROR_CODE(rc)));
+        } else {
+            fprintf(stderr, LOG_TAG "SCRFD deregistered MEMHANDLE fd=%d\n", impl_->shared_fd);
+        }
+        impl_->input_handle = nullptr;
+        impl_->shared_fd = -1;
+    }
+#endif
     if (impl_->graph_infos && impl_->n_graphs > 0) {
         const GraphInfo_t* gi = impl_->graph_infos[0];
         for (uint32_t i = 0; i < gi->numInputTensors; i++) {

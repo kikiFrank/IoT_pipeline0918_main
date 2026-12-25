@@ -99,8 +99,9 @@ class AnomalySnapshotService {
   void SetFrameCache(FrameSnapshotCache* cache);
 
   using FrameOverlay = std::function<void(const std::string&, std::vector<uint8_t>&,
-                                          uint32_t, uint32_t)>;
-  // Install before Start(). The callback receives only the snapshot's own copy.
+                                          uint32_t, uint32_t, const std::vector<uint8_t>*)>;
+  // Install before Start(). A non-null source is immutable. Leave the private
+  // destination empty when no overlay is needed, so both encoders read it directly.
   void SetFrameOverlay(FrameOverlay overlay);
 
   bool WaitUntilIdle(int timeout_ms);
@@ -124,6 +125,9 @@ class AnomalySnapshotService {
                                      std::vector<uint8_t>& packed,
                                      uint32_t& width, uint32_t& height);
 
+  // The caller must also check the per-cache opt-in and slot count.
+  static bool TryLeaseRender(GstBuffer* buffer, GstCaps* caps, CachedFrame& frame);
+
  private:
   /// 成功抓拍的告警会被记住多久，避免重复投递的
   /// 请求被编码两次。
@@ -144,7 +148,8 @@ class AnomalySnapshotService {
   SnapshotArtifacts EncodeWriteAndThumbnail(const std::string& camera_id,
                                             std::vector<uint8_t>& packed,
                                             uint32_t width, uint32_t height,
-                                            const std::string& asset_id);
+                                            const std::string& asset_id,
+                                            const std::vector<uint8_t>* source = nullptr);
   void DropOldestLocked();
   void ReportFailure(const std::string& alarm_id, const std::string& reason);
   static std::string AssetIdFor(const std::string& camera_id,

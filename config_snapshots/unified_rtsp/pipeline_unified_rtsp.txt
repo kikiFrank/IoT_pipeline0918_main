@@ -24,7 +24,8 @@ soc_id=77
 interval_ms=200
 
 [timemux]
-caps_mode=canonical_raw
+# Shared SigLIP2 frame sockets use the same fixed NV12 dimensions as the CNN group.
+caps_mode=mixed_raw
 group_caps=video/x-raw,format=NV12,width=1920,height=1080,interlace-mode=progressive
 enabled=1
 plugin=aiboxtimemux
@@ -58,7 +59,7 @@ decoder=v4l2h265dec
 output_caps=video/x-raw,format=NV12
 
 [streams]
-# All camera slots share the PPE and Light chain. SigLIP2 scenes are set per stream.
+# All slots run PPE followed by Light. SCRFD supplies privacy masks.
 include=streams/cam-005.txt
 include=streams/cam-006.txt
 include=streams/cam-010.txt
@@ -81,22 +82,22 @@ include=models/ppe.txt
 include=models/light.txt
 
 [light]
-# Set to 0 to run just the PPE detector, preserving the stream order and groups.
 enabled=1
 
 [tracking]
+# Single-camera tracking is independent of local SCRFD crop storage.
 include=tracking/face_policy.txt
 # Camera lists are explicit, comma-separated slot IDs. An empty list enables none.
 # Face requires in-process AdaFace. Body requires OSNet enabled.
 enabled=1
-local_sample_output=1
+local_sample_output=0
 # 16 Dec wire output. Enable after the bridge supports inline face samples.
 uplink_16dec=0
 face_crop=0
 face_only_cameras=
 occupancy_cameras=
-face_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
-body_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
+face_cameras=
+body_cameras=
 fps=8
 ediffiqa_model=data/models/face/ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin
 
@@ -104,17 +105,19 @@ ediffiqa_model=data/models/face/ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin
 enabled=1
 model_id=scrfd_m_w16a16
 draw=blur
+# Explicit opt-in for local SCRFD JPEGs. Tracking uploads use [tracking] face_crop.
+save_crops=0
 include=models/scrfd_m_w16a16.txt
 
 [adaface]
-enabled=1
+enabled=0
 mode=in_process
 model=data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin
 sample_interval_ms=200
 device_id=1
 
 [osnet]
-enabled=1
+enabled=0
 model=data/models/reid/osnet_w8a16_qcs9075_nhwc.bin
 binary=build_unified/aibox_osnet_worker
 slots=14
@@ -123,6 +126,7 @@ device_id=1
 include=tracking/reid_policy.txt
 
 [siglip2]
+# Only scene cameras must match the fixed NV12 group_caps.
 enabled=1
 include=models/siglip2.txt
 

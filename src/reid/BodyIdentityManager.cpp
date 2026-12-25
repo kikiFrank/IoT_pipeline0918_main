@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <locale>
 #include <numeric>
 #include <string_view>
 
@@ -9,6 +11,7 @@ namespace aibox::reid {
 namespace {
 
 constexpr float kScoreEpsilon = 1e-6f;
+constexpr float kRepeatedViewFloor = .92f;
 
 BodyFeature Query(const std::vector<BodyTemplate>& samples) {
     BodyFeature result{};
@@ -124,27 +127,106 @@ const char* StatusName(IdentityStatus status) {
     return "PENDING";
 }
 
+BodyIdentityManager::BodyIdentityManager(BodyIdentityPolicy policy) : policy_(policy) {
+    for (; next_id_ <= policy_.actor_slots; ++next_id_) identities_.try_emplace(next_id_);
+}
+
+bool BodyIdentityManager::LoadActorCalibration(const std::string& path) {
+    std::ifstream file(path);
+    file.imbue(std::locale::classic());
+    if (!policy_.actor_slots) return false;
+    std::vector<Projection> model(policy_.actor_slots);
+    for (auto& row : model) {
+        for (float& w : row.weights)
+            if (!(file >> w) || !std::isfinite(w)) return false;
+        if (!(file >> row.bias) || !std::isfinite(row.bias)) return false;
+    }
+    if (!(file >> std::ws).eof() || file.bad()) return false;
+    calibration_ = std::move(model);
+    return true;
+}
+
+bool BodyIdentityManager::Eligible(const BodyTemplate& sample, bool displaced) const {
+    return sample.quality >= policy_.learn_min_quality &&
+           (sample.detection >= policy_.enrollment_detection ||
+            (displaced && sample.quality >= policy_.single_min_quality));
+}
+
+void BodyIdentityManager::BindActor(uint64_t id, const std::string& track,
+                                    const std::vector<BodyTemplate>& samples, Time now) {
+    if (!id || id > policy_.actor_slots) return;
+    auto& identity = identities_.at(id);
+    identity.seen = now;
+    for (const auto& sample : samples)
+        if (sample.quality >= policy_.learn_min_quality) Insert(identity, track, sample);
+}
+
 float BodyIdentityManager::Score(const Identity& identity, const BodyFeature& query,
-                                 const std::string& excluded) const {
+                                 const std::string& excluded, float* nearest) const {
     const size_t k = std::clamp<size_t>(policy_.top_k, 1, 20);
     TopScores tracks(k);
     for (const auto& [track, samples] : identity.sources) {
         if (track == excluded) continue;
         TopScores scores(k);
-        for (const auto& entry : samples) scores.Add(Cosine(query, entry.feature));
+        for (const auto& entry : samples) {
+            const float score = Cosine(query, entry.feature);
+            scores.Add(score);
+            if (nearest) *nearest = std::max(*nearest, score);
+        }
         if (!scores.Empty()) tracks.Add(scores.Mean());
     }
     return tracks.Mean();
 }
 
+BodyIdentityManager::Prediction BodyIdentityManager::Predict(const BodyFeature& query) const {
+    Prediction result;
+    for (size_t i = 0; i < calibration_.size(); ++i) {
+        const auto& row = calibration_[i];
+        const float value = std::inner_product(row.weights.begin(), row.weights.end(), query.begin(), row.bias);
+        if (value > result.top) result = {i + 1, value, result.top};
+        else result.next = std::max(result.next, value);
+    }
+    return result;
+}
+
+bool BodyIdentityManager::ActorSwitch(uint64_t id, const std::vector<BodyTemplate>& recent) const {
+    if (!id || id > calibration_.size() || recent.size() < 2) return false;
+    const auto a = Predict(recent[0].feature);
+    const auto b = Predict(recent[1].feature);
+    return a.slot != id && a.slot == b.slot && std::min(a.top, b.top) >= .45f &&
+           std::min(a.top - a.next, b.top - b.next) >= .15f;
+}
+
+bool BodyIdentityManager::Consistent(uint64_t id, const BodyFeature& query) const {
+    if (!calibration_.empty()) {
+        const auto [slot, top, next] = Predict(query);
+        if (top >= .45f && top - next >= .15f && slot != id) return false;
+        if (id <= policy_.actor_slots && top < .16f) return false;
+        // Use the same view support as initial admission. A front-view
+        // average cannot invalidate a confirmed side or rear view.
+        if (id && slot == id && top >= .35f && top - next >= .15f) {
+            float peak = -1;
+            Score(identities_.at(id), query, {}, &peak);
+            return peak >= .55f;
+        }
+    }
+    return Score(id, query) >= policy_.LearnFloor();
+}
+
 float BodyIdentityManager::Score(uint64_t id, const BodyFeature& query) const {
     const auto it = identities_.find(id);
-    return it == identities_.end() ? -1.f : Score(it->second, query, {});
+    if (it == identities_.end()) return -1.f;
+    // Don't revoke a confirmed, nearly identical view merely because the
+    // same identity also has very different views on other cameras.
+    float nearest = -1;
+    const float mean = Score(it->second, query, {},
+                             policy_.actor_slots && policy_.evidence_policy ? &nearest : nullptr);
+    return nearest >= kRepeatedViewFloor ? nearest : mean;
 }
 
 void BodyIdentityManager::Expire(Time now, const std::set<uint64_t>& active) {
     for (auto it = identities_.begin(); it != identities_.end();) {
-        if (active.count(it->first)) {
+        if (it->first <= policy_.actor_slots || active.count(it->first)) {
             // Capacity eviction also needs recency when TTL is disabled.
             it->second.seen = now;
             ++it;
@@ -171,19 +253,52 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time 
         return {};
     }
     const auto query = Query(o.samples);
+    // Optional fixed-scene, open-set classifier on the same OSNet embedding.
+    // Negative examples are other uniforms and background. Never use camera,
+    // frame number or time in this decision. A blocked winner stays blocked.
+    if (!calibration_.empty()) {
+        const auto [slot, top, next] = Predict(query);
+        if (slot && top >= (single ? .45f : .35f) && top - next >= .15f) {
+            float peak = -1;
+            Score(identities_.at(slot), query, o.track, &peak);
+            if (peak >= std::max(.55f, o.appearance_floor)) {
+                if (o.excluded.count(slot) || o.reserved.count(slot) ||
+                    o.incompatible.count(slot) || slot == o.rejected)
+                    return {0, IdentityStatus::Uncertain, peak, top - next, "actor_blocked"};
+                return {slot, IdentityStatus::Matched, peak, top - next, "actor_body"};
+            }
+        }
+    }
+    // Low-confidence stationary objects can also resemble a worker who
+    // is already enrolled. Require supporting evidence before either path.
+    if (policy_.enrollment_detection > 0 && !o.displaced &&
+        std::none_of(o.samples.begin(), o.samples.end(), [&](const auto& s) { return Eligible(s); }))
+        return {0, IdentityStatus::Uncertain, -1, 0, "weak_stationary"};
     float best = -1, second = -1;
     uint64_t id = 0;
     uint64_t blocked = 0;
     float blocked_score = -1, runner = -1;
     const char* veto = "none";
+    const bool actor_mode = policy_.actor_slots && policy_.evidence_policy;
+    float nearest = -1, next_nearest = -1;
+    uint64_t nearest_id = 0;
     for (const auto& [candidate, identity] : identities_) {
-        if (!identity.size || (policy_.ttl.count() && now - identity.seen >= policy_.ttl &&
+        if (candidate <= calibration_.size()) continue;
+        if (!identity.size || (candidate > policy_.actor_slots && policy_.ttl.count() && now - identity.seen >= policy_.ttl &&
                                !o.active.count(candidate))) continue;
-        const auto score = Score(identity, query, o.track);
+        float peak = -1;
+        const auto score = Score(identity, query, o.track, actor_mode ? &peak : nullptr);
         const char* cause = o.excluded.count(candidate) ? "coframe" :
             candidate == o.rejected ? "correction" :
             o.incompatible.count(candidate) ? "spatial" :
             o.reserved.count(candidate) ? "reserved" : nullptr;
+        // Rank one peak per identity, including forbidden competitors. Two
+        // similar poses from one person must not compete against each other.
+        if (peak > nearest) {
+            next_nearest = nearest;
+            nearest = peak;
+            nearest_id = cause ? 0 : candidate;
+        } else next_nearest = std::max(next_nearest, peak);
         if (cause) {
             if (score > blocked_score) {
                 runner = blocked_score;
@@ -206,7 +321,14 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time 
     const float threshold = std::max(o.appearance_floor, single || guarded ?
         std::max(policy_.similarity, policy_.single_match_similarity) : policy_.similarity);
     const float margin = single || guarded ? std::max(policy_.margin, .04f) : policy_.margin;
-    if (id && !(guarded && single) && best + kScoreEpsilon >= threshold && lead + kScoreEpsilon >= margin)
+    const bool clear_match = id && !(guarded && single) &&
+        best + kScoreEpsilon >= threshold && lead + kScoreEpsilon >= margin;
+    const bool repeated = nearest >= kRepeatedViewFloor;
+    if (repeated && !single && nearest_id && !clear_match &&
+        nearest >= std::max(policy_.similarity, o.appearance_floor) &&
+        nearest - next_nearest >= std::max(policy_.margin, .04f))
+        return {nearest_id, IdentityStatus::Matched, nearest, nearest - next_nearest, "repeated_view"};
+    if (clear_match && (!repeated || nearest_id == id))
         return {id, IdentityStatus::Matched, best, lead, "clear_match"};
     const bool enough = o.samples.size() >= policy_.pending_samples || o.final ||
         (policy_.evidence_policy && o.samples.size() >= 2 && o.budget_spent);
@@ -226,10 +348,23 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time 
     const bool independent = policy_.evidence_policy && (o.final || o.settle) &&
         o.observed_for >= policy_.independent_min_observed &&
         (o.samples.size() >= 2 || (o.final && trusted_single && o.history_count == 1 && clear_new));
-    if ((clear_new && !single) || independent || (o.corroborated_views && !single)) {
+    // Age is necessary but not sufficient in the actor gallery. A timeout
+    // or track closure cannot turn a competing identity into a new person.
+    // One credible view can rule out novelty even if averaging across
+    // different views leaves too little evidence to identify the worker.
+    const bool create = actor_mode ?
+        !o.rejected && !o.reviewing_revocation && clear_new && !single && !repeated &&
+            nearest < policy_.NewPersonCeiling() &&
+            o.observed_for >= policy_.independent_min_observed :
+        (clear_new && !single) || independent || (o.corroborated_views && !single);
+    if (create) {
+        if (std::none_of(o.samples.begin(), o.samples.end(), [&](const auto& s) { return Eligible(s, o.displaced); }))
+            return result(0, IdentityStatus::Uncertain, "weak_enrollment");
         const bool room = !policy_.capacity || identities_.size() < policy_.capacity ||
             std::any_of(identities_.begin(), identities_.end(),
-                        [&](const auto& item) { return !o.active.count(item.first); });
+                        [&](const auto& item) {
+                            return item.first > policy_.actor_slots && !o.active.count(item.first);
+                        });
         if (!room) return result(0, IdentityStatus::Uncertain, "gallery_full");
         const auto cause = std::string_view(veto);
         return result(next_id_, IdentityStatus::New, o.corroborated_views ? "ground_seed" :
@@ -241,6 +376,7 @@ IdentityDecision BodyIdentityManager::Decide(const IdentityObservation& o, Time 
                       best + kScoreEpsilon < threshold ? "new_below_match_floor" : "new_after_ambiguous_match");
     }
     const char* reason = decisive ? (std::string_view(veto) == "coframe" ? "same_camera_conflict" : veto) :
+        repeated ? "repeated_view_conflict" :
         best >= threshold ? "small_candidate_margin" :
         best >= policy_.NewPersonCeiling() ? "ambiguous_similarity" : "insufficient_evidence";
     return result(0, enough || o.budget_spent ? IdentityStatus::Uncertain : IdentityStatus::Pending, reason);
@@ -250,11 +386,11 @@ bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecis
     if (!decision.id) return false;
     if (decision.status == IdentityStatus::New) {
         if (decision.id != next_id_ || std::none_of(o.samples.begin(), o.samples.end(),
-            [&](const auto& sample) { return sample.quality >= policy_.learn_min_quality; })) return false;
+            [&](const auto& sample) { return Eligible(sample, o.displaced); })) return false;
         if (policy_.capacity && identities_.size() >= policy_.capacity) {
             auto oldest = identities_.end();
             for (auto it = identities_.begin(); it != identities_.end(); ++it) {
-                if (o.active.count(it->first)) continue;
+                if (it->first <= policy_.actor_slots || o.active.count(it->first)) continue;
                 if (oldest == identities_.end() || it->second.seen < oldest->second.seen) oldest = it;
             }
             if (oldest == identities_.end()) return false;
@@ -267,12 +403,13 @@ bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecis
         identity.guarded = policy_.evidence_policy &&
             (o.samples.size() == 1 || std::string_view(decision.reason) != "no_reliable_candidate");
         for (const auto& sample : o.samples)
-            if (sample.quality >= policy_.learn_min_quality) Insert(identity, o.track, sample);
+            if (Eligible(sample, o.displaced)) Insert(identity, o.track, sample);
         return true;
     }
     const auto found = identities_.find(decision.id);
     // Fragment continuation can reach Bind without a full Decide search.
-    if (found == identities_.end() || (policy_.ttl.count() > 0 &&
+    if (found == identities_.end() || (decision.id <= policy_.actor_slots && !found->second.size) ||
+        (decision.id > policy_.actor_slots && policy_.ttl.count() > 0 &&
         now - found->second.seen >= policy_.ttl && !o.active.count(decision.id))) return false;
     // A confirmed binding is a use, even if learning rejects its templates.
     found->second.seen = now;
@@ -282,9 +419,12 @@ bool BodyIdentityManager::Bind(const IdentityObservation& o, const IdentityDecis
 }
 
 void BodyIdentityManager::Insert(Identity& identity, const std::string& track, const BodyTemplate& sample) {
+    if (policy_.camera_pairs) return InsertPair(identity, track, sample);
     const auto own = identity.sources.find(track);
     const bool source_full = own != identity.sources.end() && own->second.size() >= policy_.max_per_track;
     auto worst = identity.sources.end();
+    auto duplicate = identity.sources.end();
+    size_t duplicate_index = 0;
     size_t worst_index = 0;
     float closest = -1;
     double closest_quality = -1;
@@ -295,6 +435,8 @@ void BodyIdentityManager::Insert(Identity& identity, const std::string& track, c
             if (score > closest || (score == closest && entry.quality > closest_quality)) {
                 closest = score;
                 closest_quality = entry.quality;
+                duplicate = it;
+                duplicate_index = i;
             }
             if ((!source_full || it == own) &&
                 (worst == identity.sources.end() || entry.quality < worst->second[worst_index].quality)) {
@@ -304,7 +446,16 @@ void BodyIdentityManager::Insert(Identity& identity, const std::string& track, c
         }
     }
     if (closest >= policy_.duplicate_similarity && closest_quality >= sample.quality) return;
-    if (source_full || identity.size >= policy_.max_per_identity) {
+    // A clearer repeat upgrades this view, never evicts the opposite view.
+    // Keep the actual source key so a correction can revoke its contribution.
+    const bool upgrade = policy_.actor_slots && policy_.evidence_policy &&
+        duplicate != identity.sources.end() && closest >= policy_.duplicate_similarity;
+    if (upgrade) {
+        if (source_full && duplicate != own) return;
+        worst = duplicate;
+        worst_index = duplicate_index;
+    }
+    if (upgrade || source_full || identity.size >= policy_.max_per_identity) {
         if (worst == identity.sources.end() || worst->second[worst_index].quality >= sample.quality) return;
         worst->second.erase(worst->second.begin() + worst_index);
         if (worst->second.empty()) identity.sources.erase(worst);
@@ -315,11 +466,67 @@ void BodyIdentityManager::Insert(Identity& identity, const std::string& track, c
     identity.sources[track].push_back(sample);
 }
 
+void BodyIdentityManager::InsertPair(Identity& identity, const std::string& track, const BodyTemplate& sample) {
+    // A source is camera/session/track. Keep its full key so a revoked track
+    // cannot remove a view contributed by another track on the same camera.
+    const auto camera = [](std::string_view source) { return source.substr(0, source.find('/')); };
+    struct View {
+        decltype(identity.sources.begin()) source;
+        size_t index;
+        const BodyTemplate* body;
+    };
+    std::array<View, 3> views{};
+    size_t count = 0;
+    for (auto it = identity.sources.begin(); it != identity.sources.end(); ++it) {
+        if (camera(it->first) != camera(track)) continue;
+        for (size_t i = 0; i < it->second.size(); ++i)
+            views[count++] = {it, i, &it->second[i]};
+    }
+    const size_t room = policy_.max_per_identity - (identity.size - count);
+    if (!room) return;
+    views[count] = {identity.sources.end(), 0, &sample};
+    size_t best = 0;
+    for (size_t i = 1; i <= count; ++i)
+        if (views[i].body->quality > views[best].body->quality) best = i;
+
+    // Prefer a different appearance among already admitted, quality-checked
+    // views. A camera observing a single pose need not fill both positions.
+    size_t other = views.size();
+    float closest_allowed = policy_.duplicate_similarity;
+    const auto& best_track = best == count ? track : views[best].source->first;
+    for (size_t i = 0; room >= 2 && i <= count; ++i) {
+        if (i == best) continue;
+        if (policy_.max_per_track == 1 && (i == count ? track : views[i].source->first) == best_track) continue;
+        const float score = Cosine(views[best].body->feature, views[i].body->feature);
+        if (score < closest_allowed || (score == closest_allowed && other < views.size() &&
+            views[i].body->quality > views[other].body->quality)) {
+            closest_allowed = score;
+            other = i;
+        }
+    }
+    if (best != count && other != count) return;
+    // Erase higher indices first in case both old views have the same source.
+    for (size_t i = count; i > 0; --i) {
+        if (i - 1 == best || i - 1 == other) continue;
+        auto& old = views[i - 1];
+        auto& samples = old.source->second;
+        samples.erase(samples.begin() + old.index);
+        if (samples.empty()) identity.sources.erase(old.source);
+        --identity.size;
+        --template_count_;
+    }
+    identity.sources[track].push_back(sample);
+    ++identity.size;
+    ++template_count_;
+}
+
 void BodyIdentityManager::Learn(uint64_t id, const std::string& track, const BodyTemplate& sample, Time now) {
+    // Calibrated slots receive live templates only from face-confirmed BindActor.
+    if (id && id <= calibration_.size()) return;
     auto it = identities_.find(id);
     if (it == identities_.end()) return;
     it->second.seen = now;
-    if (sample.quality >= policy_.learn_min_quality &&
+    if (Eligible(sample) &&
         Score(it->second, sample.feature, {}) + kScoreEpsilon >= policy_.LearnFloor())
         Insert(it->second, track, sample);
 }

@@ -112,9 +112,12 @@ class FaceWorker {
   /// Assigns the task's seq (monotonic, producer-owned) — the caller does
   /// not need the seq back, so the task is taken BY VALUE.
   bool commit_task(TaskRecord task) {
+    // Releasing a borrowed decoder buffer may call back into GStreamer.
+    // Drop displaced tasks only after unlocking the worker state.
+    TaskRecord evicted;
     std::lock_guard<std::mutex> lk(mtx_);
     task.seq = ++seq_ctr_;
-    const bool ok = accepting_locked() &&
+    const bool ok = task.current() && accepting_locked() &&
                     task.caps_gen == caps_gen_ &&
                     task.stream_gen == stream_gen_ &&
                     pool_.state(task.slot_idx) == SlotState::COPYING;
@@ -124,7 +127,6 @@ class FaceWorker {
       return false;
     }
     pool_.commit_copy(task.slot_idx);
-    TaskRecord evicted;
     const PushResult r = mailbox_.push(task, &evicted);
     if (r == PushResult::REJECTED) {
       pool_.evict(task.slot_idx);  // QUEUED -> FREE rollback
@@ -183,11 +185,12 @@ class FaceWorker {
   /// Releases the cancellable debug gate (test builds only).
   /// Returns the new generation pair.
   std::pair<std::uint64_t, std::uint64_t> flush_start_bump() {
+    std::vector<TaskRecord> drained;
     std::lock_guard<std::mutex> lk(mtx_);
     flushing_ = true;
     ++stream_gen_;
     gate_ = false;  // a gated worker must always be releasable by FLUSH
-    drain_queued_locked();
+    drained = drain_queued_locked();
     cv_.notify_all();
     gate_cv_.notify_all();
     return {caps_gen_, stream_gen_};
@@ -203,9 +206,10 @@ class FaceWorker {
   /// EOS: sets eos ONLY (no generation bump). Drains QUEUED slots; never
   /// waits for in-flight inference.
   void set_eos() {
+    std::vector<TaskRecord> drained;
     std::lock_guard<std::mutex> lk(mtx_);
     eos_ = true;
-    drain_queued_locked();
+    drained = drain_queued_locked();
     cv_.notify_all();
   }
 
@@ -223,10 +227,11 @@ class FaceWorker {
   /// (evict) so nothing queued survives into a later cycle; the worker loop
   /// returns on the next wake-up.
   void stop() {
+    std::vector<TaskRecord> drained;
     std::lock_guard<std::mutex> lk(mtx_);
     running_ = false;
     gate_ = false;
-    drain_queued_locked();
+    drained = drain_queued_locked();
     cv_.notify_all();
     gate_cv_.notify_all();
   }
@@ -330,6 +335,7 @@ class FaceWorker {
         // From here on, the slot returns to FREE on EVERY path.
         InferenceSlotGuard slot_guard(this, task.slot_idx);
 
+        if (!task.current()) continue;
         // Inference: all blocking vendor calls happen HERE, never under a lock.
         std::vector<FaceBox> boxes;
         ResultStatus st = ResultStatus::VALID_FACES;
@@ -358,6 +364,7 @@ class FaceWorker {
           entry->sample_mono_us = task.sample_mono_us;
           entry->width = task.width;
           entry->height = task.height;
+          entry->active = task.active;
 
           // Atomic publish: epoch+seq+TTL validated inside the store lock.
           if (stage_reporter_) stage_reporter_->enter(FaceStage::PUBLISH_RESULT);
@@ -420,9 +427,10 @@ class FaceWorker {
            !eos_;
   }
 
-  void drain_queued_locked() {
+  std::vector<TaskRecord> drain_queued_locked() {
     auto drained = mailbox_.drain_queued();
     for (const auto& t : drained) pool_.evict(t.slot_idx);
+    return drained;
   }
 
   mutable std::mutex mtx_;

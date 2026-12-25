@@ -183,15 +183,17 @@ Status TxtSnapshotLoader::ParseTimeMux(const IniSection& sec, TimeMuxConfig* cfg
   cfg->enabled         = ParseBool(GetEntryVal(sec, "enabled", "1"));
   cfg->plugin          = GetEntryVal(sec, "plugin", "aiboxtimemux");
   cfg->max_group_size  = ParseInt(GetEntryVal(sec, "max_group_size"), 4);
+  if (cfg->max_group_size < 1 || cfg->max_group_size > 16)
+    return Status::Error("TIMEMUX_GROUP_SIZE_INVALID", "max_group_size must be in [1,16]");
   cfg->wait_timeout_ms = ParseInt(GetEntryVal(sec, "wait_timeout_ms"), 200);
   cfg->drop_policy     = ParseDropPolicy(GetEntryVal(sec, "drop_policy", "latest"));
   cfg->pad_mode        = PadMode::kRequest;
   cfg->attach_meta     = ParseBool(GetEntryVal(sec, "attach_meta", "1"));
   cfg->caps_mode       = GetEntryVal(sec, "caps_mode", "strict");
   cfg->group_caps      = GetEntryVal(sec, "group_caps");
-  if (cfg->caps_mode != "strict" && cfg->caps_mode != "canonical_raw")
+  if (cfg->caps_mode != "strict" && cfg->caps_mode != "canonical_raw" && cfg->caps_mode != "mixed_raw")
     return Status::Error("TIMEMUX_CAPS_MODE_INVALID",
-                         "caps_mode must be strict or canonical_raw");
+                         "caps_mode must be strict, canonical_raw or mixed_raw");
   if (cfg->caps_mode == "canonical_raw" && cfg->group_caps.empty())
     return Status::Error("TIMEMUX_GROUP_CAPS_REQUIRED",
                          "group_caps is required when caps_mode=canonical_raw");
@@ -601,6 +603,11 @@ Result<SnapshotConfig> TxtSnapshotLoader::Load(const FilePath& snapshot_path) co
     config.face.model_id = GetEntryVal(*sec, "model_id");
     config.face.attach   = GetEntryVal(*sec, "attach", "pre_overlay");
     config.face.draw     = GetEntryVal(*sec, "draw", "mask_white");
+    const auto save_crops = GetEntryVal(*sec, "save_crops", "0");
+    if (save_crops != "0" && save_crops != "1")
+      return {Status::Error("FACE_SAVE_CROPS_INVALID", "face save_crops must be 0 or 1"),
+              SnapshotConfig{}};
+    config.face.save_crops = save_crops == "1";
   }
 
   // --- streams ---

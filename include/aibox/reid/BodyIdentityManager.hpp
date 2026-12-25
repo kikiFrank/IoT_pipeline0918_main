@@ -54,6 +54,9 @@ struct BodyIdentityPolicy {
     float single_match_similarity = .76f;
     double single_min_quality = .70;
     std::chrono::milliseconds independent_min_observed{1500};
+    size_t actor_slots = 0;
+    bool camera_pairs = false;
+    double enrollment_detection = 0;
     float NewPersonCeiling() const;
     float LearnFloor() const;
 };
@@ -77,6 +80,8 @@ struct IdentityObservation {
     std::set<uint64_t> reserved{};
     std::set<uint64_t> incompatible{};
     uint64_t rejected = 0;
+    bool displaced = false;
+    bool reviewing_revocation = false;
 };
 
 struct IdentityDecision {
@@ -95,12 +100,17 @@ class BodyIdentityManager {
 public:
     using Time = std::chrono::steady_clock::time_point;
 
-    explicit BodyIdentityManager(BodyIdentityPolicy policy) : policy_(policy) {}
+    explicit BodyIdentityManager(BodyIdentityPolicy policy);
+    bool LoadActorCalibration(const std::string& path);
+    bool ActorSwitch(uint64_t id, const std::vector<BodyTemplate>& recent) const;
     IdentityDecision Decide(const IdentityObservation& observation, Time now) const;
     bool Bind(const IdentityObservation& observation, const IdentityDecision& decision, Time now);
+    // Only a confirmed face may seed a reserved identity without body evidence.
+    void BindActor(uint64_t id, const std::string& track, const std::vector<BodyTemplate>& samples, Time now);
     void Learn(uint64_t id, const std::string& track, const BodyTemplate& sample, Time now);
     void Revoke(uint64_t id, const std::string& track);
     float Score(uint64_t id, const BodyFeature& query) const;
+    bool Consistent(uint64_t id, const BodyFeature& query) const;
     void Expire(Time now, const std::set<uint64_t>& active);
     bool Contains(uint64_t id) const { return identities_.count(id) != 0; }
     size_t Size() const { return identities_.size(); }
@@ -111,14 +121,21 @@ public:
 
 private:
     using Samples = std::vector<BodyTemplate>;
+    struct Projection { BodyFeature weights{}; float bias = 0; };
+    std::vector<Projection> calibration_;
+    struct Prediction { uint64_t slot = 0; float top = 0, next = 0; };
+    Prediction Predict(const BodyFeature& query) const;
+    bool Eligible(const BodyTemplate& sample, bool displaced = false) const;
     struct Identity {
         std::map<std::string, Samples> sources;
         Time seen;
         size_t size = 0;
         bool guarded = false;
     };
-    float Score(const Identity& identity, const BodyFeature& query, const std::string& excluded) const;
+    float Score(const Identity& identity, const BodyFeature& query, const std::string& excluded,
+                float* nearest = nullptr) const;
     void Insert(Identity& identity, const std::string& track, const BodyTemplate& sample);
+    void InsertPair(Identity& identity, const std::string& track, const BodyTemplate& sample);
     BodyIdentityPolicy policy_;
     std::map<uint64_t, Identity> identities_;
     size_t template_count_ = 0;

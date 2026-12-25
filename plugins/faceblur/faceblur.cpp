@@ -6,6 +6,9 @@
 #include <CL/cl_ext_qcom.h>
 #include <gst/allocators/gstfdmemory.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <fstream>
 #include <gst/video/video.h>
 
@@ -44,15 +47,18 @@ struct ImportedMemory {
   size_t size = 0;
   cl_mem gpu = nullptr;
   int fd = -1;
+  int held_fd = -1;
+  struct stat identity{};
   ~ImportedMemory() {
     if (gpu) clReleaseMemObject(gpu);
     if (address != MAP_FAILED) munmap(address, size);
+    if (held_fd >= 0) close(held_fd);
   }
 };
 
 struct Plane {
   cl_mem gpu;
-  int offset, stride;
+  int offset, stride, fd;
 };
 
 struct Event {
@@ -70,6 +76,7 @@ class FaceBlur {
 
   ~FaceBlur() {
     if (queue_) clFinish(queue_);
+    pinned_.clear();
     if (scratch_) clReleaseMemObject(scratch_);
     if (kernel_) clReleaseKernel(kernel_);
     if (program_) clReleaseProgram(program_);
@@ -111,6 +118,7 @@ class FaceBlur {
   }
 
   void Configure(const GstVideoInfo& input, const GstVideoInfo& output) {
+    if (input.width != info_.width || input.height != info_.height) pinned_.clear();
     info_ = input;
     configured_ = GST_VIDEO_INFO_FORMAT(&input) == GST_VIDEO_FORMAT_NV12 &&
         GST_VIDEO_INFO_FORMAT(&output) == GST_VIDEO_FORMAT_NV12 &&
@@ -175,12 +183,12 @@ class FaceBlur {
     Check(clGetEventProfilingInfo(last.id, CL_PROFILING_COMMAND_END, sizeof(end), &end, nullptr));
     const cl_ulong gpu_ns = end - begin;
     if (!reported_import_) {
-      std::ifstream fdinfo("/proc/self/fdinfo/" + std::to_string(imported[0].fd));
+      std::ifstream fdinfo("/proc/self/fdinfo/" + std::to_string(y.fd));
       std::string line, exporter = "unknown";
       while (std::getline(fdinfo, line))
         if (line.rfind("exp_name:", 0) == 0) exporter = line.substr(9);
       g_printerr("[FACE_BLUR_IMPORT] group=%s fd=%d exporter=%s planes=%u strides=%d,%d offsets=%d,%d\n",
-                 name_, imported[0].fd, exporter.c_str(), gst_buffer_n_memory(buffer),
+                 name_, y.fd, exporter.c_str(), gst_buffer_n_memory(buffer),
                  y.stride, uv.stride, y.offset, uv.offset);
       reported_import_ = true;
     }
@@ -214,24 +222,47 @@ class FaceBlur {
     gst_memory_get_sizes(memory, &base, &maximum);
     if (base + skip + extent > maximum || maximum > size_t(G_MAXINT))
       throw static_cast<cl_int>(CL_INVALID_BUFFER_SIZE);
-    auto& imported = plane && imports[0].fd == fd && imports[0].size >= maximum
-                   ? imports[0] : imports[plane];
+    // A finite render pool repeatedly visits the same DMA buffers. Keep the
+    // import alive for the renderer lifetime instead of freeing a GPU mapping
+    // immediately before the in-place GLES consumer. Pin identity, not fd number.
+    auto* current = plane && imports[0].fd == fd && imports[0].size >= maximum
+                   ? &imports[0] : &imports[plane];
+    if (pin_) {
+      struct stat st{};
+      if (fstat(fd, &st)) throw static_cast<cl_int>(CL_INVALID_HOST_PTR);
+      auto found = std::find_if(pinned_.begin(), pinned_.end(), [&](const auto& x) {
+        return x->identity.st_dev == st.st_dev && x->identity.st_ino == st.st_ino &&
+               x->size == maximum;
+      });
+      if (found != pinned_.end()) {
+        current = found->get();
+      } else {
+        auto next = std::make_unique<ImportedMemory>();
+        next->identity = st;
+        next->held_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (next->held_fd < 0) throw static_cast<cl_int>(CL_OUT_OF_RESOURCES);
+        if (pinned_.size() == 32) pinned_.erase(pinned_.begin());
+        current = next.get();
+        pinned_.push_back(std::move(next));
+      }
+    }
+    auto& imported = *current;
     if (!imported.gpu) {
-      imported.fd = fd;
+      imported.fd = imported.held_fd >= 0 ? imported.held_fd : fd;
       imported.size = maximum;
-      imported.address = mmap(nullptr, maximum, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      imported.address = mmap(nullptr, maximum, PROT_READ | PROT_WRITE, MAP_SHARED, imported.fd, 0);
       if (imported.address == MAP_FAILED) throw static_cast<cl_int>(CL_MAP_FAILURE);
       cl_mem_dmabuf_host_ptr descriptor{};
       descriptor.ext_host_ptr.allocation_type = CL_MEM_DMABUF_HOST_PTR_QCOM;
       descriptor.ext_host_ptr.host_cache_policy = CL_MEM_HOST_IOCOHERENT_QCOM;
-      descriptor.dmabuf_filedesc = fd;
+      descriptor.dmabuf_filedesc = imported.fd;
       descriptor.dmabuf_hostptr = imported.address;
       cl_int error = CL_SUCCESS;
       imported.gpu = clCreateBuffer(context_, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR |
                                     CL_MEM_EXT_HOST_PTR_QCOM, maximum, &descriptor, &error);
       Check(error);
     }
-    return {imported.gpu, static_cast<int>(base + skip), stride};
+    return {imported.gpu, static_cast<int>(base + skip), stride, imported.fd};
   }
 
   std::vector<aibox::face::IntBox> Boxes(GstBuffer* buffer) const {
@@ -304,6 +335,8 @@ class FaceBlur {
     faces_ = 0;
   }
 
+  const bool pin_ = g_strcmp0(g_getenv("AIBOX_FACEBLUR_PIN"), "1") == 0;
+  mutable std::vector<std::unique_ptr<ImportedMemory>> pinned_;
   bool reported_import_ = false;
   GstVideoInfo info_{};
   bool configured_ = false;

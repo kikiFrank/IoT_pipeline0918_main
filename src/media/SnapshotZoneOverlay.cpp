@@ -256,7 +256,8 @@ void SnapshotZoneOverlay::Refresh() {
 
 void SnapshotZoneOverlay::Draw(const std::string& camera_id,
                                 std::vector<uint8_t>& packed_nv12,
-                                uint32_t width, uint32_t height) const {
+                                uint32_t width, uint32_t height,
+                                const std::vector<uint8_t>* shared_source) const {
   const auto snapshot = std::atomic_load(&state_->snapshot);
   if (!snapshot) return;
   const auto camera = snapshot->by_camera.find(camera_id);
@@ -265,7 +266,8 @@ void SnapshotZoneOverlay::Draw(const std::string& camera_id,
   if (width < 2 || height < 2 || width % 2 || height % 2 ||
       width > G_MAXINT / 2 || height > G_MAXINT / 2) return;
   const size_t luma_size = static_cast<size_t>(width) * height;
-  if (packed_nv12.size() != luma_size + luma_size / 2) return;
+  const auto& pixels = shared_source ? *shared_source : packed_nv12;
+  if (pixels.size() != luma_size + luma_size / 2) return;
 
   using Composition = std::unique_ptr<GstVideoOverlayComposition,
                                      decltype(&gst_video_overlay_composition_unref)>;
@@ -282,6 +284,9 @@ void SnapshotZoneOverlay::Draw(const std::string& camera_id,
   if (!gst_video_info_set_format(&info, GST_VIDEO_FORMAT_NV12, width, height)) return;
   info.stride[0] = info.stride[1] = static_cast<int>(width);
   info.offset[1] = luma_size;
+  // Only the background encoder may materialize a private render target.
+  // The zone lookup and polygon composition use the same immutable revision.
+  if (shared_source) packed_nv12 = *shared_source;
   info.size = packed_nv12.size();
   std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> buffer(
       gst_buffer_new_wrapped_full(static_cast<GstMemoryFlags>(0), packed_nv12.data(),

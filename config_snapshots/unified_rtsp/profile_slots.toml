@@ -20,7 +20,6 @@ cnn = "ppe"
 
 [profiles.cam-007]
 cnn = "ppe"
-scenes = ["people_gathering"]
 
 [profiles.cam-008]
 cnn = "ppe"

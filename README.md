@@ -20,6 +20,7 @@
 ## 阅读与修改入口
 
 - [文档总索引](docs/README.md)
+- [正式 systemd 配置同步要求与阶段 1～4 部署清单](scripts/systemd/README.md)
 - [当前架构与微服务集成边界](docs/architecture/README.md)
 - [架构草稿核对报告：差异与待审核事项](docs/architecture/REVIEW.md)
 - [测试入口与按功能归集任务资料的规范](tests/README.md)

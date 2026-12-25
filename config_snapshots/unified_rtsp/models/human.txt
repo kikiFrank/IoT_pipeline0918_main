@@ -1,0 +1,50 @@
+# model_path is relative to the project root. labels_path is relative to this file.
+
+[model]
+model_id=bytetrack_s_mot17_w8a16
+name=YOLOX-S MOT17 Human W8A16 HTP
+framework=qnn
+backend=htp
+# Leave htp_device_id unset to distribute MOT17 groups across available devices.
+model_path=data/models/bytetrack/bytetrack_s_mot17_w8a16_qcs9075_nhwc.bin
+batch=1
+labels_path=../labels/human.txt
+
+[input]
+name=images
+layout=NHWC
+width=1088
+height=608
+channels=3
+dtype=uint16
+quant_scale=0.00007260096026584506
+quant_offset=-29172
+
+[preprocess]
+type=bytetrack_mot17_rgb_u16
+converter=aiboxmot17converter
+engine=gles
+image_disposition=top-left
+subpixel_layout=regular
+output_tensor_type=uint16
+mean=
+sigma=
+
+[output]
+# qtimlqnn dequantizes the native UINT16 output before postprocessing.
+name=output
+shape=1,13566,6
+format=dx,dy,tw,th,objectness,person_score
+dtype=float32
+class_count=1
+
+[postprocess]
+type=yolox_mot17_grid_decode
+plugin=qtimlpostprocess_roi
+module=yolox-s-tracker-mot17
+confidence_thresh=0.56
+nms_iou_thresh=0.45
+results=50
+coordinate_restore=letterbox
+person_only_boxes=false
+hide_person_label=false

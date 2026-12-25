@@ -37,6 +37,7 @@ gst_aibox_time_mux_caps_mode_get_type (void)
     static const GEnumValue values[] = {
       { GST_AIBOX_TIME_MUX_CAPS_MODE_STRICT, "Strict", "strict" },
       { GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW, "Canonical raw", "canonical_raw" },
+      { GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW, "Per-camera raw", "mixed_raw" },
       { 0, nullptr, nullptr }
     };
     GType t = g_enum_register_static ("GstAiboxTimeMuxCapsMode", values);
@@ -49,17 +50,34 @@ gst_aibox_time_mux_caps_mode_get_type (void)
 /* Sink pad templates                                                  */
 /* ================================================================== */
 
+#define RAW_CAPS "video/x-raw,format=(string)NV12"
+#define MIXED_CAPS "application/x-aibox-frame"
+
 static GstStaticPadTemplate sink_template =
     GST_STATIC_PAD_TEMPLATE ("sink_%u",
                              GST_PAD_SINK,
                              GST_PAD_REQUEST,
-                             GST_STATIC_CAPS ("video/x-raw, format = (string) NV12"));
+                             GST_STATIC_CAPS (RAW_CAPS ";video/x-raw(memory:GBM),format=(string)NV12;"
+                                              "video/x-raw(memory:DMABuf),format=(string)NV12"));
 
 static GstStaticPadTemplate src_template =
     GST_STATIC_PAD_TEMPLATE ("src",
                              GST_PAD_SRC,
                              GST_PAD_ALWAYS,
-                             GST_STATIC_CAPS ("video/x-raw, format = (string) NV12"));
+                             GST_STATIC_CAPS (RAW_CAPS ";" MIXED_CAPS));
+
+static gboolean
+accept_mixed_input (GstPad *pad, GstCaps *caps)
+{
+  if (!caps || !gst_caps_is_fixed (caps)) return FALSE;
+  GstCaps *allowed = gst_pad_get_pad_template_caps (pad);
+  GstVideoInfo info{};
+  const gboolean ok = gst_caps_is_subset (caps, allowed) &&
+      gst_video_info_from_caps (&info, caps) && !GST_VIDEO_INFO_IS_INTERLACED (&info) &&
+      info.width >= 2 && info.height >= 2 && !(info.width % 2 || info.height % 2);
+  gst_caps_unref (allowed);
+  return ok;
+}
 
 /* ================================================================== */
 /* Forward declarations                                                */
@@ -168,7 +186,7 @@ gst_aibox_time_mux_class_init (GstAiboxTimeMuxClass * klass)
 
   g_object_class_install_property (gobject, PROP_CAPS_MODE,
       g_param_spec_enum ("caps-mode", "CAPS Mode",
-          "strict uses the first input CAPS; canonical_raw uses group-caps",
+          "strict uses first input CAPS; canonical_raw uses group-caps; mixed_raw carries CAPS per frame",
           GST_TYPE_AIBOX_TIME_MUX_CAPS_MODE,
           GST_AIBOX_TIME_MUX_CAPS_MODE_STRICT,
           static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
@@ -453,6 +471,11 @@ gst_aibox_time_mux_chain (GstPad * pad, GstObject * parent,
     gst_buffer_unref (buffer);
     return GST_FLOW_FLUSHING;
   }
+  if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW && !ctx->caps) {
+    g_mutex_unlock (&self->lock);
+    gst_buffer_unref (buffer);
+    return GST_FLOW_NOT_NEGOTIATED;
+  }
 
   /* drop-policy = latest */
   if (ctx->latest_buffer) {
@@ -489,6 +512,13 @@ gst_aibox_time_mux_sink_event (GstPad * pad, GstObject * parent,
       (GstAiboxTimeMuxPad *) gst_pad_get_element_private (pad);
 
   gboolean ret = TRUE;
+  const gboolean mixed = self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW;
+  // Concurrent camera startups must not let SEGMENT overtake CAPS on src.
+  g_autoptr(GRecMutexLocker) headers = nullptr;
+  if (mixed && (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START ||
+                GST_EVENT_TYPE (event) == GST_EVENT_CAPS ||
+                GST_EVENT_TYPE (event) == GST_EVENT_SEGMENT))
+    headers = g_rec_mutex_locker_new (GST_PAD_GET_STREAM_LOCK (self->srcpad));
 
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_CAPS: {
@@ -499,7 +529,22 @@ gst_aibox_time_mux_sink_event (GstPad * pad, GstObject * parent,
 
       gboolean push_caps = FALSE;
       GstCaps *caps_to_push = nullptr;
-      if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW) {
+      if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW) {
+        if (!self->attach_meta || !accept_mixed_input (pad, caps)) {
+          GST_ERROR_OBJECT (self, "mixed_raw requires frame metadata and progressive NV12: %"
+                            GST_PTR_FORMAT, caps);
+          g_mutex_unlock (&self->lock);
+          gst_event_unref (event);
+          return FALSE;
+        }
+        // Only the original frame's metadata describes its geometry. Never
+        // renegotiate the shared output when another camera joins or reconnects.
+        if (!self->negotiated_caps) {
+          self->negotiated_caps = gst_caps_new_empty_simple (MIXED_CAPS);
+          caps_to_push = gst_caps_ref (self->negotiated_caps);
+          push_caps = TRUE;
+        }
+      } else if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW) {
         if (!self->group_caps || !caps_match_canonical (self, caps)) {
           GST_ERROR_OBJECT (self, "[CAPS_REJECT] pad=%s does not satisfy canonical_raw contract",
                             GST_PAD_NAME (pad));
@@ -572,6 +617,11 @@ gst_aibox_time_mux_sink_event (GstPad * pad, GstObject * parent,
     case GST_EVENT_STREAM_START: {
       /* forward only once */
       g_mutex_lock (&self->lock);
+      if (mixed) {
+        ctx->eos = FALSE;
+        gst_clear_buffer (&ctx->latest_buffer);
+        ctx->has_buffer = FALSE;
+      }
       if (!self->stream_start_sent) {
         self->stream_start_sent = TRUE;
         g_mutex_unlock (&self->lock);
@@ -644,26 +694,50 @@ gst_aibox_time_mux_sink_event (GstPad * pad, GstObject * parent,
 /* ================================================================== */
 
 static gboolean
+answer_caps_query (GstQuery *query, GstCaps *result)
+{
+  GstCaps *filter = nullptr;
+  gst_query_parse_caps (query, &filter);
+  if (filter) {
+    GstCaps *filtered = gst_caps_intersect_full (filter, result, GST_CAPS_INTERSECT_FIRST);
+    gst_caps_unref (result);
+    result = filtered;
+  }
+  gst_query_set_caps_result (query, result);
+  gst_caps_unref (result);
+  return TRUE;
+}
+
+static gboolean
 gst_aibox_time_mux_sink_query (GstPad * pad, GstObject * parent,
                                 GstQuery * query)
 {
   GstAiboxTimeMux *self = GST_AIBOX_TIME_MUX (parent);
+  const gboolean mixed = self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW;
 
   switch (GST_QUERY_TYPE (query)) {
-    case GST_QUERY_CAPS: {
-      GstCaps *result = self->group_caps ? gst_caps_ref (self->group_caps) :
-          gst_pad_get_pad_template_caps (pad);
-      gst_query_set_caps_result (query, result);
-      gst_caps_unref (result);
+    case GST_QUERY_ALLOCATION:
+      if (!mixed) break;
+      // Each decoder owns its own pool. Ask for the real plane layout.
+      gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, nullptr);
       return TRUE;
+    case GST_QUERY_CAPS: {
+      if (mixed) return answer_caps_query (query, gst_pad_get_pad_template_caps (pad));
+      return answer_caps_query (query, self->group_caps ? gst_caps_ref (self->group_caps) :
+          gst_caps_from_string (RAW_CAPS));
     }
     case GST_QUERY_ACCEPT_CAPS: {
       GstCaps *caps = nullptr;
       gst_query_parse_accept_caps (query, &caps);
-      gst_query_set_accept_caps_result (query,
-          self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW
-              ? caps_match_canonical (self, caps)
-              : gst_caps_is_subset (caps, gst_pad_get_pad_template_caps (pad)));
+      if (mixed) {
+        gst_query_set_accept_caps_result (query, self->attach_meta && accept_mixed_input (pad, caps));
+      } else if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW) {
+        gst_query_set_accept_caps_result (query, caps_match_canonical (self, caps));
+      } else {
+        GstCaps *allowed = gst_caps_from_string (RAW_CAPS);
+        gst_query_set_accept_caps_result (query, gst_caps_is_subset (caps, allowed));
+        gst_caps_unref (allowed);
+      }
       return TRUE;
     }
     default:
@@ -685,17 +759,15 @@ gst_aibox_time_mux_src_query (GstPad * pad, GstObject * parent,
       g_mutex_lock (&self->lock);
       if (self->negotiated_caps) {
         result = gst_caps_ref (self->negotiated_caps);
+      } else if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW) {
+        result = gst_caps_new_empty_simple (MIXED_CAPS);
       } else if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_CANONICAL_RAW) {
         /* Before the first CAPS event, advertise the same published contract
          * the first event will push: admission caps + framerate=0/1. */
         result = make_canonical_publish_caps (self->group_caps);
       }
       g_mutex_unlock (&self->lock);
-      if (!result)
-        result = gst_pad_get_pad_template_caps (pad);
-      gst_query_set_caps_result (query, result);
-      gst_caps_unref (result);
-      return TRUE;
+      return answer_caps_query (query, result ? result : gst_caps_from_string (RAW_CAPS));
     }
     default:
       break;
@@ -750,6 +822,15 @@ gst_aibox_time_mux_change_state (GstElement * element,
       }
 
       clear_all_latest_buffers (self);
+      if (self->caps_mode == GST_AIBOX_TIME_MUX_CAPS_MODE_MIXED_RAW) {
+        self->stream_start_sent = FALSE;
+        gst_clear_caps (&self->negotiated_caps);
+        for (guint i = 0; i < self->sinkpads->len; ++i) {
+          auto *ctx = static_cast<GstAiboxTimeMuxPad *> (g_ptr_array_index (self->sinkpads, i));
+          ctx->eos = ctx->flushing = FALSE;
+          gst_clear_caps (&ctx->caps);
+        }
+      }
       GST_INFO_OBJECT (self, "scheduler thread stopped");
       break;
     default:

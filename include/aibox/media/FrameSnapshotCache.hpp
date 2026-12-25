@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -12,12 +14,8 @@
 
 namespace aibox::media {
 
-/// 以 packed NV12 形式保存的终端帧，使告警能够拿到它触发那一刻的真实
-/// 画面。
-///
-/// 缓存刻意不持有 `GstSample*`：让 sample 存活会钉住 decoder/VPU 缓冲区，
-/// 影响多相机稳定性。拷贝只在 appsink 线程上、buffer 仍处于映射状态时
-/// 做一次。
+/// Terminal image or lease of a private render slot. Never retain a decoder
+/// buffer. Pixel materialization is performed by the alarm worker only.
 struct CachedFrame {
   std::string camera_id;
   std::string frame_id;
@@ -25,6 +23,9 @@ struct CachedFrame {
   std::vector<uint8_t> packed_nv12;
   uint32_t width = 0;
   uint32_t height = 0;
+  size_t render_bytes = 0;
+  std::function<bool(std::vector<uint8_t>&)> read_render;
+  size_t StorageBytes() const { return read_render ? render_bytes : packed_nv12.size(); }
 };
 
 struct FrameCacheConfig {
@@ -79,6 +80,14 @@ class FrameSnapshotCache {
             int64_t occurred_at_ms, int64_t max_delta_ms,
             CachedFrame& out) const;
 
+  // Enabled once per cache instance. Leases survive replacement or eviction.
+  bool SharedEnabled() const { return static_cast<bool>(pool_); }
+  bool RenderRefEnabled() const { return render_ref_; }
+  std::shared_ptr<const CachedFrame> FindShared(const std::string& camera_id,
+      const std::string& frame_id, int64_t occurred_at_ms, int64_t max_delta_ms) const;
+  // Never waits for a reader or a slot. An empty vector requests ordinary allocation.
+  std::vector<uint8_t> TakeReusablePixels(size_t bytes);
+
   void Clear();
 
   size_t Bytes() const;
@@ -88,14 +97,24 @@ class FrameSnapshotCache {
   std::string DumpCamera(const std::string& camera_id) const;
 
  private:
+  struct PixelPool;
+  struct Entry {
+    CachedFrame owned;
+    std::shared_ptr<const CachedFrame> shared;
+    const CachedFrame& Frame() const { return shared ? *shared : owned; }
+  };
+  const Entry* FindLocked(const std::string& camera_id, const std::string& frame_id,
+                          int64_t occurred_at_ms, int64_t max_delta_ms) const;
+  std::shared_ptr<PixelPool> pool_;
+  bool render_ref_ = false;
   static bool ShouldStoreLocked(const FrameCacheConfig& cfg,
-                                const std::deque<CachedFrame>& bucket,
+                                const std::deque<Entry>& bucket,
                                 int64_t timestamp_ms);
   void EvictLocked(int64_t now_ms);
 
   FrameCacheConfig cfg_;
   mutable std::mutex mu_;
-  std::unordered_map<std::string, std::deque<CachedFrame>> by_camera_;
+  std::unordered_map<std::string, std::deque<Entry>> by_camera_;
   size_t bytes_ = 0;
   std::atomic<uint64_t> dropped_{0};
 };

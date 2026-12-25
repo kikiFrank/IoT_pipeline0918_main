@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace fs = std::filesystem;
 namespace aibox::siglip {
@@ -168,7 +169,7 @@ void SiglipWorker::Run() {
     if (existing != cache.end()) {
       embedding = existing->second;
     } else {
-      try { embedding = pipeline.Infer(image.png, config_.infer_timeout_ms, progress); }
+      try { embedding = pipeline.Infer(std::move(image.rgb), config_.infer_timeout_ms, progress); }
       catch (const std::exception& error) {
         if (stop_.load()) { nats.Nak(message.get(), 1000); break; }
         std::cerr << "[SIGLIP_PIPELINE_FAULT] seq=" << delivery.stream_sequence

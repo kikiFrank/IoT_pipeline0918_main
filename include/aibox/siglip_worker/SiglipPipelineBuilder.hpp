@@ -1,5 +1,6 @@
 #pragma once
 #include "aibox/siglip_worker/EmbeddingJson.hpp"
+#include "aibox/siglip_worker/ImagePreprocess.hpp"
 #include "aibox/siglip_worker/WorkerConfig.hpp"
 #include <gst/gst.h>
 #include <functional>
@@ -35,7 +36,9 @@ class SiglipPipelineBuilder {
   ~SiglipPipelineBuilder();
   SiglipPipelineBuilder(const SiglipPipelineBuilder&) = delete;
   SiglipPipelineBuilder& operator=(const SiglipPipelineBuilder&) = delete;
-  Embedding Infer(const std::vector<std::uint8_t>& input, int timeout_ms,
+  Embedding Infer(const std::vector<std::uint8_t>& tokens, int timeout_ms,
+                  const std::function<void()>& heartbeat);
+  Embedding Infer(OwnedBuffer input, int timeout_ms,
                   const std::function<void()>& heartbeat);
   void WaitReady();
   void CheckBus();

@@ -13,6 +13,10 @@
 #include <gst/video/video-event.h>
 
 #include "aibox/media/KeyframePolicy.hpp"
+#include "aibox/media/PreviewPacer.hpp"
+#include "aibox/media/RtspSessionClock.hpp"
+#include "aibox/media/RtspHealth.hpp"
+#include <atomic>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -32,6 +36,11 @@ namespace {
 // client can never back-pressure the shared encode tee.
 constexpr guint kBranchQueueDefault = 30;
 constexpr guint kAppsinkMaxBuffers  = 8;
+
+bool PacePreview() {
+  static const bool enabled = g_strcmp0(g_getenv("AIBOX_REID_PREVIEW_PACING"), "1") == 0;
+  return enabled;
+}
 
 // Requests are per encoder; recovery state is per RTSP session.
 struct KeyframeSource {
@@ -74,10 +83,53 @@ struct KeyframeSource {
   guint sequence = 0;
 };
 
+struct SessionStats {
+  GWeakRef peer{}, media{};
+  std::atomic<guint64> submitted{0}, dropped{0}, corrupt{0}, discont{0}, skipped{0};
+  std::atomic<guint64> jumps{0}, corrections{0}, recovered{0}, rtp_frames{0};
+  std::atomic<bool> resync{false}, closing{false};
+  // Timer thread only.
+  SessionHealth health;
+  gint64 sampled = g_get_monotonic_time();
+  guint64 prev_in = 0, prev_out = 0, prev_loss = 0;
+  unsigned windows = 0;
+
+  explicit SessionStats(GstRTSPMedia* m) {
+    auto* ctx = gst_rtsp_context_get_current();
+    g_weak_ref_init(&peer, ctx ? ctx->client : nullptr);
+    g_weak_ref_init(&media, m);
+  }
+  ~SessionStats() { g_weak_ref_clear(&peer); g_weak_ref_clear(&media); }
+};
+
+using Stats = std::shared_ptr<SessionStats>;
+
+// Count RTP access-unit ends on pay0, including batched FU-A fragments.
+// Never map an entire encoded frame or count a packet as a video frame.
+GstPadProbeReturn CountRtp(GstPad*, GstPadProbeInfo* info, gpointer data) {
+  auto& stats = **static_cast<Stats*>(data);
+  auto count = [&](GstBuffer* b) {
+    guint8 byte = 0;
+    if (gst_buffer_extract(b, 1, &byte, 1) == 1 && (byte & 0x80))
+      stats.rtp_frames.fetch_add(1, std::memory_order_relaxed);
+  };
+  if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+    auto* list = GST_PAD_PROBE_INFO_BUFFER_LIST(info);
+    for (guint i = 0; i < gst_buffer_list_length(list); ++i)
+      count(gst_buffer_list_get(list, i));
+  } else {
+    count(GST_PAD_PROBE_INFO_BUFFER(info));
+  }
+  return GST_PAD_PROBE_OK;
+}
+
 struct ClientRecovery {
   std::shared_ptr<KeyframeSource> source;
+  Stats stats;
+  AccessUnitHistory history{};
+  PreviewPacer pacer{};
+  RtspSessionClock clock{};
   gint64 waiting_since = g_get_monotonic_time();
-  guint skipped = 0;
 };
 
 // The mount negotiates Annex B, access-unit aligned. Headers alone cannot
@@ -99,27 +151,68 @@ bool IsRandomAccess(GstBuffer* buffer, bool h265) {
   return found;
 }
 
-GstPadProbeReturn RecoverClient(GstPad*, GstPadProbeInfo* info, gpointer user) {
+GstPadProbeReturn RecoverClient(GstPad* pad, GstPadProbeInfo* info, gpointer user) {
   auto& client = *static_cast<ClientRecovery*>(user);
   GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-  if (!client.waiting_since && !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT))
+  auto& stats = *client.stats;
+  const bool flag = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+  const bool corrupt = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_CORRUPTED);
+  const auto observation = client.history.Observe(GST_BUFFER_OFFSET(buffer),
+      GST_BUFFER_DTS_OR_PTS(buffer), flag, corrupt);
+  if (flag) ++stats.discont;
+  if (observation.missing) stats.dropped += observation.missing;
+  if (observation.clock_jump) ++stats.jumps;
+  if (corrupt) ++stats.corrupt;
+  const bool reset = stats.resync.exchange(false);
+  const auto send = [&](bool recovered) {
+    buffer = gst_buffer_make_writable(buffer);
+    GST_PAD_PROBE_INFO_DATA(info) = buffer;
+    GST_BUFFER_OFFSET(buffer) = GST_BUFFER_OFFSET_NONE;
+    if (recovered) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+    if (PacePreview()) {
+      const auto pts = client.pacer.Next(GST_BUFFER_PTS(buffer) / GST_USECOND);
+      GST_BUFFER_PTS(buffer) = GST_BUFFER_DTS(buffer) = pts * GST_USECOND;
+      GST_BUFFER_DURATION(buffer) = GST_CLOCK_TIME_NONE;
+    } else {
+      // Sample this RTSP media's clock after dequeue, never the camera's
+      // clock or the shared CNN pipeline's running time. A waiting client
+      // may have skipped an entire GOP before its first decodable frame.
+      GstElement* src = gst_pad_get_parent_element(pad);
+      if (!src) return GST_PAD_PROBE_DROP;
+      const GstClockTime running = gst_element_get_current_running_time(src);
+      const auto pts = GST_BUFFER_PTS(buffer);
+      const auto dts = GST_BUFFER_DTS(buffer);
+      const bool has_dts = GST_CLOCK_TIME_IS_VALID(dts);
+      const auto mapped = client.clock.Map(has_dts ? dts : pts, running, recovered);
+      // Preserve the presentation offset of streams with reordering.
+      GstClockTime presentation = mapped;
+      if (has_dts && GST_CLOCK_TIME_IS_VALID(pts)) {
+        if (pts >= dts && pts - dts < GST_CLOCK_TIME_NONE - mapped)
+          presentation += pts - dts;
+        else if (pts < dts && dts - pts <= mapped)
+          presentation -= dts - pts;
+        GST_BUFFER_DTS(buffer) = mapped;
+      } else if (has_dts) {
+        GST_BUFFER_DTS(buffer) = mapped;
+      }
+      GST_BUFFER_PTS(buffer) = presentation;
+      stats.corrections.store(client.clock.corrections(), std::memory_order_relaxed);
+      gst_object_unref(src);
+    }
     return GST_PAD_PROBE_OK;
+  };
+  if (!client.waiting_since && !observation.need_idr && !reset)
+    return send(false);
   const gint64 now = g_get_monotonic_time();
   if (!client.waiting_since) client.waiting_since = now;
-  if (!IsRandomAccess(buffer, client.source->h265)) {
-    ++client.skipped;
+  if (corrupt || !IsRandomAccess(buffer, client.source->h265)) {
+    ++stats.skipped;
     client.source->Queue(KeyframePolicy::Reason::Join);
     return GST_PAD_PROBE_DROP;
   }
-  buffer = gst_buffer_make_writable(buffer);
-  GST_PAD_PROBE_INFO_DATA(info) = buffer;
-  GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
-  fprintf(stderr, "[annotated-rtsp] %s random access sent wait_ms=%" G_GINT64_FORMAT
-          " skipped=%u at_us=%" G_GINT64_FORMAT "\n", client.source->cam.c_str(),
-          (now - client.waiting_since) / 1000, client.skipped, now);
+  ++stats.recovered;
   client.waiting_since = 0;
-  client.skipped = 0;
-  return GST_PAD_PROBE_OK;
+  return send(true);
 }
 
 // Per-camera feed: one branch (tee_webrtc src pad -> queue -> appsink) plus
@@ -137,6 +230,7 @@ struct CameraFeed {
   // client for the whole stream offset (~seconds) before the first frame.
   struct LiveClient {
     GstElement* src = nullptr;  // owned ref (this entry's own reference)
+    Stats stats;
     GstClockTime base_pts = GST_CLOCK_TIME_NONE;
   };
   std::mutex mu;
@@ -194,6 +288,15 @@ void OnMediaConfigure(GstRTSPMediaFactory* /*factory*/, GstRTSPMedia* media,
   GstElement* element = gst_rtsp_media_get_element(media);  // transfer full
   if (!element) return;
   GstElement* src = gst_bin_get_by_name(GST_BIN(element), "src");  // full ref
+  auto stats = std::make_shared<SessionStats>(media);
+  GstElement* pay = gst_bin_get_by_name(GST_BIN(element), "pay0");
+  GstPad* rtp = pay ? gst_element_get_static_pad(pay, "src") : nullptr;
+  if (rtp) {
+    gst_pad_add_probe(rtp, GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST),
+                      CountRtp, new Stats(stats), [](gpointer p) { delete static_cast<Stats*>(p); });
+    gst_object_unref(rtp);
+  }
+  if (pay) gst_object_unref(pay);
   gst_object_unref(element);
   if (!src) {
     fprintf(stderr, "[annotated-rtsp] %s: media has no appsrc\n",
@@ -203,13 +306,14 @@ void OnMediaConfigure(GstRTSPMediaFactory* /*factory*/, GstRTSPMedia* media,
 
   GstPad* out = gst_element_get_static_pad(src, "src");
   gst_pad_add_probe(out, GST_PAD_PROBE_TYPE_BUFFER, RecoverClient,
-                    new ClientRecovery{feed->keyframes},
+                    new ClientRecovery{feed->keyframes, stats},
                     [](gpointer p) { delete static_cast<ClientRecovery*>(p); });
   gst_object_unref(out);
   {
     std::lock_guard<std::mutex> lk(feed->mu);
     CameraFeed::LiveClient lc;
     lc.src = src;
+    lc.stats = stats;
     feed->live_appsrcs.push_back(lc);
   }
 
@@ -237,9 +341,26 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
       const GstClockTime pts =
           GST_BUFFER_PTS_IS_VALID(buf) ? GST_BUFFER_PTS(buf)
                                        : GST_CLOCK_TIME_NONE;
+      // Never retain hardware encoder buffers in the playout reserve.
+      // Copy the compressed access unit just once for all paced viewers.
+      GstBuffer* payload = nullptr;
+      if (PacePreview() && !feed->live_appsrcs.empty()) {
+        const gsize size = gst_buffer_get_size(buf);
+        gpointer bytes = g_malloc(size);
+        if (gst_buffer_extract(buf, 0, bytes, size) == size && size) {
+          payload = gst_buffer_new_wrapped(bytes, size);
+          gst_buffer_copy_into(payload, buf, GST_BUFFER_COPY_FLAGS, 0, -1);
+          GST_BUFFER_PTS(payload) = g_get_monotonic_time() * GST_USECOND;
+        } else {
+          g_free(bytes);
+          feed->keyframes->Queue(KeyframePolicy::Reason::Join);
+        }
+      }
       for (auto& lc : feed->live_appsrcs) {
-        GstBuffer* copy = gst_buffer_make_writable(gst_buffer_ref(buf));
-        if (pts != GST_CLOCK_TIME_NONE) {
+        if (PacePreview() && !payload) break;
+        GstBuffer* copy = gst_buffer_make_writable(gst_buffer_ref(payload ? payload : buf));
+        GST_BUFFER_OFFSET(copy) = lc.stats->submitted.fetch_add(1, std::memory_order_relaxed);
+        if (!payload && pts != GST_CLOCK_TIME_NONE) {
           if (lc.base_pts == GST_CLOCK_TIME_NONE || pts < lc.base_pts) {
             // First sample for this client, or the upstream clock jumped
             // backwards (decoder/stream restart): re-base, so the unsigned
@@ -255,6 +376,7 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
         }
         pushes.emplace_back(GST_ELEMENT(gst_object_ref(lc.src)), copy);
       }
+      if (payload) gst_buffer_unref(payload);
     }
     for (auto& p : pushes) {
       // push_buffer() takes ownership of the buffer ref, success or not.
@@ -266,6 +388,84 @@ GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user) {
   }
   gst_sample_unref(sample);
   return GST_FLOW_OK;
+}
+
+// Run teardown on a GStreamer worker, never on a source/push thread or
+// under feed.mu. Only a dedicated, still-playing peer may be disconnected.
+// The downstream RTSP client (MediaMTX) owns re-DESCRIBE/SETUP/PLAY.
+void DisconnectPeer(GstElement*, gpointer user) {
+  auto& st = **static_cast<Stats*>(user);
+  auto* peer = static_cast<GstRTSPClient*>(g_weak_ref_get(&st.peer));
+  auto* media = static_cast<GstRTSPMedia*>(g_weak_ref_get(&st.media));
+  bool dedicated = false;
+  if (peer && media) {
+    auto* sessions = gst_rtsp_client_session_filter(peer, nullptr, nullptr);
+    if (sessions && !sessions->next) {
+      auto* mounts = gst_rtsp_session_filter(GST_RTSP_SESSION(sessions->data), nullptr, nullptr);
+      if (mounts && !mounts->next) {
+        auto* m = GST_RTSP_SESSION_MEDIA(mounts->data);
+        dedicated = gst_rtsp_session_media_get_media(m) == media &&
+                    gst_rtsp_session_media_get_rtsp_state(m) == GST_RTSP_STATE_PLAYING;
+      }
+      g_list_free_full(mounts, g_object_unref);
+    }
+    g_list_free_full(sessions, g_object_unref);
+  }
+  if (dedicated) gst_rtsp_client_close(peer);
+  else st.closing = false;
+  fprintf(stderr, "[rtsp-watch] client=%p action=%s\n", static_cast<void*>(&st),
+          dedicated ? "closed" : "skip-shared-or-inactive");
+  if (media) g_object_unref(media);
+  if (peer) g_object_unref(peer);
+}
+
+void SampleClients(CameraFeed& feed, gint64 now) {
+  std::vector<CameraFeed::LiveClient> active;
+  {
+    std::lock_guard<std::mutex> guard(feed.mu);
+    active = feed.live_appsrcs;
+    for (auto& c : active) gst_object_ref(c.src);
+  }
+  for (auto& c : active) {
+    auto& st = *c.stats;
+    const auto elapsed = (now - st.sampled) / 1e6;
+    if (elapsed >= 1.95) {
+      auto depth = gst_app_src_get_current_level_buffers(GST_APP_SRC(c.src));
+      auto in = st.submitted.load(), out = st.rtp_frames.load();
+      auto lost = st.dropped.load() + st.skipped.load() + st.corrupt.load();
+      double in_fps = (in - st.prev_in) / elapsed;
+      double out_fps = (out - st.prev_out) / elapsed;
+      bool trouble = lost != st.prev_loss || depth >= 4 || out == st.prev_out;
+      st.prev_in = in;
+      st.prev_out = out;
+      st.prev_loss = lost;
+      st.sampled = now;
+      using Action = SessionHealth::Action;
+      // Exclude RTSP negotiation and keyframe acquisition at join.
+      auto action = st.windows++ == 0 ? Action::None :
+          st.health.Update(in_fps, out_fps, trouble);
+      if (action == Action::Resync) {
+        st.resync = true;
+        feed.keyframes->Queue(KeyframePolicy::Reason::Join);
+      }
+      if (action == Action::Disconnect && !st.closing.exchange(true)) {
+        gst_element_call_async(c.src, DisconnectPeer, new Stats(c.stats),
+            [](gpointer p) { delete static_cast<Stats*>(p); });
+      }
+      if (st.windows == 1 || st.windows % 5 == 0 || st.health.bad || action != Action::None) {
+        fprintf(stderr, "[rtsp-watch] %s client=%p action=%s input_fps=%.2f rtsp_output_fps=%.2f"
+                " appsrc_queue_depth=%" G_GUINT64_FORMAT " appsrc_dropped_frames=%" G_GUINT64_FORMAT
+                " discont_count=%" G_GUINT64_FORMAT " keyframe_recovery_count=%" G_GUINT64_FORMAT
+                " pts_jump_count=%" G_GUINT64_FORMAT " clock_corrections=%" G_GUINT64_FORMAT
+                " skipped=%" G_GUINT64_FORMAT " corrupted=%" G_GUINT64_FORMAT
+                " rtp_frames=%" G_GUINT64_FORMAT "\n", feed.cam.c_str(), static_cast<void*>(&st),
+                action == Action::Resync ? "resync" : action == Action::Disconnect ? "disconnect" : "observe",
+                in_fps, out_fps, depth, st.dropped.load(), st.discont.load(), st.recovered.load(),
+                st.jumps.load(), st.corrections.load(), st.skipped.load(), st.corrupt.load(), out);
+      }
+    }
+    gst_object_unref(c.src);
+  }
 }
 
 GstRTSPFilterResult CloseClientCb(GstRTSPServer* /*server*/,
@@ -288,6 +488,7 @@ struct AnnotatedRtspServer::Impl {
   std::unordered_map<std::string, std::unique_ptr<CameraFeed>> feeds;
 
   int feedback_fd = -1;
+  gint64 last_sample = 0;
   guint timer = 0;
 
   // Same main context as the RTSP server. Never block a streaming pad on I/O.
@@ -309,6 +510,9 @@ struct AnnotatedRtspServer::Impl {
   }
 
   void Tick() {
+    const auto now = g_get_monotonic_time();
+    const bool sample = now - last_sample >= 2 * G_USEC_PER_SEC;
+    if (sample) last_sample = now;
     for (int i = 0; feedback_fd >= 0 && i < 64; ++i) {
       char packet[128];
       const auto n = recv(feedback_fd, packet, sizeof(packet), MSG_TRUNC);
@@ -327,6 +531,7 @@ struct AnnotatedRtspServer::Impl {
         reading = !feed.live_appsrcs.empty();
       }
       feed.keyframes->Tick(reading);
+      if (sample && reading) SampleClients(feed, now);
     }
   }
 };
@@ -451,9 +656,10 @@ pipeline::Status AnnotatedRtspServer::Start(GstElement* pipeline,
     // pipeline pulls from our fan-out appsrc; H.264/H.265 byte-stream AU in,
     // RTP/H.264 or RTP/H.265 out on pay0.
     GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
-    const std::string launch = std::string("( appsrc name=src is-live=true format=time caps=") +
+    const std::string launch = std::string("( appsrc name=src is-live=true block=false format=time caps=") +
         profile->caps_name + ",stream-format=byte-stream,alignment=au " +
-        "max-buffers=8 max-bytes=4194304 max-time=0 leaky-type=downstream ! " + profile->parse +
+        (PacePreview() ? "max-buffers=32 max-bytes=4194304 max-time=0 leaky-type=downstream ! clocksync sync-to-first=true ! "
+                       : "max-buffers=8 max-bytes=4194304 max-time=0 leaky-type=downstream ! ") + profile->parse +
         " config-interval=-1 ! " + profile->rtp_pay + " name=pay0 pt=96 )";
     gst_rtsp_media_factory_set_launch(factory, launch.c_str());
     gst_rtsp_media_factory_set_shared(factory, FALSE);

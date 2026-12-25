@@ -1,5 +1,6 @@
 #include "aibox/pipeline/AppSinkCallbacks.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -19,6 +20,43 @@
 #include "../../plugins/aiboxframemeta_common/gstaiboxframemeta.h"
 
 namespace aibox::pipeline {
+
+// Cumulative across terminal threads. Measure only mapping, allocation and
+// packing, excluding the cache lock, eviction and any later JPEG work.
+static void RecordSnapshotCopy(gint64 start_us, bool ok, gsize size, bool reused,
+                               bool render, bool fallback) {
+  const gint64 now = g_get_monotonic_time();
+  static std::atomic<gint64> next_report{now + 10 * G_USEC_PER_SEC};
+  static std::atomic<guint64> copies{0}, bytes{0}, copy_us{0}, failures{0}, hits{0};
+  static std::atomic<guint64> refs{0}, ref_bytes{0}, ref_us{0}, fallbacks{0};
+  constexpr auto relaxed = std::memory_order_relaxed;
+  if (fallback) fallbacks.fetch_add(1, relaxed);
+  if (render) {
+    refs.fetch_add(1, relaxed);
+    ref_bytes.fetch_add(size, relaxed);
+    ref_us.fetch_add(now - start_us, relaxed);
+  } else if (ok) {
+    if (reused) hits.fetch_add(1, relaxed);
+    copies.fetch_add(1, relaxed);
+    bytes.fetch_add(size, relaxed);
+    copy_us.fetch_add(now - start_us, relaxed);
+  } else {
+    failures.fetch_add(1, relaxed);
+  }
+  auto due = next_report.load(relaxed);
+  if (now >= due && next_report.compare_exchange_strong(
+                        due, now + 10 * G_USEC_PER_SEC, relaxed)) {
+    fprintf(stderr, "[COPY_STATS] stage=snapshot_cache mono_us=%" G_GINT64_FORMAT
+            " copies=%" G_GUINT64_FORMAT " bytes=%" G_GUINT64_FORMAT
+            " copy_us=%" G_GUINT64_FORMAT " failures=%" G_GUINT64_FORMAT
+            " reused=%" G_GUINT64_FORMAT " render_refs=%" G_GUINT64_FORMAT
+            " render_bytes=%" G_GUINT64_FORMAT " ref_us=%" G_GUINT64_FORMAT
+            " fallback=%" G_GUINT64_FORMAT "\n",
+            now, copies.load(relaxed), bytes.load(relaxed), copy_us.load(relaxed),
+            failures.load(relaxed), hits.load(relaxed), refs.load(relaxed),
+            ref_bytes.load(relaxed), ref_us.load(relaxed), fallbacks.load(relaxed));
+  }
+}
 
 // ===================================================================
 // Find and extract fields from GstAiboxFrameMeta using GstMeta API.
@@ -257,17 +295,32 @@ GstFlowReturn OnTerminalSampleToAggregator(GstAppSink* sink, gpointer user_data)
     return GST_FLOW_ERROR;
   }
 
-  // 每个终端帧都会被短暂保留，无论它是否产生了
-  // 检测：状态类告警（占位退出、状态恢复）没有检测框，
-  // 但同样需要它所依据的那一帧。拷贝在此处完成，
-  // 此时 buffer 仍处于映射状态；本线程不做任何编码。
+  // Status alarms also need frames without detections. Only marked private
+  // render surfaces may defer their NV12 read until the alarm worker needs it.
   if (auto* cache = aibox::media::FrameSnapshotCache::GetProcessInstance()) {
     const std::string frame_id = std::to_string(res.frame_id);
     if (cache->ShouldAccept(res.camera_id, frame_id,
                             static_cast<int64_t>(res.capture_timestamp_ms))) {
       aibox::media::CachedFrame cached;
-      if (aibox::media::AnomalySnapshotService::CopySampleToPackedNv12(
-              sample, cached.packed_nv12, cached.width, cached.height)) {
+      static const bool stats = g_strcmp0(g_getenv("AIBOX_COPY_STATS"), "1") == 0;
+      static const bool requested = g_strcmp0(g_getenv("AIBOX_SNAPSHOT_RENDER_REF"), "1") == 0;
+      const gint64 start_us = stats || requested ? g_get_monotonic_time() : 0;
+      const bool render = cache->RenderRefEnabled() &&
+          aibox::media::AnomalySnapshotService::TryLeaseRender(buf, caps, cached);
+      bool ok = render;
+      bool reused = false;
+      if (!render) {
+        if (cache->SharedEnabled()) {
+          const auto luma = static_cast<size_t>(res.frame_width) * res.frame_height;
+          cached.packed_nv12 = cache->TakeReusablePixels(luma + luma / 2);
+        }
+        reused = !cached.packed_nv12.empty();
+        ok = aibox::media::AnomalySnapshotService::CopySampleToPackedNv12(
+            sample, cached.packed_nv12, cached.width, cached.height);
+      }
+      if (stats || requested)
+        RecordSnapshotCopy(start_us, ok, cached.StorageBytes(), reused, render, requested && !render);
+      if (ok) {
         cached.camera_id = res.camera_id;
         cached.frame_id = frame_id;
         cached.timestamp_ms = static_cast<int64_t>(res.capture_timestamp_ms);
@@ -276,7 +329,11 @@ GstFlowReturn OnTerminalSampleToAggregator(GstAppSink* sink, gpointer user_data)
     }
   }
 
-  if (auto* svc = aibox::media::AnomalySnapshotService::GetProcessInstance()) {
+  // With the alarm snapshot subscriber, detections are not independent media
+  // requests. Publishing every candidate starves the same media_ready consumer
+  // that binds the actual alarm. Keep the frame cache above and alarm RPC live.
+  static const bool proactive = g_strcmp0(g_getenv("AIBOX_ALARM_ONLY_SNAPSHOTS"), "1") != 0;
+  if (auto* svc = aibox::media::AnomalySnapshotService::GetProcessInstance(); proactive && svc) {
     const int64_t now_mono_ms =
         static_cast<int64_t>(g_get_monotonic_time() / 1000);
     svc->TryEnqueueFromFrame(res.camera_id,

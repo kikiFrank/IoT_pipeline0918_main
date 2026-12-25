@@ -113,6 +113,16 @@ private:
     std::vector<uint16_t> scrfd_u16_copy_;
     std::vector<float> arcface_cpu_copy_;
 
+    // Each processor belongs to a single inference worker.
+    bool direct_input_ = false;
+    bool shared_input_ = false;
+    unsigned verify_shared_frames_ = 0;
+    bool copy_stats_ = false;
+    struct CopyWindow {
+        unsigned frames = 0, faces = 0, verified = 0;
+        uint64_t dma_bytes = 0, dma_us = 0, qnn_bytes = 0, qnn_us = 0;
+    } copies_;
+
 };
 
 }  // namespace face_infer

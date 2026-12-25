@@ -5,6 +5,8 @@
 #include "mem_management/dma_sync_guard.hpp"
 
 #include <cstdio>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <stdexcept>
@@ -80,10 +82,31 @@ bool FaceProcessor::Init(const FaceProcessorConfig& config) {
         fprintf(stderr, "[FaceProcessor] ArcFace disabled (no model path)\n");
     }
 
-    if (native_u16)
-        scrfd_u16_copy_.resize(FacePreprocess::kScrfdOutputElements);
-    else
+    const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "1") == 0;
+    };
+    shared_input_ = enabled("AIBOX_SCRFD_MEMHANDLE");
+    direct_input_ = native_u16 && !shared_input_ && enabled("AIBOX_SCRFD_DIRECT_INPUT");
+    verify_shared_frames_ = shared_input_ && enabled("AIBOX_SCRFD_VERIFY_MEMHANDLE") ? 3 : 0;
+    if (shared_input_ && (!native_u16 || !scrfd_qnn_.RegisterSharedInput(
+            gpu_.ScrfdOutFd(), FacePreprocess::kScrfdOutputElements * sizeof(uint16_t)))) {
+        fprintf(stderr, "[FaceProcessor] Requested SCRFD MEMHANDLE unavailable\n");
+        arcface_.Destroy();
+        scrfd_qnn_.Destroy();
+        gpu_.Destroy();
+        return false;
+    }
+    copy_stats_ = native_u16 && enabled("AIBOX_COPY_STATS");
+    copies_ = {};
+    if (direct_input_ || copy_stats_ || shared_input_) {
+        fprintf(stderr, "[FaceProcessor] worker=%p SCRFD direct_input=%d copy_stats=%d memhandle=%d\n",
+                static_cast<void*>(this), direct_input_, copy_stats_, shared_input_);
+    }
+    if (!native_u16)
         scrfd_cpu_copy_.resize(FacePreprocess::kScrfdOutputElements);
+    else if (!direct_input_ && !shared_input_)
+        scrfd_u16_copy_.resize(FacePreprocess::kScrfdOutputElements);
     if (arcface_enabled_)
         arcface_cpu_copy_.resize(FacePreprocess::kArcfaceOutputFloats);
 
@@ -145,18 +168,54 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
     // CPU-consume GPU output under DMA sync, then drop the lock before HTP.
     const size_t input_bytes =
         FacePreprocess::kScrfdOutputElements * (native_u16 ? sizeof(uint16_t) : sizeof(float));
-    void* snapshot = native_u16 ? static_cast<void*>(scrfd_u16_copy_.data())
-                               : static_cast<void*>(scrfd_cpu_copy_.data());
-    {
+    const bool verify = shared_input_ ? verify_shared_frames_ > 0 : copy_stats_ && copies_.frames == 0;
+    QnnInferencer::CopyStats copy;
+    uint64_t dma_us = 0;
+    // RunScrfd has finished the OpenCL queue. This worker alone owns the
+    // output FD and reuses it only after synchronous graphExecute returns.
+    if (shared_input_ && !scrfd_qnn_.ExecuteSharedInput(gpu_.ScrfdOutFd()))
+        throw std::runtime_error("SCRFD MEMHANDLE execution failed");
+    if (!shared_input_ || verify) {
+        // Test-only replay occurs AFTER the shared execution, so a CPU map or
+        // cache flush cannot mask an OpenCL-to-HTP coherence issue.
+        std::vector<std::vector<float>> reference;
+        if (shared_input_) {
+            for (const auto i : scrfd_outputs_) {
+                const float* data = scrfd_qnn_.GetOutputData(i);
+                if (!data) throw std::runtime_error("SCRFD MEMHANDLE missing output");
+                reference.emplace_back(data, data + scrfd_qnn_.GetOutputTensorSize(i));
+            }
+        }
+        void* snapshot = native_u16 ? static_cast<void*>(scrfd_u16_copy_.data())
+                                   : static_cast<void*>(scrfd_cpu_copy_.data());
+        if (direct_input_ || shared_input_) {
+            snapshot = scrfd_qnn_.NativeU16Input(input_bytes);
+            if (!snapshot) throw std::runtime_error("Invalid SCRFD U16 client buffer");
+        }
+        using Clock = std::chrono::steady_clock;
+        const auto start = copy_stats_ ? Clock::now() : Clock::time_point{};
         if (stage_cb_) stage_cb_(face_async::FaceStage::DMA_SYNC, true);
-        DmaSyncGuard scrfd_cpu(gpu_.ScrfdOutFd());
-        std::memcpy(snapshot, scrfd_input, input_bytes);
+        {
+            DmaSyncGuard scrfd_cpu(gpu_.ScrfdOutFd());
+            std::memcpy(snapshot, scrfd_input, input_bytes);
+            if (verify && std::memcmp(snapshot, scrfd_input, input_bytes) != 0)
+                throw std::runtime_error("SCRFD DMA input verification failed");
+        }
         if (stage_cb_) stage_cb_(face_async::FaceStage::DMA_SYNC, false);
-    }
-
-    // ② QNN SCRFD 推理
-    if (!scrfd_qnn_.Execute(snapshot, input_bytes)) {
-        throw std::runtime_error("SCRFD QNN execution failed");
+        if (copy_stats_) dma_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - start).count();
+        if (!scrfd_qnn_.Execute(snapshot, input_bytes, copy_stats_ ? &copy : nullptr))
+            throw std::runtime_error("SCRFD QNN execution failed");
+        if (shared_input_) {
+            for (size_t i = 0; i < reference.size(); ++i) {
+                const auto* raw = scrfd_qnn_.GetOutputData(scrfd_outputs_[i]);
+                if (!raw || std::memcmp(reference[i].data(), raw, reference[i].size() * sizeof(float)))
+                    throw std::runtime_error("SCRFD MEMHANDLE vs RAW output mismatch");
+            }
+            --verify_shared_frames_;
+            fprintf(stderr, "[SCRFD_VERIFY] worker=%p memhandle=1 identical=9 remaining=%u\n",
+                    static_cast<void*>(this), verify_shared_frames_);
+        }
     }
 
     // ③ 收集 9 个输出 tensor 指针
@@ -180,6 +239,25 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
                             det_buf.data(), max_dets);
     if (stage_cb_) stage_cb_(face_async::FaceStage::SCRFD_DECODE, false);
 
+    if (copy_stats_) {
+        if (!shared_input_ || verify) copies_.dma_bytes += input_bytes;
+        copies_.dma_us += dma_us;
+        copies_.qnn_bytes += copy.bytes;
+        copies_.qnn_us += copy.us;
+        copies_.faces += n_det;
+        copies_.verified += verify;
+        if (++copies_.frames == 256) {
+            fprintf(stderr, "[SCRFD_COPY] worker=%p direct=%d frames=%u dma_bytes=%llu "
+                    "qnn_copy_bytes=%llu dma_us=%llu qnn_copy_us=%llu faces=%u verify=%u memhandle=%d\n",
+                    static_cast<void*>(this), direct_input_, copies_.frames,
+                    static_cast<unsigned long long>(copies_.dma_bytes),
+                    static_cast<unsigned long long>(copies_.qnn_bytes),
+                    static_cast<unsigned long long>(copies_.dma_us),
+                    static_cast<unsigned long long>(copies_.qnn_us),
+                    copies_.faces, copies_.verified, shared_input_);
+            copies_ = {};
+        }
+    }
     dets.assign(det_buf.begin(), det_buf.begin() + n_det);
     return dets;
 }

@@ -169,6 +169,95 @@ void ReplacementRespectsGlobalBudget() {
   CHECK(out.packed_nv12.size() == 200);
 }
 
+void SharedLeaseSurvivesReplacementAndClear() {
+  auto cfg = BaseConfig();
+  aibox::media::FrameSnapshotCache cache(cfg);
+  const auto now = NowMs();
+  auto original = MakeFrame("cam", "a", now);
+  auto* address = original.packed_nv12.data();
+  CHECK(cache.Put(std::move(original)));
+  auto exact = cache.FindShared("cam", "a", 0, 0);
+  if (!cache.SharedEnabled()) {
+    CHECK(!exact);
+    cache.Clear();
+    CHECK(cache.TakeReusablePixels(100).empty());
+    return;
+  }
+  CHECK(exact);
+  if (!exact) return;
+  CHECK(exact->packed_nv12.data() == address);
+  CHECK(cache.FindShared("cam", "other", now + 20, 50) == exact);
+  CHECK(!cache.FindShared("cam", "other", now + 55, 50));
+  auto different = MakeFrame("cam", "a", now + 20, 200);
+  different.packed_nv12.front() = 0x99;
+  CHECK(cache.Put(std::move(different)));
+  CHECK(cache.Bytes() == 200);
+  CHECK(cache.TakeReusablePixels(100).empty());
+  CHECK(exact->packed_nv12.front() == 0x42);
+  cache.Clear();
+  CHECK(cache.Frames() == 0 && cache.Bytes() == 0);
+  CHECK(cache.TakeReusablePixels(200).size() == 200);
+  CHECK(cache.TakeReusablePixels(100).empty());
+  exact.reset();
+  auto returned = cache.TakeReusablePixels(100);
+  CHECK(returned.size() == 100 && returned.data() == address);
+}
+
+void DeferredRenderBudgetAndLifetime() {
+  auto cfg = BaseConfig();
+  cfg.max_total_bytes = 250;
+  aibox::media::FrameSnapshotCache cache(cfg);
+  int calls = 0;
+  const auto now = NowMs();
+  auto render = MakeFrame("cam", "render", now, 0);
+  render.render_bytes = 180;
+  render.read_render = [&](std::vector<uint8_t>& pixels) {
+    ++calls;
+    pixels.assign(150, 75);
+    return true;
+  };
+  cfg.max_frames_per_camera = 17;
+  aibox::media::FrameSnapshotCache unsupported(cfg);
+  CHECK(!unsupported.RenderRefEnabled());
+  CHECK(!unsupported.Put(render));
+  if (!cache.RenderRefEnabled()) {
+    CHECK(!cache.Put(render));
+    return;
+  }
+  CHECK(cache.Put(std::move(render)));
+  CHECK(cache.Bytes() == 180 && calls == 0);
+  auto lease = cache.FindShared("cam", "missing", now + 1, 10);
+  CHECK(lease && lease->read_render && calls == 0);
+  aibox::media::CachedFrame value;
+  CHECK(cache.Find("cam", "render", 0, 0, value));
+  CHECK(calls == 1 && value.packed_nv12.size() == 150 && !value.read_render);
+  CHECK(cache.Put(MakeFrame("cam", "b", now + 50, 100)));
+  CHECK(cache.Bytes() == 100 && cache.Frames() == 1);
+  CHECK(!cache.FindShared("cam", "render", 0, 0));
+  CHECK(lease && lease->read_render(value.packed_nv12) && calls == 2);
+}
+
+void SharedReserveIsBounded() {
+  auto cfg = BaseConfig();
+  aibox::media::FrameSnapshotCache cache(cfg);
+  if (!cache.SharedEnabled()) return;
+  CHECK(cache.TakeReusablePixels(100).empty());
+  for (int i = 0; i < 8; ++i)
+    CHECK(cache.Put(MakeFrame("cam", std::to_string(i), NowMs())));
+  cache.Clear();
+  for (int i = 0; i < 4; ++i) CHECK(cache.TakeReusablePixels(100).size() == 100);
+  CHECK(cache.TakeReusablePixels(100).empty());
+
+  // A lease must not need a live cache to return its storage.
+  std::shared_ptr<const aibox::media::CachedFrame> late;
+  {
+    aibox::media::FrameSnapshotCache cache2(cfg);
+    CHECK(cache2.Put(MakeFrame("cam", "a", NowMs())));
+    late = cache2.FindShared("cam", "a", 0, 0);
+  }
+  CHECK(late && late->packed_nv12.size() == 100);
+}
+
 }  // namespace
 
 int main() {
@@ -180,6 +269,9 @@ int main() {
   FindExactAndNearest();
   CapacityDropIsCounted();
   ReplacementRespectsGlobalBudget();
+  SharedLeaseSurvivesReplacementAndClear();
+  SharedReserveIsBounded();
+  DeferredRenderBudgetAndLifetime();
 
   if (failures != 0) {
     std::cerr << failures << " frame-cache check(s) failed" << std::endl;

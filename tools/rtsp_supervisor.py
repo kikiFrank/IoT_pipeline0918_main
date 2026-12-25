@@ -284,12 +284,19 @@ def worker_settings(config):
     return {**{name: embedding_config(config, name) for name in EMBEDDING_DEFAULTS},
             "tracking": tracking_environment(config), "light": section_enabled(config, "light"),
             "face_draw": config["cnn"]["settings"].get("face", {}).get("draw", "mask_white"),
+            "face_save_crops": config["cnn"]["settings"].get("face", {}).get("save_crops", "0"),
             "siglip2": section_enabled(config, "siglip2")}
 
 
 def validate(config, allow_empty=False):
     profiles = config["cnn"]["profiles"]
     cnn = config["cnn"]
+    mux = cnn["settings"].get("timemux", {})
+    group_size = str(mux.get("max_group_size", 4))
+    if not re.fullmatch(r"[0-9]+", group_size) or not 1 <= int(group_size) <= 16:
+        raise ValueError("timemux max_group_size must be an integer between 1 and 16")
+    if mux.get("caps_mode") == "mixed_raw" and str(mux.get("attach_meta", 1)) not in ("1", "true", "yes"):
+        raise ValueError("mixed_raw requires timemux attach_meta=1 for per-camera routing")
     if "htp_device_id" in config["siglip2"] and str(config["siglip2"]["htp_device_id"]) not in ("0", "1"):
         raise ValueError("SigLIP2 htp_device_id must be 0 or 1")
     if embedding_config(config, "adaface") and "face" not in cnn:
@@ -298,6 +305,8 @@ def validate(config, allow_empty=False):
     tracking_environment(config)
     if "face" in cnn:
         face = cnn["settings"]["face"]
+        if str(face.get("save_crops", "0")) not in ("0", "1"):
+            raise ValueError("face save_crops must be 0 or 1")
         model = cnn["face"]["model"]
         if (face["model_id"] != model["model_id"] or model["element"] != "qtifaceinfer"
                 or str(cnn["settings"]["global"]["batch"]) != "1"
@@ -332,9 +341,10 @@ def validate(config, allow_empty=False):
             continue
         if "cnn" in camera:
             settings = config["cnn"]["settings"]
-            if (settings["timemux"].get("caps_mode") != "canonical_raw"
+            if (settings["timemux"].get("caps_mode") not in ("canonical_raw", "mixed_raw")
+                    or not settings["timemux"].get("group_caps")
                     or str(settings["global"]["batch"]) != "1"):
-                raise ValueError(f"CNN to SigLIP2 requires canonical raw TimeMux for {camera_id}")
+                raise ValueError(f"CNN to SigLIP2 requires fixed scene group_caps and batch=1 for {camera_id}")
         names = camera["scenes"]
         if not names or len(names) != len(set(names)):
             raise ValueError(f"Missing or repeated scene for {camera_id}")
@@ -1162,6 +1172,7 @@ def prepare_run(config, verification=0, foreground=False):
                                      "disabled_file": disabled_file, "foreground": foreground,
                                      "input_versions": versions})
     environment = {**os.environ, "AIBOX_DETECTION_NATS_URL": runtime["nats_url"],
+                   "AIBOX_ALARM_ONLY_SNAPSHOTS": os.getenv("AIBOX_ALARM_ONLY_SNAPSHOTS", "1"),
                    "GST_ML_MODULES_DIR": str(ROOT / runtime["ml_modules_dir"]),
                    "GST_REGISTRY": str(run / "gst-registry.bin")}
     if disabled_file:

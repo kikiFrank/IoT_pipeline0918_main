@@ -249,6 +249,14 @@ add_yolox1121_module(ml-postprocess-yolox-ppe-gesture1121 AIBOX_YOLOX_PPE_GESTUR
 add_yolox1121_module(ml-postprocess-yolox-ppe-head1210 AIBOX_YOLOX_PPE_HEAD1210)
 add_yolox1121_module(ml-postprocess-yolox-light1121 AIBOX_YOLOX_LIGHT1121)
 
+set(YOLOX_S_TRACKER_MOT17_MODULE ml-postprocess-yolox-s-tracker-mot17)
+add_library(${YOLOX_S_TRACKER_MOT17_MODULE} SHARED
+  modules/object-detection/ml-postprocess-yolox-s-tracker-mot17.cc)
+target_include_directories(${YOLOX_S_TRACKER_MOT17_MODULE} PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/modules)
+install(TARGETS ${YOLOX_S_TRACKER_MOT17_MODULE}
+  LIBRARY DESTINATION ${GST_ML_MODULES_DIR_LOCAL})
+
 add_library(${YOLO26_MODULE} SHARED
   modules/object-detection/ml-postprocess-yolo26.cc
 )

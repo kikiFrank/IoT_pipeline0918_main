@@ -13,6 +13,11 @@ pkg_check_modules(UUID      REQUIRED uuid)
 find_package(Threads REQUIRED)
 option(BUILD_TESTING "Build development tests" OFF)
 include(CTest)
+if(BUILD_TESTING)
+    add_executable(mot17_input_test tests/unit/mot17_input_test.cpp)
+    target_include_directories(mot17_input_test PRIVATE include)
+    add_test(NAME mot17_input_test COMMAND mot17_input_test)
+endif()
 
 # --- NATS / detection.frame / annotated RTSP data plane ---
 
@@ -44,6 +49,7 @@ set(MAIN_SOURCES
     src/pipeline/GstElementHelper.cpp
     src/pipeline/GstLinkHelper.cpp
     src/pipeline/GstPipelineBuilder.cpp
+    src/pipeline/MixedPreprocess.cpp
     src/pipeline/RtspReconnect.cpp
     src/pipeline/GstDotDumper.cpp
     src/pipeline/AppSinkCallbacks.cpp
@@ -76,11 +82,12 @@ target_include_directories(aibox_frame_cache PUBLIC
 target_link_libraries(aibox_frame_cache PUBLIC Threads::Threads)
 
 add_executable(aibox_stream_pipeline_demo ${MAIN_SOURCES})
+target_sources(aibox_stream_pipeline_demo PRIVATE src/pipeline/QnnHtpPerformance.cpp)
 
 find_library(AIBOX_QTI_UTILS_LIBRARY NAMES gstqtiutilsbase libgstqtiutilsbase.so.1)
 if(AIBOX_QTI_UTILS_LIBRARY)
-    add_subdirectory(plugins/ppe_tracking)
-    add_dependencies(aibox_stream_pipeline_demo aibox_qtiobjtracker)
+    add_subdirectory(plugins/aiboxppetracker)
+    add_dependencies(aibox_stream_pipeline_demo aibox_ppetracker)
 endif()
 
 find_package(OpenCV REQUIRED COMPONENTS core imgproc)
@@ -96,6 +103,8 @@ find_path(QCOM_OPENCL_INCLUDE_DIR CL/cl_ext_qcom.h HINTS ${OpenCL_INCLUDE_DIRS})
 if(OpenCL_FOUND AND QCOM_OPENCL_INCLUDE_DIR)
     add_subdirectory(plugins/faceblur)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_property(SOURCE src/pipeline/PpeGlesInput.cpp APPEND PROPERTY COMPILE_DEFINITIONS AIBOX_RENDER_CL=1)
+        target_link_libraries(aibox_stream_pipeline_demo OpenCL::OpenCL)
         add_subdirectory(plugins/osnet)
         target_compile_definitions(aibox_stream_pipeline_demo PRIVATE AIBOX_OSNET_PRODUCER=1)
         target_link_libraries(aibox_stream_pipeline_demo aibox_osnet_producer)
@@ -145,10 +154,10 @@ target_link_libraries(aibox_stream_pipeline_demo ${JSONGLIB_LIBRARIES} PkgConfig
 pkg_check_modules(JPEG REQUIRED libjpeg)
 target_include_directories(aibox_stream_pipeline_demo PRIVATE ${JPEG_INCLUDE_DIRS})
 target_link_libraries(aibox_stream_pipeline_demo ${JPEG_LIBRARIES})
-pkg_check_modules(PNG REQUIRED libpng)
 find_package(OpenSSL REQUIRED)
 add_library(aibox_track_samples STATIC
     src/reid/BodyIdentityManager.cpp
+    src/reid/ActorGallery.cpp
     src/reid/GroundAssociation.cpp
     src/reid/BodyQuality.cpp
     src/media/TrackSampleWriter.cpp)
@@ -166,10 +175,10 @@ add_library(aibox_siglip_core STATIC
 target_include_directories(aibox_siglip_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${JSONGLIB_INCLUDE_DIRS}
-    ${JPEG_INCLUDE_DIRS}
-    ${PNG_INCLUDE_DIRS})
+    ${JPEG_INCLUDE_DIRS})
 target_link_libraries(aibox_siglip_core PUBLIC
-    ${JSONGLIB_LIBRARIES} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} OpenSSL::Crypto)
+    ${JSONGLIB_LIBRARIES} ${JPEG_LIBRARIES} OpenSSL::Crypto
+    PkgConfig::OVERLAY_ALLOCATORS ${GST_VIDEO_LIBRARIES})
 add_executable(aibox_siglip_worker
     src/siglip_worker/main.cpp
     src/siglip_worker/SiglipWorker.cpp
@@ -185,6 +194,11 @@ target_link_libraries(aibox_siglip_worker PRIVATE
 
 # The AdaFace worker reuses the cached-context loader without linking GStreamer.
 find_path(AIBOX_QNN_INCLUDE_DIR NAMES QnnInterface.h PATHS /usr/include /usr/include/QNN)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
+   EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpDevice.h")
+    target_compile_definitions(aibox_stream_pipeline_demo PRIVATE AIBOX_HAVE_QNN_HTP_PERFORMANCE=1)
+    target_include_directories(aibox_stream_pipeline_demo PRIVATE ${AIBOX_QNN_INCLUDE_DIR})
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AIBOX_QNN_INCLUDE_DIR AND
    EXISTS "${AIBOX_QNN_INCLUDE_DIR}/HTP/QnnHtpMem.h")
     foreach(worker IN ITEMS aibox_adaface_worker aibox_osnet_worker)
@@ -229,8 +243,11 @@ if(QTI_SOURCE_ROOT)
 endif()
 if(BUILD_TESTING)
     target_compile_definitions(aibox_siglip_worker PRIVATE SIGLIP_TEST_HOOKS=1)
-    add_executable(siglip_preprocess_probe tests/siglip_worker/prepare_image_probe.cpp)
-    target_link_libraries(siglip_preprocess_probe PRIVATE aibox_siglip_core)
+    pkg_check_modules(SIGLIP_CHECK REQUIRED IMPORTED_TARGET gstreamer-check-1.0)
+    add_executable(siglip_preprocess_probe tests/siglip_worker/prepare_image_probe.cpp
+        src/siglip_worker/SiglipPipelineBuilder.cpp src/pipeline/GstElementHelper.cpp)
+    target_link_libraries(siglip_preprocess_probe PRIVATE aibox_siglip_core
+        PkgConfig::SIGLIP_CHECK ${GST_APP_LIBRARIES} Threads::Threads)
     add_executable(siglip_isolated_harness tests/siglip_worker/nats_worker_test_harness.cpp)
     target_include_directories(siglip_isolated_harness PRIVATE ${NATS_INCLUDE_DIRS})
     target_link_libraries(siglip_isolated_harness PRIVATE aibox_siglip_core ${NATS_LIBRARIES})
@@ -278,6 +295,13 @@ if(BUILD_TESTING)
         set_tests_properties(${target} PROPERTIES TIMEOUT 20)
     endforeach()
     add_test(NAME track_manager_test COMMAND track_manager_test)
+    foreach(kind face body)
+        add_executable(actor_${kind}_test tests/face_reid/20261220_actor_slots/${kind}_test.cpp)
+        target_link_libraries(actor_${kind}_test PRIVATE aibox_track_samples)
+        add_test(NAME actor_${kind}_test COMMAND actor_${kind}_test)
+    endforeach()
+    add_test(NAME actor_replay_test COMMAND track_manager_test --actors)
+    set_tests_properties(actor_replay_test PROPERTIES TIMEOUT 20)
     add_test(NAME track_replay_test COMMAND track_manager_test --replay)
     add_test(NAME track_uplink_16dec_test COMMAND track_manager_test --uplink)
     set_tests_properties(track_manager_test track_replay_test track_uplink_16dec_test PROPERTIES TIMEOUT 20)
@@ -309,6 +333,9 @@ if(BUILD_TESTING)
     add_executable(keyframe_policy_test tests/unit/keyframe_policy_test.cpp)
     target_include_directories(keyframe_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME keyframe_policy_test COMMAND keyframe_policy_test)
+    add_executable(preview_pacer_test tests/face_reid/20261220_actor_slots/preview_pacer_test.cpp)
+    target_include_directories(preview_pacer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME preview_pacer_test COMMAND preview_pacer_test)
 
     add_executable(disabled_cameras_test tests/unit/disabled_cameras_test.cpp)
     target_include_directories(disabled_cameras_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -338,7 +365,11 @@ if(BUILD_TESTING)
     target_compile_definitions(ppe_head_postprocess_test PRIVATE AIBOX_YOLOX_PPE_HEAD1210=1)
     add_executable(light_postprocess_test tests/postprocess/light_postprocess_test.cpp)
     target_compile_definitions(light_postprocess_test PRIVATE AIBOX_YOLOX_LIGHT1121=1)
-    foreach(test_target ppe_gesture_postprocess_test ppe_head_postprocess_test light_postprocess_test)
+    add_executable(yolox_s_tracker_mot17_postprocess_test
+        tests/postprocess/yolox_s_tracker_mot17_postprocess_test.cpp
+        plugins/mlpostprocess_roi/modules/object-detection/ml-postprocess-yolox-s-tracker-mot17.cc)
+    foreach(test_target ppe_gesture_postprocess_test ppe_head_postprocess_test light_postprocess_test
+            yolox_s_tracker_mot17_postprocess_test)
         target_include_directories(${test_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/plugins/mlpostprocess_roi/modules)
     endforeach()
@@ -348,6 +379,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/ppe_head1210.txt)
     add_test(NAME light_postprocess_test COMMAND light_postprocess_test
         ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/light1121/labels/classes.json)
+    add_test(NAME yolox_s_tracker_mot17_postprocess_test COMMAND yolox_s_tracker_mot17_postprocess_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/config_snapshots/unified_rtsp/labels/human.txt)
 endif()
 
 # --- install ---

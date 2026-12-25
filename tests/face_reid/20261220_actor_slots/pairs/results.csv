@@ -1,0 +1,13 @@
+mode,history,stored,queries,correct,wrong,unresolved,missed
+multi,32,38,32,32,0,0,
+multi,3,38,32,32,0,0,
+multi,2,38,32,32,0,0,
+multi,1,38,32,21,0,11,4>7b 4>7w 4>8w 6>7b 6>7w 6>8w 8>4w 8>7b 8>7w 9>7b 9>7w
+manual_pair,32,16,32,31,0,1,8>7w
+manual_pair,3,16,32,31,0,1,8>7w
+manual_pair,2,16,32,31,0,1,8>7w
+manual_pair,1,16,32,16,0,16,4>7b 4>7w 4>8w 6>4w 6>7b 6>7w 6>8b 6>8w 8>4w 8>6b 8>6w 8>7b 8>7w 9>6b 9>7b 9>7w
+dynamic_pair,32,16,32,29,0,3,4>7w 6>7b 8>7w
+dynamic_pair,3,16,32,29,0,3,4>7w 6>7b 8>7w
+dynamic_pair,2,16,32,29,0,3,4>7w 6>7b 8>7w
+dynamic_pair,1,16,32,18,0,14,4>7b 4>7w 4>8w 6>7b 6>7w 6>8b 6>8w 8>4w 8>6b 8>6w 8>7b 8>7w 9>7b 9>7w

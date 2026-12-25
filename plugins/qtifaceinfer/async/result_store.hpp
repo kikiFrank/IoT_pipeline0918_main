@@ -44,7 +44,7 @@ class ResultStore {
   bool publish_if_current(const std::string& cam,
                           std::shared_ptr<const FaceResultEntry> entry,
                           std::int64_t ttl_us) {
-    if (!entry) return false;
+    if (!entry || !entry->current()) return false;
     std::lock_guard<std::mutex> lk(mtx_);
     if (entry->caps_gen != epoch_caps_gen_ ||
         entry->stream_gen != epoch_stream_gen_) {
@@ -71,7 +71,7 @@ class ResultStore {
     auto it = entries_.find(cam);
     if (it == entries_.end() || !it->second) return nullptr;
     const auto& e = it->second;
-    if (e->caps_gen != epoch_caps_gen_ || e->stream_gen != epoch_stream_gen_) {
+    if (!e->current() || e->caps_gen != epoch_caps_gen_ || e->stream_gen != epoch_stream_gen_) {
       return nullptr;
     }
     const std::int64_t age = now_us_() - e->sample_mono_us;

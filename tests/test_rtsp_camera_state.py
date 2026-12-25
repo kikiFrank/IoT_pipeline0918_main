@@ -16,24 +16,70 @@ from sync_cameras_to_unified_rtsp import plan_updates
 
 
 class CameraStateTest(unittest.TestCase):
-    def test_unified_camera_sync_keeps_all_twelve_on_ppe_and_four_scenes(self):
+    def scene_snapshot(self):
+        # The optional shared-frame scene worker needs a canonical group size.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name) / "snapshot"
+        shutil.copytree(ROOT / "config_snapshots/unified_rtsp", folder,
+                        ignore=shutil.ignore_patterns("disabled-cameras.txt", ".streams-sync.lock", ".pipeline-config-version"))
+        entry = folder / "pipeline_unified_rtsp.txt"
+        text = entry.read_text(encoding="utf-8").replace("caps_mode=mixed_raw", "caps_mode=canonical_raw")
+        before, after = text.split("[siglip2]")
+        entry.write_text(before + "[siglip2]" + after.replace("enabled=0", "enabled=1", 1),
+                         encoding="utf-8")
+        return entry
+
+    def test_unified_camera_sync_keeps_all_twelve_on_ppe_and_three_scene_cameras(self):
         entry = ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt"
         config = load_split_config(entry)
         cameras = [{"camera_id": key, "name": key, "rtsp_url": row["source"], "enabled": True}
                    for key, row in config["cameras"].items()]
-        scene_cameras = [key for key, row in config["cameras"].items() if row.get("scenes")]
+        scene_cameras = [key for key, row in config["slot_profiles"].items() if row.get("scenes")]
+        self.assertEqual(sorted(scene_cameras), ["cam-004", "cam-008", "cam-011"])
         for mapping in (None, {key: key for key in config["cameras"]}):
             with self.subTest(mapping=mapping):
                 _, groups, changes = plan_updates(entry, config, cameras, {}, mapping)
                 self.assertEqual(sorted(groups["scene"]), sorted(scene_cameras))
-                self.assertEqual(len(groups["ppe"]), 8)
-                self.assertEqual(groups["light"], [])
+                self.assertEqual(len(groups["ppe"]), 9)
+                self.assertNotIn("light", groups)
+                self.assertNotIn("human", groups)
                 for camera in cameras:
                     record = changes[Path("streams") / f"{camera['camera_id']}.txt"]
                     self.assertIn("algorithm=ppe_gesture1121", record)
                     self.assertIn(f"rtsp_url={camera['rtsp_url']}", record)
 
-    def test_unified_txt_renders_twelve_cnn_cameras_and_fixed_htp_devices(self):
+    def test_scene_export_requires_fixed_contract_in_both_modes(self):
+        from rtsp_supervisor import validate
+        for mode in ("mixed_raw", "canonical_raw"):
+            config = load_split_config(ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt")
+            mux = config["cnn"]["settings"]["timemux"]
+            mux["caps_mode"] = mode
+            validate(config)
+            mux.pop("group_caps")
+            with self.assertRaisesRegex(ValueError, "group_caps"):
+                validate(config)
+
+    def test_mixed_snapshot_retains_native_decode_caps(self):
+        config = load_split_config(ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt")
+        config["cnn"]["settings"]["timemux"].update(caps_mode="mixed_raw", max_group_size="12")
+        config["cnn"]["settings"]["timemux"].pop("group_caps", None)
+        config["siglip2"] = {"enabled": "0", "scenes": {}}
+        for row in config["cameras"].values():
+            row.pop("scenes", None)
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
+            run = Path(path)
+            render(config, run)
+            native = run / "config"
+            mux = read_sections(native / "pipeline.txt")["timemux"]
+            self.assertEqual(mux["caps_mode"], "mixed_raw")
+            self.assertEqual(mux["max_group_size"], "12")
+            self.assertNotIn("group_caps", mux)
+            for cam in config["cameras"]:
+                stream = read_sections(native / f"{cam}.txt")
+                self.assertEqual(stream["decode"]["output_caps"], "video/x-raw,format=NV12")
+
+    def test_unified_txt_renders_twelve_cnn_cameras_with_group_htp_assignment(self):
         import json
 
         entry = ROOT / "config_snapshots/unified_rtsp/pipeline_unified_rtsp.txt"
@@ -48,32 +94,28 @@ class CameraStateTest(unittest.TestCase):
             self.assertEqual(snapshot["face"]["draw"], "blur")
             self.assertEqual(snapshot["timemux"]["max_group_size"], "6")
             self.assertEqual(len(workers["cnn"]["expected"]), 12)
-            self.assertEqual([worker["name"] for worker in specs], ["cnn", "siglip2", "osnet"])
-            self.assertEqual(workers["osnet"]["argv"][-2:], ["--device", "1"])
-            self.assertEqual(workers["cnn"]["adaface_inline"]["AIBOX_ADAFACE_INLINE_DEVICE"], "1")
+            self.assertEqual(snapshot["timemux"]["caps_mode"], "mixed_raw")
+            for slot in ("004", "008", "011"):
+                scene = json.loads((native / f"cam-{slot}.json").read_text(encoding="utf-8"))
+                self.assertEqual(scene["frame_caps"], snapshot["timemux"]["group_caps"])
+                self.assertIn("frame_socket", scene)
+            self.assertEqual(snapshot["face"]["save_crops"], "0")
+            self.assertEqual([worker["name"] for worker in specs], ["cnn", "siglip2"])
+            self.assertNotIn("adaface_inline", workers["cnn"])
+            self.assertNotIn("AIBOX_LOCAL_SAMPLE_OUTPUT", workers["cnn"]["tracking"])
             for camera_id in workers["cnn"]["expected"]:
                 stream = read_sections(native / f"{camera_id}.txt")
                 self.assertEqual(stream["inference"]["algorithm"], "ppe_gesture1121")
                 self.assertEqual(config["slot_profiles"][camera_id]["cnn"], "ppe")
-            for name in ("ppe", "light"):
-                self.assertEqual(read_sections(native / f"{name}-model.txt")["model"]["htp_device_id"], "0")
+            self.assertFalse((native / "human-model.txt").exists())
+            for name, htp in (("ppe", "1"), ("light", "0")):
+                self.assertEqual(read_sections(native / f"{name}-model.txt")["model"]["htp_device_id"], htp)
             cnn_args = workers["cnn"]["argv"]
             self.assertNotIn("--siglip2-scenes", cnn_args)
-            scene_worker = workers["siglip2"]
-            self.assertEqual(Path(scene_worker["argv"][0]).name, "aibox_siglip_scene")
-            self.assertEqual(len(scene_worker["expected"]), 5)
-            scenes = json.loads(Path(scene_worker["argv"][1]).read_text(encoding="utf-8"))
-            self.assertEqual(len(scenes["camera_configs"]), 4)
-            for name in scenes["camera_configs"]:
-                camera = json.loads((native / name).read_text(encoding="utf-8"))
-                self.assertEqual(camera["htp_device_id"], 1)
-                socket = (native / camera["frame_socket"]).resolve()
-                self.assertEqual(socket, run / f"{camera['camera_id']}.shm")
-                self.assertIn(str(socket), cnn_args)
             model = read_sections(native / "face-model.txt")["model"]
             self.assertIn("face-model.txt", snapshot["models"]["include"])
             self.assertEqual(model["model_id"], snapshot["face"]["model_id"])
-            self.assertEqual(model["htp_device_id"], "1")
+            self.assertNotIn("htp_device_id", model)
             exe_dir = (ROOT / config["runtime"]["cnn_binary"]).parent
             face_config = (exe_dir / model["config_path"]).resolve()
             face = json.loads(face_config.read_text(encoding="utf-8"))
@@ -82,6 +124,30 @@ class CameraStateTest(unittest.TestCase):
             model_path = (exe_dir / model["model_path"]).resolve()
             self.assertEqual(model_path, (face_config.parent / face["scrfd_model"]).resolve())
             self.assertTrue(model_path.is_file())
+
+    def test_optional_siglip2_uses_canonical_frames(self):
+        import json
+
+        config = load_split_config(self.scene_snapshot())
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as path:
+            run = Path(path)
+            workers = {w["name"]: w for w in render(config, run)}
+            native = run / "config"
+            cnn_args = workers["cnn"]["argv"]
+            self.assertNotIn("--siglip2-scenes", cnn_args)
+            scene_worker = workers["siglip2"]
+            self.assertEqual(Path(scene_worker["argv"][0]).name, "aibox_siglip_scene")
+            self.assertCountEqual(scene_worker["expected"], [
+                "cam-004/aisle_cart_obstruction", "cam-004/aisle_box_obstruction",
+                "cam-008/workstation_organization", "cam-011/material_obstruction"])
+            scenes = json.loads(Path(scene_worker["argv"][1]).read_text(encoding="utf-8"))
+            self.assertEqual(len(scenes["camera_configs"]), 3)
+            for name in scenes["camera_configs"]:
+                camera = json.loads((native / name).read_text(encoding="utf-8"))
+                self.assertEqual(camera["htp_device_id"], 1)
+                socket = (native / camera["frame_socket"]).resolve()
+                self.assertEqual(socket, run / f"{camera['camera_id']}.shm")
+                self.assertIn(str(socket), cnn_args)
 
     def test_file_uses_exact_ids_and_is_read_on_each_update(self):
         with tempfile.TemporaryDirectory() as path:
@@ -107,31 +173,26 @@ class CameraStateTest(unittest.TestCase):
             self.assertEqual(worker.missing(20), ["cam-001"])
 
     def test_startup_reserves_assigned_disabled_input_and_omits_empty_slot(self):
-        with tempfile.TemporaryDirectory() as path:
-            directory = Path(path) / "snapshot"
-            shutil.copytree(
-                ROOT / "config_snapshots" / "unified_rtsp", directory,
-                ignore=shutil.ignore_patterns("disabled-cameras.txt", ".streams-sync.lock"),
-            )
-            entry = directory / "pipeline_unified_rtsp.txt"
-            baseline = load_split_config(entry)
-            for camera in ("cam-004", "cam-006"):
-                stream = directory / "streams" / f"{camera}.txt"
-                lines = stream.read_text(encoding="utf-8").splitlines()
-                lines = [
-                    "enabled=0" if line.startswith("enabled=") else
-                    "rtsp_url=" if camera == "cam-006" and line.startswith("rtsp_url=") else line
-                    for line in lines
-                ]
-                stream.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            (directory / "disabled-cameras.txt").write_text("cam-004\ncam-006\n", encoding="ascii")
-            config = load_split_config(entry)
+        entry = self.scene_snapshot()
+        directory = entry.parent
+        baseline = load_split_config(entry)
+        for camera in ("cam-004", "cam-006"):
+            stream = directory / "streams" / f"{camera}.txt"
+            lines = stream.read_text(encoding="utf-8").splitlines()
+            lines = [
+                "enabled=0" if line.startswith("enabled=") else
+                "rtsp_url=" if camera == "cam-006" and line.startswith("rtsp_url=") else line
+                for line in lines
+            ]
+            stream.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (directory / "disabled-cameras.txt").write_text("cam-004\ncam-006\n", encoding="ascii")
+        config = load_split_config(entry)
 
-            self.assertNotIn("cam-004", config["cameras"])
-            runtime = runtime_config(config)["cameras"]
-            self.assertEqual(list(runtime), [key for key in baseline["cameras"] if key != "cam-006"])
-            for binding in ("cnn", "scenes"):
-                self.assertEqual(runtime["cam-004"][binding], baseline["cameras"]["cam-004"][binding])
+        self.assertNotIn("cam-004", config["cameras"])
+        runtime = runtime_config(config)["cameras"]
+        self.assertEqual(list(runtime), [key for key in baseline["cameras"] if key != "cam-006"])
+        for binding in ("cnn", "scenes"):
+            self.assertEqual(runtime["cam-004"][binding], baseline["cameras"]["cam-004"][binding])
 
     def test_service_readiness_ignores_missing_scene_frames(self):
         worker = Worker.__new__(Worker)
@@ -157,23 +218,19 @@ class CameraStateTest(unittest.TestCase):
         self.assertNotEqual(worker_inputs(config), worker_inputs(updated))
 
     def test_uncommitted_snapshot_waits_and_fixed_rules_cover_empty_registry(self):
-        with tempfile.TemporaryDirectory() as path:
-            directory = Path(path) / "snapshot"
-            shutil.copytree(
-                ROOT / "config_snapshots" / "unified_rtsp", directory,
-                ignore=shutil.ignore_patterns(".pipeline-config-version", ".streams-sync.lock"),
-            )
-            entry = directory / "pipeline_unified_rtsp.txt"
-            self.assertIsNone(load_committed_config(entry))
-            (directory / ".streams-sync.lock").touch()
-            (directory / "disabled-cameras.txt").write_text("cam-004\n", encoding="ascii")
-            (directory / ".pipeline-config-version").write_text("version-1\n", encoding="ascii")
-            version, config = load_committed_config(entry)
-            self.assertEqual(version, "version-1")
-            self.assertEqual(config["committed_disabled"], {"cam-004"})
-            full = rule_fragment({**config, "cameras": {}}, all_slots=True)
-            self.assertEqual(full.count("camera_id"), 5)
-            self.assertIn('camera_id = "cam-008"', full)
+        entry = self.scene_snapshot()
+        directory = entry.parent
+        self.assertIsNone(load_committed_config(entry))
+        (directory / ".streams-sync.lock").touch()
+        (directory / "disabled-cameras.txt").write_text("cam-004\n", encoding="ascii")
+        (directory / ".pipeline-config-version").write_text("version-1\n", encoding="ascii")
+        version, config = load_committed_config(entry)
+        self.assertEqual(version, "version-1")
+        self.assertEqual(config["committed_disabled"], {"cam-004"})
+        full = rule_fragment({**config, "cameras": {}}, all_slots=True)
+        self.assertEqual(full.count("camera_id"), 4)
+        self.assertNotIn('camera_id = "cam-007"', full)
+        self.assertIn('camera_id = "cam-008"', full)
 
 
     def test_changed_input_stays_disabled_until_reload(self):

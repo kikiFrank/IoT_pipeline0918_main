@@ -316,6 +316,7 @@ struct SnapshotConfig {
     std::string model_id;
     std::string attach     = "pre_overlay";
     std::string draw       = "mask_white";
+    bool        save_crops = false;
   } face;
 };
 

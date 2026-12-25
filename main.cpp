@@ -20,6 +20,7 @@
 #include "aibox/pipeline/PipelineStructureDumper.hpp"
 #include "aibox/pipeline/GstPipelineBuilder.hpp"
 #include "aibox/pipeline/GstDotDumper.hpp"
+#include "aibox/pipeline/QnnHtpPerformance.hpp"
 #include "aibox/pipeline/AppSinkCallbacks.hpp"
 #include "aibox/aggregator/ResultAggregator.hpp"
 #include "aibox/runtime/DisabledCameras.hpp"
@@ -677,7 +678,7 @@ int main(int argc, char** argv) {
   build_opts.scene_frame_sockets = args.scene_frame_sockets;
   build_opts.enable_rtsp_reconnect = args.rtsp_reconnect;
   const std::string media_dir = ResolveMediaDir(args.media_dir);
-  if (plan.face_plan.enabled && !args.build_only && !aibox::pipeline::TracksEnabled()) {
+  if (plan.face_plan.enabled && config.face.save_crops && !args.build_only) {
     auto crop_writer = std::make_shared<aibox::media::FaceCropWriter>(media_dir);
     if (crop_writer->IsReady()) build_opts.face_crop_writer = std::move(crop_writer);
   }
@@ -854,8 +855,9 @@ int main(int argc, char** argv) {
         snapshot_encoder, thumbnail_encoder, media_writer, media_transport);
     snapshot_service.SetFrameOverlay(
         [&snapshot_zones](const std::string& camera_id, std::vector<uint8_t>& packed_nv12,
-                          uint32_t width, uint32_t height) {
-          snapshot_zones.Draw(camera_id, packed_nv12, width, height);
+                          uint32_t width, uint32_t height,
+                          const std::vector<uint8_t>* source) {
+          snapshot_zones.Draw(camera_id, packed_nv12, width, height, source);
         });
     aibox::media::AnomalySnapshotService::SetProcessInstance(&snapshot_service);
 
@@ -920,9 +922,10 @@ int main(int argc, char** argv) {
     loop_ctx.pipeline = build_result.value.pipeline;
     loop_ctx.registry = &build_result.value.registry;
     loop_ctx.aggregator = &g_aggregator;
+    aibox::pipeline::QnnHtpPerformance qnn_htp_performance;
     {
       const GstStateChangeReturn pscr =
-          gst_element_set_state(build_result.value.pipeline, GST_STATE_PLAYING);
+          qnn_htp_performance.StartPipeline(build_result.value.pipeline);
       std::cout << "[INFO] set_state(PLAYING) ret=" << static_cast<int>(pscr)
                 << std::endl;
       bool ready = (pscr == GST_STATE_CHANGE_SUCCESS);

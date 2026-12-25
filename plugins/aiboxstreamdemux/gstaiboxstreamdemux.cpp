@@ -36,7 +36,11 @@ static GstStaticPadTemplate demux_sink_template =
     GST_STATIC_PAD_TEMPLATE ("sink",
                              GST_PAD_SINK,
                              GST_PAD_ALWAYS,
-                             GST_STATIC_CAPS ("video/x-raw, format = (string) NV12"));
+                             GST_STATIC_CAPS ("video/x-raw, format = (string) NV12; text/x-raw,format=utf8"));
+
+static GstStaticPadTemplate result_template =
+    GST_STATIC_PAD_TEMPLATE ("result_%u", GST_PAD_SRC, GST_PAD_SOMETIMES,
+                             GST_STATIC_CAPS ("text/x-raw,format=utf8"));
 
 static GstStaticPadTemplate demux_src_template =
     GST_STATIC_PAD_TEMPLATE ("src_%u",
@@ -102,6 +106,7 @@ gst_aibox_stream_demux_class_init (GstAiboxStreamDemuxClass * klass)
   gst_element_class_add_pad_template (element,
       gst_static_pad_template_get (&demux_src_template));
 
+  gst_element_class_add_pad_template (element, gst_static_pad_template_get (&result_template));
   gst_element_class_set_static_metadata (element,
       "AIBox Stream Demux",
       "Generic/Video/Demuxer",
@@ -423,7 +428,18 @@ src_loop (gpointer user_data)
     item->data.buffer = nullptr;
     if (item->source_caps) gst_caps_unref (item->source_caps);
     g_free (item);
-    GstFlowReturn ret = gst_pad_push (target, buf);
+    GstFlowReturn ret = GST_FLOW_OK;
+    if (sp->text) {
+      auto *raw = static_cast<GstBuffer *> (gst_mini_object_steal_qdata (
+          GST_MINI_OBJECT (buf), g_quark_from_static_string ("aibox-paired-frame")));
+      ret = gst_pad_push (sp->text, buf);
+      buf = raw;
+    }
+    if (ret == GST_FLOW_OK) ret = gst_pad_push (target, buf);
+    else gst_buffer_unref (buf);
+    if (sp->text && ret < GST_FLOW_EOS)
+      GST_ELEMENT_ERROR (self, STREAM, FAILED, ("paired output failed on %s", sp->camera_id),
+                         ("%s", gst_flow_get_name (ret)));
     if (ret != GST_FLOW_OK && ret != GST_FLOW_EOS && ret != GST_FLOW_FLUSHING &&
         !self->silent) {
       GST_WARNING_OBJECT (self, "gst_pad_push on camera=%s returned %s",
@@ -434,6 +450,7 @@ src_loop (gpointer user_data)
     GstEvent *ev = item->data.event;
     item->data.event = nullptr;
     g_free (item);
+    if (sp->text) gst_pad_push_event (sp->text, gst_event_ref (ev));
     gst_pad_push_event (target, ev);
   }
 
@@ -496,6 +513,7 @@ src_stop_task (GstAiboxStreamDemuxSrcPad * sp)
    * FLUSH_START makes peer chain return; set_active(FALSE) marks pad flushing.
    * Never take task_lock here — GstTask holds it while src_loop runs. */
   if (sp->pad) {
+    if (sp->text) gst_pad_push_event (sp->text, gst_event_new_flush_start ());
     gst_pad_push_event (sp->pad, gst_event_new_flush_start ());
     gst_pad_set_active (sp->pad, FALSE);
     g_mutex_lock (&sp->qlock);
@@ -575,6 +593,12 @@ gst_aibox_stream_demux_request_new_pad (GstElement * element,
 
   gst_pad_set_element_private (pad, sp);
   gst_element_add_pad (element, pad);
+  if (g_object_get_data (G_OBJECT (element), "aibox-paired")) {
+    gchar *key = g_strdup_printf ("result_%u", idx);
+    sp->text = gst_pad_new_from_static_template (&result_template, key);
+    g_free (key);
+    gst_element_add_pad (element, sp->text);
+  }
   g_ptr_array_add (self->srcpads, sp);
 
   GST_INFO_OBJECT (self,
@@ -602,6 +626,7 @@ gst_aibox_stream_demux_release_pad (GstElement * element, GstPad * pad)
     g_mutex_unlock (&self->lock);
 
     src_stop_task (sp);
+    if (sp->text) gst_element_remove_pad (element, sp->text);
     if (sp->task) {
       gst_object_unref (sp->task);
       sp->task = nullptr;
@@ -667,6 +692,8 @@ gst_aibox_stream_demux_change_state (GstElement * element,
 static GstCaps *
 make_output_caps (GstAiboxStreamDemux * self, const GstCaps * source_caps)
 {
+  if (g_object_get_data (G_OBJECT (self), "aibox-paired"))
+    return source_caps ? gst_caps_ref (const_cast<GstCaps *> (source_caps)) : nullptr;
   GstCaps *output = nullptr;
   g_mutex_lock (&self->lock);
   if (self->negotiated_caps)
@@ -696,6 +723,16 @@ push_initial_events (GstAiboxStreamDemux * self, GstAiboxStreamDemuxSrcPad * sp,
                      GstCaps * caps)
 {
   if (sp->sticky_sent) return TRUE;
+  if (sp->text) {
+    GstCaps *text = gst_caps_from_string ("text/x-raw,format=utf8");
+    GstSegment seg;
+    gst_segment_init (&seg, GST_FORMAT_TIME);
+    gboolean ok = gst_pad_push_event (sp->text, gst_event_new_stream_start (GST_PAD_NAME (sp->text))) &&
+        gst_pad_push_event (sp->text, gst_event_new_caps (text)) &&
+        gst_pad_push_event (sp->text, self->segment_ev ? gst_event_ref (self->segment_ev) : gst_event_new_segment (&seg));
+    gst_caps_unref (text);
+    if (!ok) return FALSE;
+  }
 
   {
     gchar *stream_id = g_strdup_printf ("aiboxstreamdemux/%s",
@@ -705,7 +742,7 @@ push_initial_events (GstAiboxStreamDemux * self, GstAiboxStreamDemuxSrcPad * sp,
     if (!gst_pad_push_event (sp->pad, ev)) return FALSE;
   }
 
-  if (!caps || !gst_pad_push_event (sp->pad, gst_event_new_caps (gst_caps_ref (caps))))
+  if (!caps || !gst_pad_push_event (sp->pad, gst_event_new_caps (caps)))
     return FALSE;
 
   if (self->segment_ev) {
@@ -731,7 +768,7 @@ push_caps_if_changed (GstAiboxStreamDemux * self,
   (void) self;
   if (!caps) return FALSE;
   if (sp->current_caps && gst_caps_is_equal (sp->current_caps, caps)) return TRUE;
-  if (!gst_pad_push_event (sp->pad, gst_event_new_caps (gst_caps_ref (caps))))
+  if (!gst_pad_push_event (sp->pad, gst_event_new_caps (caps)))
     return FALSE;
   if (sp->current_caps) gst_caps_unref (sp->current_caps);
   sp->current_caps = gst_caps_ref (caps);
@@ -752,7 +789,17 @@ gst_aibox_stream_demux_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   gchar  *camera_id  = NULL;
   guint64 frame_id   = 0;
   GstCaps *source_caps = nullptr;
-  gboolean has_meta  = read_aibox_frame_meta (buf, &slot_dummy, &camera_id,
+  // Enqueue/drop the result and its retained video as a single unit.
+  GstBuffer *video = buf;
+  if (g_object_get_data (G_OBJECT (self), "aibox-paired")) {
+    video = static_cast<GstBuffer *> (gst_mini_object_get_qdata (
+        GST_MINI_OBJECT (buf), g_quark_from_static_string ("aibox-paired-frame")));
+    if (!video || GST_BUFFER_PTS (video) != GST_BUFFER_PTS (buf)) {
+      gst_buffer_unref (buf);
+      return GST_FLOW_ERROR;
+    }
+  }
+  gboolean has_meta  = read_aibox_frame_meta (video, &slot_dummy, &camera_id,
                                                &frame_id, &source_caps);
 
   if (!has_meta || !camera_id || camera_id[0] == '\0') {
@@ -900,6 +947,7 @@ gst_aibox_stream_demux_sink_event (GstPad * pad, GstObject * parent, GstEvent * 
           src_pause_task (sp);
           GstPad *p = GST_PAD (gst_object_ref (sp->pad));
           g_mutex_unlock (&self->lock);
+          if (sp->text) gst_pad_push_event (sp->text, gst_event_ref (event));
           gst_pad_push_event (p, gst_event_ref (event));
           gst_object_unref (p);
           g_mutex_lock (&self->lock);
@@ -924,6 +972,7 @@ gst_aibox_stream_demux_sink_event (GstPad * pad, GstObject * parent, GstEvent * 
           src_start_task (sp);
           GstPad *p = GST_PAD (gst_object_ref (sp->pad));
           g_mutex_unlock (&self->lock);
+          if (sp->text) gst_pad_push_event (sp->text, gst_event_ref (event));
           gst_pad_push_event (p, gst_event_ref (event));
           gst_object_unref (p);
           g_mutex_lock (&self->lock);
@@ -1001,7 +1050,7 @@ gst_aibox_stream_demux_src_query (GstPad * pad, GstObject * parent, GstQuery * q
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CAPS: {
       GstCaps *caps = nullptr;
-      if (self->negotiated_caps)
+      if (self->negotiated_caps && !g_object_get_data (G_OBJECT (self), "aibox-paired"))
         caps = gst_caps_copy (self->negotiated_caps);
       else
         caps = gst_pad_get_pad_template_caps (pad);

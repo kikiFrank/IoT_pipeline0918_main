@@ -3,6 +3,8 @@
 #include "aibox/pipeline/GstElementHelper.hpp"
 #include <gst/app/gstappsrc.h>
 #include <gst/app/gstappsink.h>
+#include <gst/allocators/gstdmabuf.h>
+#include <gst/video/video.h>
 #ifdef AIBOX_SIGLIP_QTI_METADATA
 #include <gst/ml/gstmlmeta.h>
 #include <gst/ml/ml-info.h>
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace aibox::siglip {
 namespace {
@@ -151,7 +154,11 @@ SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config)
       input = gst_ml_info_to_caps(&info);
     }
 #endif
-    if (!input) input = gst_caps_from_string("image/png");
+    if (!input) {
+      input = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB",
+          "width", G_TYPE_INT, kImageSide, "height", G_TYPE_INT, kImageSide,
+          "framerate", GST_TYPE_FRACTION, 1, 1, nullptr);
+    }
     g_object_set(source_, "caps", input, "is-live", TRUE, "format", GST_FORMAT_TIME,
                  "block", FALSE, "do-timestamp", FALSE, nullptr);
     gst_caps_unref(input);
@@ -189,20 +196,12 @@ SiglipPipelineBuilder::SiglipPipelineBuilder(const WorkerConfig& config)
     if (text_encoder) {
       input_linked = gst_element_link_many(source_, queue, qnn, nullptr);
     } else {
-      auto* png = Make(pipeline_, "pngdec", "siglip_pngdec");
-      auto* convert = Make(pipeline_, "videoconvert", "siglip_rgb");
-      auto* rgb = Make(pipeline_, "capsfilter", "siglip_rgb_caps");
-      auto* dma = Make(pipeline_, "qtivtransform", "siglip_dma");
-      auto* dma_rgb = Make(pipeline_, "capsfilter", "siglip_dma_rgb_caps");
       auto* tensor = Make(pipeline_, "qtimlvconverter", "siglip_tensor");
-      SetCaps(rgb, "video/x-raw,format=RGB");
-      SetCaps(dma_rgb, "video/x-raw,format=RGB");
       if (!aibox::pipeline::SetEnumPropertyByNick(tensor, "engine", "gles", &error) ||
           !aibox::pipeline::SetEnumPropertyByNick(tensor, "image-disposition", "stretch", &error) ||
           !aibox::pipeline::SetEnumPropertyByNick(tensor, "subpixel-layout", "regular", &error))
         throw std::runtime_error("converter property: " + error);
-      input_linked = gst_element_link_many(source_, queue, png, convert, rgb, dma,
-                                            dma_rgb, tensor, qnn, nullptr);
+      input_linked = gst_element_link_many(source_, queue, tensor, qnn, nullptr);
     }
     if (!input_linked || !gst_element_link_many(qnn, post, text, sink_, nullptr))
       throw std::runtime_error("SigLIP pipeline link failed");
@@ -219,23 +218,38 @@ SiglipPipelineBuilder::~SiglipPipelineBuilder() {
 }
 void SiglipPipelineBuilder::CheckBus() { CheckPipelineBus(bus_); }
 
-Embedding SiglipPipelineBuilder::Infer(const std::vector<std::uint8_t>& input, int timeout_ms,
+Embedding SiglipPipelineBuilder::Infer(const std::vector<std::uint8_t>& tokens, int timeout_ms,
                                       const std::function<void()>& heartbeat) {
-  if (stopped_ || input.empty()) throw std::runtime_error("SigLIP pipeline unavailable");
+  if (config_.postprocess_module != "siglip2-text" || tokens.size() != 64 * sizeof(std::int32_t))
+    throw std::runtime_error("invalid text encoder input");
+  OwnedBuffer input(gst_buffer_new_allocate(nullptr, tokens.size(), nullptr));
+  if (!input || gst_buffer_fill(input.get(), 0, tokens.data(), tokens.size()) != tokens.size())
+    throw std::runtime_error("cannot allocate text input");
+  return Infer(std::move(input), timeout_ms, heartbeat);
+}
+
+Embedding SiglipPipelineBuilder::Infer(OwnedBuffer input, int timeout_ms,
+                                      const std::function<void()>& heartbeat) {
+  if (stopped_ || !input) throw std::runtime_error("SigLIP pipeline unavailable");
   CheckBus();
   if (GstSample* stale = gst_app_sink_try_pull_sample(GST_APP_SINK(sink_), 0)) {
     gst_sample_unref(stale);
     throw std::runtime_error("unexpected extra or late SigLIP output");
   }
-  GstBuffer* buffer = gst_buffer_new_allocate(nullptr, input.size(), nullptr);
-  if (!buffer) throw std::runtime_error("cannot allocate appsrc buffer");
-  gst_buffer_fill(buffer, 0, input.data(), input.size());
+  GstBuffer* buffer = input.get();
+  if (config_.postprocess_module == "siglip2-image") {
+    const auto* video = gst_buffer_get_video_meta(buffer);
+    if (!video || video->format != GST_VIDEO_FORMAT_RGB || video->width != kImageSide ||
+        video->height != kImageSide || video->stride[0] != kRgbStride || video->offset[0] ||
+        gst_buffer_n_memory(buffer) != 1 || !gst_is_dmabuf_memory(gst_buffer_peek_memory(buffer, 0)) ||
+        gst_buffer_get_size(buffer) < kRgbStride * kImageSide)
+      throw std::runtime_error("expected aligned 224x224 SigLIP RGB DMA buffer");
+  }
 #ifdef AIBOX_SIGLIP_QTI_METADATA
   if (config_.postprocess_module == "siglip2-text") {
     const guint dims[GST_ML_TENSOR_MAX_DIMS] = {1, 64};
     auto* meta = gst_buffer_add_ml_tensor_meta(buffer, GST_ML_TYPE_INT32, 2, dims);
-    if (!meta || input.size() != 64 * sizeof(std::int32_t)) {
-      gst_buffer_unref(buffer);
+    if (!meta || gst_buffer_get_size(buffer) != 64 * sizeof(std::int32_t)) {
       throw std::runtime_error("invalid text encoder input tensor");
     }
     meta->name = g_quark_from_static_string("input_ids");
@@ -246,7 +260,7 @@ Embedding SiglipPipelineBuilder::Infer(const std::vector<std::uint8_t>& input, i
   GST_BUFFER_PTS(buffer) = pts;
   GST_BUFFER_DTS(buffer) = pts;
   GST_BUFFER_DURATION(buffer) = 1000000000;
-  const auto flow = gst_app_src_push_buffer(GST_APP_SRC(source_), buffer);
+  const auto flow = gst_app_src_push_buffer(GST_APP_SRC(source_), input.release());
   if (flow != GST_FLOW_OK) throw std::runtime_error("SigLIP appsrc push failed");
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (std::chrono::steady_clock::now() < deadline) {

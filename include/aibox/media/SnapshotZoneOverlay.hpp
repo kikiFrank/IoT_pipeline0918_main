@@ -22,7 +22,8 @@ class SnapshotZoneOverlay {
   bool Start();
   void Stop();
   void Draw(const std::string& camera_id, std::vector<uint8_t>& packed_nv12,
-            uint32_t width, uint32_t height) const;
+            uint32_t width, uint32_t height,
+            const std::vector<uint8_t>* shared_source = nullptr) const;
 
  private:
   struct State;

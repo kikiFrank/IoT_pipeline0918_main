@@ -285,6 +285,41 @@ uint64_t AnomalySnapshotService::AlarmPublished() const {
   return alarm_published_.load();
 }
 
+bool AnomalySnapshotService::TryLeaseRender(GstBuffer* buffer, GstCaps* caps,
+                                             CachedFrame& frame) {
+  static const auto marker = g_quark_from_static_string("aibox-private-render-frame");
+  static const auto input = g_quark_from_static_string("aibox-face-immutable-input");
+  static const auto original = g_quark_from_static_string("aibox-overlay-original");
+  if (!buffer || !caps ||
+      !gst_mini_object_get_qdata(GST_MINI_OBJECT(buffer), marker) ||
+      gst_mini_object_get_qdata(GST_MINI_OBJECT(buffer), input) ||
+      gst_mini_object_get_qdata(GST_MINI_OBJECT(buffer), original) ||
+      gst_buffer_get_meta(buffer, GST_PARENT_BUFFER_META_API_TYPE)) return false;
+  GstVideoInfo info{};
+  if (!gst_video_info_from_caps(&info, caps) ||
+      GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12) return false;
+  const guint w = GST_VIDEO_INFO_WIDTH(&info), h = GST_VIDEO_INFO_HEIGHT(&info);
+  if (!w || !h || (w & 1u) || (h & 1u)) return false;
+  const auto bytes = gst_buffer_get_size(buffer);
+  const size_t y = size_t(w) * h;
+  if (bytes < y + y / 2) return false;
+
+  // Hold only this private buffer and its negotiated caps, not the upstream
+  // sample or any object owned by the sink. No map or read on this thread.
+  std::shared_ptr<GstSample> view(gst_sample_new(buffer, caps, nullptr, nullptr),
+      [](GstSample* p) { if (p) gst_sample_unref(p); });
+  if (!view) return false;
+  frame.width = w;
+  frame.height = h;
+  frame.render_bytes = bytes;
+  frame.read_render = [view = std::move(view), w, h](std::vector<uint8_t>& out) {
+    uint32_t width = 0, height = 0;
+    return CopySampleToPackedNv12(view.get(), out, width, height) &&
+           width == w && height == h;
+  };
+  return true;
+}
+
 bool AnomalySnapshotService::CopySampleToPackedNv12(GstSample* sample,
                                                     std::vector<uint8_t>& packed,
                                                     uint32_t& width,
@@ -397,13 +432,33 @@ AnomalySnapshotService::SnapshotArtifacts
 AnomalySnapshotService::EncodeWriteAndThumbnail(
     const std::string& camera_id, std::vector<uint8_t>& packed,
     uint32_t width, uint32_t height,
-    const std::string& asset_id) {
+    const std::string& asset_id, const std::vector<uint8_t>* source) {
   SnapshotArtifacts out;
-  if (frame_overlay_ && !packed.empty()) frame_overlay_(camera_id, packed, width, height);
-
+  if (frame_overlay_ && (source || !packed.empty()))
+    frame_overlay_(camera_id, packed, width, height, source);
+  const auto& pixels = source && packed.empty() ? *source : packed;
+  static const bool stats = g_strcmp0(g_getenv("AIBOX_COPY_STATS"), "1") == 0;
+  if (stats && source) {
+    // One worker owns both encoders. Count only actual shared-frame lookups.
+    static thread_local guint64 direct = 0, private_copies = 0, private_bytes = 0;
+    static thread_local gint64 next_us = 0;
+    if (packed.empty()) ++direct;
+    else {
+      ++private_copies;
+      private_bytes += packed.size();
+    }
+    const auto now = g_get_monotonic_time();
+    if (now >= next_us) {
+      next_us = now + 10 * G_USEC_PER_SEC;
+      g_printerr("[COPY_STATS] stage=snapshot_encode mono_us=%" G_GINT64_FORMAT
+                 " direct=%" G_GUINT64_FORMAT " private_copies=%" G_GUINT64_FORMAT
+                 " private_bytes=%" G_GUINT64_FORMAT "\n",
+                 now, direct, private_copies, private_bytes);
+    }
+  }
   std::vector<uint8_t> jpeg;
-  if (packed.empty() ||
-      !encoder_.EncodeNv12(packed.data(), width, height, jpeg) || jpeg.empty()) {
+  if (pixels.empty() ||
+      !encoder_.EncodeNv12(pixels.data(), width, height, jpeg) || jpeg.empty()) {
     write_failures_.fetch_add(1);
     out.error = "encode_failed";
     return out;
@@ -420,7 +475,7 @@ AnomalySnapshotService::EncodeWriteAndThumbnail(
   // 缩略图环节：仅尽力而为。失败时 thumbnail_path 留空，
   // 由后端回退到自己的缩略图生成器。
   std::vector<uint8_t> thumb;
-  if (thumbnail_encoder_.EncodeNv12(packed.data(), width, height, thumb) &&
+  if (thumbnail_encoder_.EncodeNv12(pixels.data(), width, height, thumb) &&
       !thumb.empty()) {
     const auto tw = writer_.WriteThumbnail(asset_id, thumb);
     if (tw.ok) {
@@ -499,6 +554,7 @@ void AnomalySnapshotService::ProcessAlarmTask(SnapshotTask task) {
     }
   }
 
+  std::shared_ptr<const CachedFrame> lease;
   if (task.packed_nv12.empty()) {
     FrameSnapshotCache* cache = nullptr;
     {
@@ -511,10 +567,14 @@ void AnomalySnapshotService::ProcessAlarmTask(SnapshotTask task) {
       fail("no_camera_frame");
       return;
     }
-    CachedFrame frame;
-    if (!cache->Find(task.camera_id, task.frame_id,
-                     task.exact_frame ? 0 : task.timestamp_ms,
-                     task.max_delta_ms, frame)) {
+    CachedFrame owned;
+    const auto target = task.exact_frame ? 0 : task.timestamp_ms;
+    const bool shared = cache->SharedEnabled();
+    if (shared)
+      lease = cache->FindShared(task.camera_id, task.frame_id, target, task.max_delta_ms);
+    const bool found = shared ? static_cast<bool>(lease) :
+        cache->Find(task.camera_id, task.frame_id, target, task.max_delta_ms, owned);
+    if (!found) {
       // 没有时间足够接近的帧：如实报告，而不是拿旧照片充数。
       std::cerr << "[WARN] snapshot miss: cam=" << task.camera_id
                 << " frame=" << task.frame_id
@@ -526,7 +586,8 @@ void AnomalySnapshotService::ProcessAlarmTask(SnapshotTask task) {
       fail("no_camera_frame");
       return;
     }
-    task.packed_nv12 = std::move(frame.packed_nv12);
+    const auto& frame = lease ? *lease : owned;
+    if (!lease) task.packed_nv12 = std::move(owned.packed_nv12);
     task.width = frame.width;
     task.height = frame.height;
     // 采用我们实际编码的那一帧的身份。当精确请求的帧已不在、
@@ -534,13 +595,43 @@ void AnomalySnapshotService::ProcessAlarmTask(SnapshotTask task) {
     // 描述那一帧本身，否则消费者会把它绑定到错误的身份上。
     if (!frame.frame_id.empty()) task.frame_id = frame.frame_id;
     if (frame.timestamp_ms > 0) task.timestamp_ms = frame.timestamp_ms;
+    if (frame.read_render) {
+      static const bool stats = g_strcmp0(g_getenv("AIBOX_COPY_STATS"), "1") == 0;
+      const auto start = stats ? g_get_monotonic_time() : 0;
+      const bool ok = frame.read_render(task.packed_nv12);
+      lease.reset();  // Release before Zone rendering, JPEG encoding and disk I/O.
+      if (stats) {
+        static thread_local guint64 copies = 0, copy_us = 0, bytes = 0, failures = 0;
+        static thread_local gint64 next_us = 0;
+        const auto now = g_get_monotonic_time();
+        if (ok) {
+          ++copies;
+          bytes += task.packed_nv12.size();
+          copy_us += now - start;
+        } else ++failures;
+        if (now >= next_us || !ok) {
+          next_us = now + 10 * G_USEC_PER_SEC;
+          g_printerr("[COPY_STATS] stage=snapshot_render_read mono_us=%" G_GINT64_FORMAT
+                     " copies=%" G_GUINT64_FORMAT " bytes=%" G_GUINT64_FORMAT
+                     " copy_us=%" G_GUINT64_FORMAT " failures=%" G_GUINT64_FORMAT "\n",
+                     now, copies, bytes, copy_us, failures);
+        }
+      }
+      if (!ok) {
+        write_failures_.fetch_add(1);
+        fail("no_camera_frame");
+        return;
+      }
+    }
   }
 
   const std::string asset_id =
       AssetIdFor(task.camera_id, task.frame_id, task.timestamp_ms);
 
   const SnapshotArtifacts artifacts = EncodeWriteAndThumbnail(
-      task.camera_id, task.packed_nv12, task.width, task.height, asset_id);
+      task.camera_id, task.packed_nv12, task.width, task.height, asset_id,
+      lease ? &lease->packed_nv12 : nullptr);
+  lease.reset();
   if (artifacts.error != nullptr) {
     fail(artifacts.error);
     return;

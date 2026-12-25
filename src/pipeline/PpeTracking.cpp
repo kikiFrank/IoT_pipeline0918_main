@@ -24,7 +24,8 @@
 namespace aibox::pipeline {
 namespace {
 
-constexpr char kTrackerFactory[] = "qtiobjtracker";
+constexpr char kTrackerFactory[] = "aiboxppetracker";
+constexpr char kOfficialTrackerFactory[] = "qtiobjtracker";
 constexpr char kDetectionParam[] = "ObjectDetection";
 constexpr unsigned kBoundaryLogLimit = 16;
 constexpr GstClockTime kSourcePtsRewind = GST_SECOND;
@@ -51,19 +52,18 @@ std::string TrackerPluginPath() {
   const StringPtr executable(g_file_read_link("/proc/self/exe", nullptr), g_free);
   if (!executable) return {};
   return (std::filesystem::path(executable.get()).parent_path() /
-          "ppe_tracking" / "libgstqtiobjtracker.so").string();
+          "aiboxppetracker" / "libgstaiboxppetracker.so").string();
 }
 
 ObjectPtr<GstElementFactory> LoadTracker(std::string* error) {
   const std::string path = TrackerPluginPath();
   if (path.empty() || !g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR)) {
-    Fail(error, "private qtiobjtracker plugin missing at " + path);
+    Fail(error, "PPE tracker plugin missing at " + path);
     return {};
   }
 
-  // Board images may cache the installed tracker in the registry. Load the
-  // private build directly. Older packaged ByteTrack builds crash on unmatched
-  // detections, so creating the factory from another plugin is unsafe.
+  // Load the selected file explicitly. Never fall back to another tracker
+  // from the registry when the requested plugin fails to load.
   GError* load_error = nullptr;
   const ObjectPtr<GstPlugin> plugin(gst_plugin_load_file(path.c_str(), &load_error));
   if (!plugin) {
@@ -72,18 +72,23 @@ ObjectPtr<GstElementFactory> LoadTracker(std::string* error) {
     g_clear_error(&load_error);
     return {};
   }
-  ObjectPtr<GstElementFactory> factory(gst_element_factory_find(kTrackerFactory));
+  const char* name = gst_plugin_get_name(plugin.get());
+  if (g_strcmp0(name, kTrackerFactory) && g_strcmp0(name, kOfficialTrackerFactory)) {
+    Fail(error, "unsupported PPE tracker plugin at " + path);
+    return {};
+  }
+  ObjectPtr<GstElementFactory> factory(gst_element_factory_find(name));
   const ObjectPtr<GstPlugin> factory_plugin(
       factory ? gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(factory.get())) : nullptr);
   if (!factory_plugin ||
       g_strcmp0(gst_plugin_get_filename(factory_plugin.get()), path.c_str()) != 0) {
-    Fail(error, "qtiobjtracker factory did not load from " + path);
+    Fail(error, "PPE tracker factory did not load from " + path);
     return {};
   }
   return factory;
 }
 
-// qtiobjtracker may reorder, smooth, or remove its input ROIs. Drive it with
+// The tracker may reorder, smooth, or remove its input ROIs. Drive it with
 // an isolated video buffer containing only ROI metadata. Both pads run in the
 // source streaming thread, so the reply is available when gst_pad_push returns.
 class Tracker {
@@ -521,7 +526,7 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
     if (tracker->Start(probe.factory.get(), caps.get(), camera_id, probe.tracker_fps)) {
       session.tracker = std::move(tracker);
     } else {
-      std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot start qtiobjtracker\n",
+      std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s cannot start tracker\n",
                    camera_id);
       session.failed = true;
     }
@@ -542,7 +547,7 @@ GstPadProbeReturn TrackFrame(GstPad* pad, GstPadProbeInfo* info, TrackingProbe& 
       if (flow == GST_FLOW_OK && result) {
         matched = ReadTrackIds(result.get(), first_token, detections);
       } else {
-        std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s qtiobjtracker flow=%s\n",
+        std::fprintf(stderr, "[PPE_TRACK_ERROR] camera=%s tracker flow=%s\n",
                      camera_id, gst_flow_get_name(flow));
         session.tracker.reset();
         session.failed = true;

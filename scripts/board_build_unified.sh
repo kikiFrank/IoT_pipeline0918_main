@@ -107,7 +107,7 @@ if [ ! -d "$BAK" ] && [ -d "$RP" ]; then
 fi
 
 export AIBOX_FRAMEMETA_LIB=""
-for p in aiboxframemeta_common aiboxtimemux aiboxstreamdemux aiboxcamsplit mlpostprocess_roi aiboxbatchgate aiboxbatchsplit aiboxflowtap qtifaceinfer; do
+for p in aiboxframemeta_common aiboxtimemux aiboxstreamdemux aiboxcamsplit mlpostprocess_roi aiboxbatchgate aiboxbatchsplit aiboxflowtap qtifaceinfer aiboxmot17converter; do
   SRC="$AIBOX_ROOT/plugins/$p"
   if [ ! -f "$SRC/CMakeLists.txt" ]; then
     echo "SKIP_PLUGIN missing=$p"
@@ -192,6 +192,11 @@ gst-inspect-1.0 aiboxcamsplit >/dev/null 2>&1 && echo INSPECT_camsplit=OK || ech
 gst-inspect-1.0 aiboxbatchgate >/dev/null 2>&1 && echo INSPECT_batchgate=OK || echo INSPECT_batchgate=FAIL
 gst-inspect-1.0 aiboxbatchsplit >/dev/null 2>&1 && echo INSPECT_batchsplit=OK || echo INSPECT_batchsplit=FAIL
 gst-inspect-1.0 aiboxflowtap >/dev/null 2>&1 && echo INSPECT_flowtap=OK || echo INSPECT_flowtap=FAIL
+if ! gst-inspect-1.0 aiboxmot17converter >/dev/null 2>&1; then
+  echo INSPECT_aiboxmot17converter=FAIL
+  exit 1
+fi
+echo INSPECT_aiboxmot17converter=OK
 gst-inspect-1.0 qtimlpostprocess_roi 2>/dev/null | grep -E 'yolo26-obb|yolo26-otm|yolo-nas|ppyoloe|none' | head -20
 if ! gst-inspect-1.0 qtimlpostprocess_roi 2>/dev/null | grep -q 'yolo26-otm'; then
   echo INSPECT_ROI_MISSING_YOLO26_OTM
@@ -207,6 +212,11 @@ if ! gst-inspect-1.0 qtimlpostprocess_roi 2>/dev/null | grep -q 'yolox-ppe'; the
   exit 18
 fi
 echo INSPECT_roi_yolox_ppe=OK
+if ! gst-inspect-1.0 qtimlpostprocess_roi 2>/dev/null | grep -q 'yolox-s-tracker-mot17'; then
+  echo INSPECT_ROI_MISSING_MOT17
+  exit 24
+fi
+echo INSPECT_roi_yolox_s_tracker_mot17=OK
 if ! gst-inspect-1.0 qtimlpostprocess_roi 2>/dev/null | grep -q 'yolox-stacklight'; then
   echo INSPECT_ROI_MISSING_YOLOX_STACKLIGHT
   exit 20
