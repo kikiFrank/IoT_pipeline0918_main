@@ -3,9 +3,9 @@ camera_id=cam-008
 name=cam-008
 enabled=1
 source_type=rtsp
-rtsp_url=rtsp://192.168.50.140:8556/cam-048
+rtsp_url=rtsp://192.168.50.59:8556/cam-070
 encoding=h264
 
 [inference]
-algorithm=human_mot17
+algorithm=ppe_gesture1121
 scenes=workstation_organization

@@ -27,7 +27,8 @@ python3 "$SKILL_DIR/scripts/prepare_images.py" preprocess.json samples.json --im
 
 - ONNX 检查器报告输入输出、动态维、直接消费者、顶层算子、metadata 和外部数据文件。显式 shape 只做记录和校验。结合轴标注、图算子约束、官方资料和导出代码确认布局。对于未证实的输入颜色、归一化、resize 或后处理，按入口说明处理。
 - [PP-YOLOE 双输入配置](../assets/ppyoloe-stretch.json) 展示缩放辅助张量的配置。ONNX NCHW 与 DLC 文件模式 NHWC 分别生成。缩放辅助输入按每张图计算 `[目标高 / 原高, 目标宽 / 原宽]`。清单为 JSON 数组，每项至少含 `{"id":1,"file":"relative.jpg"}`，分类另含 `label`，COCO 另含整数 `image_id`。调用时按需验证标注尺寸及全量覆盖。用独立的校准集清单和输出目录运行同一准备命令即可得到校准 RAW 和命名输入清单。
-- 内置图像准备适用单张三通道图、直接 resize 和 float 文件模式。模型要求 letterbox、原生定点或额外输入时，按实证在运行目录生成对应的 RAW 与 ONNX NPY，并保留同一个样本身份和几何信息。用于 QAIRT 的所有张量按实际 I/O 和工具文件模式校验名字、字节数、布局、dtype 与编码。校准、基线、量化评测和部署遵循同一处理契约。对照颜色、像素范围、插值、缩放取整、补边位置和值、归一化顺序及各阶段布局。做坐标还原时保留每图的缩放和补边信息。
+- 居中 letterbox 将命令的 `preprocess.json` 替换成 `pipeline-contract.json`，脚本读取其 `preprocess`，见 [四类 PPE 示例](../../aibox-cv-finetune/assets/ppe-centre-contract.json)。使用 `resize=letterbox`、`image_disposition=centre` 和明确的 `pad_value`（0–255 整数）。等比缩放并 round，奇数余量放右侧或底部，归一化前补边。清单记录 `scale_yx=[sy,sx]` 和 `pad_ltrb=[左,上,右,下]`。逆变换先扣左、上偏移，再按轴除比例。使用已居中的画布时保留源清单，避免坐标重复变换。
+- 内置图像准备适用单张三通道图、直接 resize 或居中 letterbox 和 float 文件模式。模型要求原生定点或额外输入时，按实证在运行目录生成对应的 RAW 与 ONNX NPY，并保留同一个样本身份和几何信息。用于 QAIRT 的所有张量按实际 I/O 和工具文件模式校验名字、字节数、布局、dtype 与编码。校准、基线、量化评测和部署遵循同一处理契约。对照颜色、像素范围、插值、缩放取整、补边位置和值、归一化顺序及各阶段布局。
 
 ## 运行与评分
 

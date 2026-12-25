@@ -59,7 +59,7 @@ decoder=v4l2h265dec
 output_caps=video/x-raw,format=NV12
 
 [streams]
-# All camera slots use the Human detector. SigLIP2 scenes are set per stream.
+# All slots run PPE followed by Light. SCRFD supplies privacy masks.
 include=streams/cam-005.txt
 include=streams/cam-006.txt
 include=streams/cam-010.txt
@@ -74,27 +74,30 @@ include=streams/cam-008.txt
 include=streams/cam-011.txt
 
 [algorithms]
-include=algorithms/human.txt
+include=algorithms/ppe.txt
+include=algorithms/light.txt
 
 [models]
-include=models/human.txt
+include=models/ppe.txt
+include=models/light.txt
 
 [light]
-enabled=0
+enabled=1
 
 [tracking]
+# Single-camera tracks only. Keep tracking on to avoid the legacy FaceCropWriter.
 include=tracking/face_policy.txt
 # Camera lists are explicit, comma-separated slot IDs. An empty list enables none.
 # Face requires in-process AdaFace. Body requires OSNet enabled.
 enabled=1
-local_sample_output=1
+local_sample_output=0
 # 16 Dec wire output. Enable after the bridge supports inline face samples.
 uplink_16dec=0
 face_crop=0
 face_only_cameras=
 occupancy_cameras=
-face_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
-body_cameras=cam-001,cam-002,cam-003,cam-004,cam-005,cam-006,cam-007,cam-008,cam-009,cam-010,cam-011,cam-012
+face_cameras=
+body_cameras=
 fps=8
 ediffiqa_model=data/models/face/ediffiqa_t_w16a16_qcs9075_bgr_nhwc.bin
 
@@ -105,14 +108,14 @@ draw=blur
 include=models/scrfd_m_w16a16.txt
 
 [adaface]
-enabled=1
+enabled=0
 mode=in_process
 model=data/models/face/adaface_ir50_w8a16_qcs9075_nhwc.bin
 sample_interval_ms=200
 device_id=1
 
 [osnet]
-enabled=1
+enabled=0
 model=data/models/reid/osnet_w8a16_qcs9075_nhwc.bin
 binary=build_unified/aibox_osnet_worker
 slots=14

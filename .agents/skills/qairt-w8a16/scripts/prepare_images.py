@@ -29,8 +29,15 @@ def prepare(config, samples, image_root, output):
     layouts = {config["onnx_layout"], config["qnn_layout"]}
     if layouts - {"NCHW", "NHWC"}:
         raise ValueError("Image layout must be NCHW or NHWC")
-    if config["resize"] != "stretch":
-        raise ValueError("This adapter supports stretch resize. Supply prepared inputs for other contracts.")
+    letterbox = config["resize"] == "letterbox"
+    if letterbox:
+        if config.get("image_disposition") != "centre":
+            raise ValueError("Letterbox requires image_disposition=centre")
+        pad = config["pad_value"]
+        if type(pad) is not int or not 0 <= pad <= 255:
+            raise ValueError("Expected an integer pad_value in [0, 255]")
+    elif config["resize"] != "stretch":
+        raise ValueError("Unsupported resize mode")
     if not samples or len({row["id"] for row in samples}) != len(samples):
         raise ValueError("Expected a nonempty sample list with unique IDs")
     if any(character.isspace() for character in str(output)):
@@ -48,13 +55,24 @@ def prepare(config, samples, image_root, output):
             if key in sample and sample[key] != size:
                 raise ValueError(f"{path}: manifest {key} differs from decoded image")
         pixels = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if config["color"] == "RGB" else bgr
-        image = cv2.resize(pixels, (width, height), interpolation=interpolation).astype(np.float32)
-        image = (image / divisor - mean) / std
+        rw, rh = width, height
+        geometry = {}
+        if letterbox:
+            ratio = min(width / original_width, height / original_height)
+            rw, rh = max(1, round(original_width * ratio)), max(1, round(original_height * ratio))
+            left, top = (width - rw) // 2, (height - rh) // 2
+            geometry["pad_ltrb"] = [left, top, width - rw - left, height - rh - top]
+        image = cv2.resize(pixels, (rw, rh), interpolation=interpolation)
+        if letterbox:
+            canvas = np.full((height, width, 3), pad, dtype=np.uint8)
+            canvas[top:top + rh, left:left + rw] = image
+            image = canvas
+        image = (image.astype(np.float32) / divisor - mean) / std
         if not np.isfinite(image).all():
             raise ValueError(f"{path}: preprocessing produced nonfinite values")
         batch = {"NCHW": image.transpose(2, 0, 1)[None], "NHWC": image[None]}
         tensors = [(image_name, batch[config["onnx_layout"]], batch[config["qnn_layout"]])]
-        scale_yx = [height / original_height, width / original_width]
+        scale_yx = [rh / original_height, rw / original_width]
         if scale_name:
             scale = np.array([scale_yx], dtype=np.float32)
             tensors.append((scale_name, scale, scale))
@@ -68,7 +86,7 @@ def prepare(config, samples, image_root, output):
             feeds[name] = f"{prefix}.npy"
             tokens.append(f"{name}:={raw}")
         manifest.append({**sample, "result_index": index, "width": original_width, "height": original_height,
-                         "scale_yx": scale_yx, "onnx_inputs": feeds})
+                         **geometry, "scale_yx": scale_yx, "onnx_inputs": feeds})
         lines.append(" ".join(tokens))
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (output / "input_list.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -87,7 +105,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     try:
-        prepare(load(args.config), load(args.samples), args.images, args.out.resolve())
+        config = load(args.config)
+        prepare(config.get("preprocess", config), load(args.samples), args.images, args.out.resolve())
     except (cv2.error, KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"Input preparation failed: {error}\n")
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "AIBox 视觉模型微调与导出"
+  short_description: "按高通板端前后处理约束微调视觉模型、导出 ONNX 并衔接 QAIRT 量化"
+  default_prompt: "使用 $aibox-cv-finetune 检查本项目的模型与板端契约，按任务范围微调并导出 ONNX，需要量化时接续 $qairt-w8a16。"

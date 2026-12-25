@@ -1,0 +1,66 @@
+{
+  "model": "YOLOX-S PPE 1222",
+  "onnx_sha256": "0859dcd2276c2b775223da3066084b8b08278aeeee24367000924ad038fb13a2",
+  "labels": ["human", "white_hat", "white_cloth", "gesture"],
+  "onnx": {
+    "input": "images",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [1, 3, 640, 640],
+    "pixel_range": [0, 255],
+    "normalization": "none",
+    "outputs": [{"name": "output", "dtype": "float32", "shape": [1, 8400, 9]}]
+  },
+  "preprocess": {
+    "converter": "qtimlvconverter",
+    "engine": "gles",
+    "source": "NV12",
+    "color": "BGR",
+    "subpixel_layout": "reverse",
+    "image_input": "images",
+    "size_wh": [640, 640],
+    "resize": "letterbox",
+    "image_disposition": "centre",
+    "interpolation": "linear",
+    "pad_value": 114,
+    "pixel_divisor": 1,
+    "mean": [0, 0, 0],
+    "std": [1, 1, 1],
+    "onnx_layout": "NCHW",
+    "qnn_layout": "NHWC"
+  },
+  "graph": "yolox_s_ppe_float",
+  "native_inputs": [
+    {
+      "name": "images",
+      "dimensions": [1, 640, 640, 3],
+      "dataType": "QNN_DATATYPE_UFIXED_POINT_16",
+      "scaleOffset": {"scale": 0.0038910505827516317, "offset": 0}
+    }
+  ],
+  "native_outputs": [
+    {
+      "name": "output",
+      "dimensions": [1, 8400, 9],
+      "dataType": "QNN_DATATYPE_UFIXED_POINT_16"
+    }
+  ],
+  "postprocess": {
+    "plugin": "qtimlpostprocess_roi",
+    "module": "yolox-ppe-gesture1121",
+    "runtime_outputs": [
+      {"name": "output", "dimensions": [1, 8400, 9], "accepted_types": ["FLOAT32", "UINT16"]}
+    ],
+    "semantics": "decoded cx,cy,w,h in input pixels, objectness and 4 sigmoid scores",
+    "score": "objectness * max(class_scores)",
+    "nms": "project module groups human and gesture, compare with reference class-wise NMS",
+    "metadata": "letterbox region, frame identity, ROI"
+  },
+  "evidence": {
+    "training": "new_ppe_yolox_finetune/scripts/letterbox.py and outputs/yolox_s_ppe_1222/yolox_s_ppe_float.onnx",
+    "native_io": "planned only, confirm graph, encoding and hash against the new BIN",
+    "converter": "centre fill and effective pixel mapping pending measurement",
+    "postprocess": "candidate only, current builder requires adaptation for centre and probe-free input",
+    "zero_copy": "pending"
+  }
+}

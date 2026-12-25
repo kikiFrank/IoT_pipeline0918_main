@@ -27,24 +27,26 @@
 
 ## Spark 与 165 板 SSH
 
+165 板优先使用有线网口 `end0`，当前地址为 `192.168.50.112`（2026-12-24 实测）。表中 `192.168.50.165` 是同一块板的无线地址（`wlp1s0`）。本机 SSH 已用无线地址记录该板主机密钥，有线连接使用下方的 `HostKeyAlias` 复用校验。
+
 | 设备 | 地址 | 端口 | 用户名 | 密码与认证方式 |
 | --- | --- | --- | --- | --- |
-| Spark 主机（SigmaAI / SigmaForge） | `192.168.50.65` | `22` | `visteon` | `Hello123` |
-| 165 板（Pipeline 编译和验收） | `192.168.50.165` | `22` | `ubuntu` | `Hello123`。优先使用已验证的本机 SSH 密钥 `~/.ssh/id_ed25519`。 |
+| Spark 主机（SigmaAI / SigmaForge） | `192.168.50.65` | `22` | `visteon` | Local authentication only |
+| 165 板（Pipeline 编译和验收） | `192.168.50.165` | `22` | `ubuntu` | Local authentication only |
 
 ```powershell
 ssh -p 22 visteon@192.168.50.65
-ssh -p 22 -o BatchMode=yes ubuntu@192.168.50.165
+ssh -p 22 -o HostKeyAlias=192.168.50.165 -o BatchMode=yes ubuntu@192.168.50.112
 ```
 
-165 板需要密码认证时，运行 `ssh -p 22 ubuntu@192.168.50.165`，在提示中输入表内密码。
+Use the local SSH configuration for password authentication.
 
-本节的明文凭据仅供本地协作读取。同步到板端时排除本文件，提交或共享前移除明文凭据。
+Do not commit credentials or deploy this file to the board.
 
 ## 验收
 
 1. 在本地 `ai-box_stream_pipeline/` 修改源代码、脚本和配置，保存完整的变更。发现板端配置有差异时，先取回本地比对，再从本地修改并同步。
-2. 在当前任务授权范围内，由一人协调板端操作。核对 `scp` 的文件清单、目标工作目录和相对路径，只传本次验收所需的文件。165 板正式运行目录是 `/opt/aibox/pipeline`，测试优先使用独立工作目录。确认现行正式实例和回退版本。
+2. 在当前任务授权范围内，由一人协调板端操作。按板端实际编译和运行依赖核对 `scp` 清单、目标工作目录和相对路径，仅同步本次验收所需的源码、构建文件、运行脚本、配置、插件、模型等文件。Markdown 文档（`*.md`）一律留在本地。165 板正式运行目录是 `/opt/aibox/pipeline`，测试优先使用独立工作目录。确认现行正式实例和回退版本。
 3. SSH 登录 165 板，在本次同步的目录编译。统一 RTSP 构建入口为 `bash scripts/board_build_unified.sh`。涉及独立测试目标时按 [tests/README.md](tests/README.md) 运行对应的 CMake / CTest 命令。构建成功后核对实际将要运行的程序、插件和配置路径。
 4. 每次启动板端运行验证前，先检查是否已有 Pipeline 实例。已有实例必须先停止。正式实例通过 `sudo systemctl stop aibox-pipeline.service` 停止，脚本实例用原工作目录、配置和对应的停止入口停止。确认 Pipeline 及其 Worker 已退出，测试所需端口与硬件资源已释放，再启动测试。 [运行生命周期](docs/architecture/runtime_lifecycle.md#2-统一-rtsp-启停)
 5. 从本次板端工作目录运行 `bash scripts/start_all/start_rtsp.sh --check`，然后按任务启动测试。统一 RTSP 实流验收检查 `PIPELINE_READY`、目标相机持续出帧、标注流实际可拉取及本次需要的联调结果。

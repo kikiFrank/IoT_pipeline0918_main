@@ -3,8 +3,8 @@ camera_id=cam-002
 name=cam-002
 enabled=1
 source_type=rtsp
-rtsp_url=rtsp://192.168.50.140:8556/cam-023
+rtsp_url=rtsp://192.168.50.59:8556/cam-064
 encoding=h264
 
 [inference]
-algorithm=human_mot17
+algorithm=ppe_gesture1121
