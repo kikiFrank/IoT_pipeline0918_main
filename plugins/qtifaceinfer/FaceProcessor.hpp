@@ -62,6 +62,10 @@ public:
     std::vector<FaceResult> ProcessFrame(cl_mem nv12_cl,
                                          const FramePlaneInfo& plane);
 
+    // Privacy-only, all ROIs are in coordinates of this immutable frame.
+    std::vector<FaceResult> ProcessAtlas(cl_mem nv12_cl, const FramePlaneInfo& plane,
+                                         const std::vector<face_async::PersonBox>& people);
+
     /// 余弦相似度 (两个 L2 归一化嵌入向量)
     static float Similarity(const float* emb1, const float* emb2);
 
@@ -86,7 +90,10 @@ public:
 private:
     /// Phase A: SCRFD 全帧检测
     std::vector<FaceDetection> DetectFaces(cl_mem nv12_cl,
-                                            const FramePlaneInfo& plane);
+                                            const FramePlaneInfo& plane,
+                                            const std::vector<atlas::Tile>* tiles = nullptr);
+    std::vector<FaceDetection> atlas_decoded_;
+    uint64_t atlas_frames_ = 0, atlas_people_ = 0, atlas_tiles_ = 0, atlas_faces_ = 0;
 
     /// Phase B: 单人脸 ArcFace 嵌入提取
     bool ExtractEmbedding(cl_mem nv12_cl,

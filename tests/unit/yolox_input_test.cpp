@@ -5,6 +5,17 @@
 
 int main() {
   using namespace aibox::pipeline;
+  constexpr auto module = "yolox-ppe-gesture1121";
+  constexpr auto model = "tracker_ppe_mot17_w8a16";
+  constexpr auto prep = "tracker_ppe_rgb_centre";
+  if (SelectYoloxPixelPath(module, model, prep) != YoloxPixelPath::CentreRgb ||
+      SelectYoloxPixelPath(module, model, "yolox1121_letterbox_top_left") != YoloxPixelPath::Invalid ||
+      SelectYoloxPixelPath(module, "yolox_s_ppe_w8a16", prep) != YoloxPixelPath::Invalid ||
+      SelectYoloxPixelPath("yolox-light1121", model, prep) != YoloxPixelPath::Invalid ||
+      SelectYoloxPixelPath(module, "yolox_s_ppe_w8a16", "yolox1121_letterbox_top_left") != YoloxPixelPath::TopLeftBgr ||
+      SelectYoloxPixelPath("yolox-light1121", "", "") != YoloxPixelPath::TopLeftBgr ||
+      SelectYoloxPixelPath("yolox-ppe-head1210", "", "") != YoloxPixelPath::HeadCentreBgr)
+    return 10;
   YoloxCodes codes{};
   for (unsigned i = 0; i < codes.size(); ++i) codes[i] = i * 257;
   const auto expanded = ExpandYoloxRange(codes);

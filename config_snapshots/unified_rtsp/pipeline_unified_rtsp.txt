@@ -89,7 +89,7 @@ enabled=1
 include=tracking/face_policy.txt
 # Camera lists are explicit, comma-separated slot IDs. An empty list enables none.
 # Face requires in-process AdaFace. Body requires OSNet enabled.
-enabled=1
+enabled=0
 local_sample_output=0
 # 16 Dec wire output. Enable after the bridge supports inline face samples.
 uplink_16dec=0

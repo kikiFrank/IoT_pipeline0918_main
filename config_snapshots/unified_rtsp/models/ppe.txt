@@ -1,12 +1,12 @@
 # model_path is relative to the project root. labels_path is relative to this file.
 
 [model]
-model_id=yolox_s_ppe_w8a16
-name=YOLOX-S PPE 1123 W8A16 HTP
+model_id=tracker_ppe_mot17_w8a16
+name=YOLOX-S PPE4 MOT17 1226 W8A16 HTP
 framework=qnn
 backend=htp
 htp_device_id=1
-model_path=data/models/ppe1123/yolox_s_ppe_1123_w8a16.bin
+model_path=data/models/tracker_ppe/ppe4_mot17_w8a16_qcs9075_nhwc.bin
 batch=1
 labels_path=../labels/ppe.txt
 
@@ -21,12 +21,12 @@ quant_scale=0.0038910505827516317
 quant_offset=0
 
 [preprocess]
-type=yolox1121_letterbox_top_left
+type=tracker_ppe_rgb_centre
 converter=qtimlvconverter
 # GLES uses a dedicated DMA input pool per converter. FastCV remains optional.
 engine=gles
-image_disposition=top-left
-subpixel_layout=reverse
+image_disposition=centre
+subpixel_layout=regular
 output_tensor_type=uint16
 mean=
 sigma=

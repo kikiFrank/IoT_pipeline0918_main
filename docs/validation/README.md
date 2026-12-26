@@ -2,6 +2,51 @@
 
 本目录记录明确版本与环境的测试矩阵和验收摘要。[工程知识库](../engineering-notes/README.md) 保留不同版本的历史结果。
 
+## 2026-12-26 · 四类 PPE 与人脸稀疏光流
+
+[Tracker PPE 验证](2026-12-26-tracker-ppe.md) · [12 路光流验收](../../tests/face_flow/20261226_release/REPORT.md)
+
+## 2026-12-25 · 十二路 RTSP、HTP 分配与人脸遮挡
+
+[分阶段结果与原始证据索引](2026-12-25-pipeline-stages.md)
+
+## 2026-12-23 · 方案 C 正式切换
+
+[12 路复测和 10 路正式服务时延](2026-12-23-plan-c-release.md)
+
+## 2026-12-23 · 四类 YOLOX 直连和 SigLIP2 图像输入
+
+[查看 165 板隔离测试](2026-12-23-yolox-direct-siglip.md)，包括 Light、PPE 的同帧精度与十路实流，以及 SigLIP2 的 RGB 行步幅、向量一致性和耗时。
+
+## 2026-12-23 · 12 路混合分辨率与双 HTP 隔离测试
+
+对比直接连接与容量 1 的非丢帧队列，记录单、双 HTP 分配下的吞吐、时序、张量共享和异步人脸队列。[四轮对照结果](2026-12-23-queue-12ch-htp.md)
+
+## 2026-12-23 · 十路混合分辨率验收
+
+单组容纳十种原始分辨率，双组标注总帧率 107.58 FPS。记录逐路时序、主动跳帧、DMA-BUF 配对和正式切换结果。[165 板验收报告](2026-12-23-mixed-rtsp.md)
+
+## 2026-12-23 · 165 板 MOT17 GPU 转换器正式验收
+
+私有 GPU converter 去掉 MOT17 的 CPU probe，保持系统 `qtimlqnn` 的 `RAW` 提交和 `burst`。修复逐帧 `1/1` 后，正式十路合计 106.85 FPS，板内 P95 时延 517.9 ms，最长标注 RTSP 帧间隔 140.0 ms。记录张量逐元素比对、合帧超时复现、隔离 A/B 和回退文件。 [正式部署与逐路结果](2026-12-23-mot17-gpu-converter.md)
+
+## 2026-12-23 · 165 板正式 Pipeline 启用 QNN SDK burst
+
+正式服务沿用系统 `qtimlqnn`，由应用通过 QNN SDK 启用 `burst`。两个 MOT17 人体检测组使用 HTP 0。十路 WSL 输入下，正式服务预热 22 秒并连续采样 100 秒，标注 RTSP 合计 85.45 FPS，单路 8.45–8.60 FPS。[部署与逐路结果](2026-12-23-qnn-sdk-burst.md) · [档位切换](../architecture/runtime_lifecycle.md#22-qnn-htp-sdk-性能档位)
+
+## 2026-12-22 · 165 板 MOT17 人体检测器接入
+
+使用 Har8 原版 W8A16，核对输入张量及 HTP 输出解码，并对第 10 路交叉片段做 PPE1123 和 MOT17 抽样对照。隔离验收后切换正式服务，整轮十路人工精度复核留待后续。[模型接入与正式切换](2026-12-22-mot17-detector.md)
+
+## 2026-12-20 · 165 板十路 ReID 固定槽位
+
+初版在十路固定回放中核对三名演员的固定号、人脸优先绑定和标注输出。后续交叉复核版本 `run-qrntn7tb` 完成一轮十路回放，22 项回归通过。计分基于同一批视频的已标注片段，双方同时持有对方槽位的交换和第二轮普通号增长尚未复测。 [初版联调记录](../../tests/face_reid/20261220_actor_slots/REPORT.md) · [循环回放与计分](../../tests/face_reid/20261220_actor_slots/LOOP.md)
+
+## 2026-12-20 · 165 板 PPE DMA-BUF 实验
+
+- **Direct 直通。** 独立 GLES 转换测试通过，七路重连压测仍发生 GPU 页错误。该批次回退到原三槽方案。 [直通实验与回退](2026-12-20-ppe-direct.md)
+- **Wrapper 封装。** 独立 GLES 转换测试通过，多路运行验收失败。该批次恢复原服务程序并移除临时 systemd 配置。 [Wrapper 实验与回退](2026-12-20-ppe-wrapper.md)
+
 ## 2026-12-19 · 七路 WILDTRACK 与共享图库
 
 [同镜冲突归因、图库治理和实流对照](2026-12-19-reid.md)
@@ -34,7 +79,7 @@
 | 单路断流 | `run-52pmbnp1` 用临时 RTSP 代理切断 `cam-004` 约 19 秒。分数停止后其余三路各有 17 次更新，最大间隔约 1.01 秒，supervisor 标记 `degraded`。重新放开代理后的 12 秒内 `cam-004` 未恢复出分 |
 | 内存复测与停止 | `run-1e3fjmak` 通过 75 秒验证。验收后执行停止入口，确认本次进程已退出、8555 释放 |
 
-内存对比使用就绪后第 30、45、60 秒的合计 PSS 中位数。每个采样点只统计 CNN 主进程和本次统一入口启动的 SigLIP2 Scene worker。
+内存对比使用就绪后第 30、45、60 秒的合计 PSS 中位数。57 以首次采到 ready 为基准，165 按采集器的相对就绪秒数取样。每个采样点只统计 CNN 主进程和本次统一入口启动的 SigLIP2 Scene worker。
 
 | 板端与批次 | SigLIP2 worker 数 | Pipeline 合计 PSS |
 |---|---:|---:|
@@ -43,7 +88,7 @@
 
 跨板实测相差 1.73 GiB，约为旧版样本的 43.5%。差值包含两台设备的运行环境差异。本轮业务验收覆盖本地告警和图片关联，云端上传和长时间内存走势待分别验证。
 
-165 的运行日志位于项目 `output/unified_rtsp/run-*/`。固定帧对照在 165 的 `/mnt/workspace/1126/siglip_shared_Pt2fHa/fixed_njP4GU/compare.log`。工作站的 `11-30/find_reason/_/` 目录下保存了 57 的 `memory_samples.jsonl` 和 165 的 `165-siglip-memory-ab/165-pipeline-memory.jsonl`。
+[内存采样与 OOM 时间线](../../tests/memory_pressure/20261130_eviction/REPORT.md) · [两板 PSS 摘录](../../tests/memory_pressure/20261130_eviction/fixtures/pss.csv) · [离线复算](../../tests/memory_pressure/README.md)。内存证据不覆盖告警与固定帧评分。后两项为历史板测记录，165 的运行日志位置为 `output/unified_rtsp/run-*/`，固定帧对照曾保存在 `/mnt/workspace/1126/siglip_shared_Pt2fHa/fixed_njP4GU/compare.log`。
 
 ## 2026-11-26 · 165 板端统一 RTSP 启停
 

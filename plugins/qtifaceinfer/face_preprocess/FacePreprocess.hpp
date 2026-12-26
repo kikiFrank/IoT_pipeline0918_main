@@ -13,6 +13,7 @@
 #pragma once
 
 #include "../async/stage_reporter.hpp"
+#include "../PersonAtlas.hpp"
 #include "../mem_management/dma_buffer.hpp"
 #include "../mem_management/opencl_loader.hpp"
 #include "../mem_management/mem_types.hpp"
@@ -47,7 +48,8 @@ public:
     /// The borrowed DMA pointer is valid until the next call.
     const void* RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
                          const ScrfdLetterbox& letterbox,
-                         float inverse_quant_scale, int32_t quant_offset);
+                         float inverse_quant_scale, int32_t quant_offset,
+                         const std::vector<atlas::Tile>* tiles = nullptr);
 
     /// ArcFace 预处理: NV12 DMABuf → float32 NCHW 112×112 仿射裁剪
     /// @param nv12_buf  同一帧的 cl_mem
@@ -79,6 +81,10 @@ public:
     }
 
 private:
+    bool EnqueueScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
+                      const ScrfdLetterbox& letterbox,
+                      float inverse_quant_scale, int32_t quant_offset,
+                      const size_t* origin, const size_t* global);
     bool BuildProgram(const std::string& cl_path, cl_program* prog,
                       cl_kernel* kernel, const char* kernel_name);
     bool SetArg(cl_kernel k, cl_uint idx, size_t size, const void* val);

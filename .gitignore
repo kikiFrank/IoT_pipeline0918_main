@@ -20,3 +20,7 @@ data/models/andon/mobilenetv3_light_w8a16.bin
 data/models/andon/yolox_s_light_v2_w8a16.bin
 data/models/raisehands/*.bin
 
+# Local agent instructions and skills (at any depth)
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+.agents/
+

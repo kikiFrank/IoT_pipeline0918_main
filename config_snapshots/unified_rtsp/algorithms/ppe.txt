@@ -1,6 +1,6 @@
 [algorithm]
 code=ppe_gesture1121
-name=YOLOX-S PPE 1123 W8A16
+name=YOLOX-S PPE4 MOT17 1226 W8A16
 type=single
 output_type=detection
 stage_count=1
@@ -16,10 +16,10 @@ batch=1
 stage_id=ppe_detect
 stage_index=0
 role=detector
-model_id=yolox_s_ppe_w8a16
+model_id=tracker_ppe_mot17_w8a16
 input_source=frame
 input_crop=full
-preprocess=yolox1121_letterbox_top_left
+preprocess=tracker_ppe_rgb_centre
 postprocess=yolox1121_decoded
 class_filter=
 attach_metadata=1

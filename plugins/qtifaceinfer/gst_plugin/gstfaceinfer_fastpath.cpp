@@ -1,3 +1,5 @@
+#include "../async/atlas_scheduler.hpp"
+#include <unordered_map>
 /// @file gstfaceinfer_fastpath.cpp
 /// @brief qtifaceinfer FAST path: transform_ip + worker fn + copy + attach + hb.
 ///
@@ -16,6 +18,7 @@
 /// inside transform_ip itself) go GST_ELEMENT_ERROR + GST_FLOW_ERROR.
 
 #include "gstfaceinfer.h"
+#include "../async/measured_masks.hpp"
 #include "gstfaceinfer_priv.h"
 #include "gstfacedetectionmeta.h"
 #include "gstfaceresultstatemeta.h"
@@ -49,6 +52,29 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+// Optional test-only geometry trace. Join by camera and original frame id,
+// never by arrival time. No video, facial features or crops are logged.
+static bool audit_enabled ()
+{
+    static const bool enabled = g_strcmp0 (g_getenv ("AIBOX_FACE_ATLAS_AUDIT"), "1") == 0;
+    return enabled;
+}
+
+template<class Boxes>
+static void
+audit_boxes (const char *kind, const std::string &camera, guint64 frame,
+             const Boxes &boxes)
+{
+    if (!audit_enabled ()) return;
+    std::string line;
+    for (const auto &b : boxes)
+        line += " " + std::to_string (int (b.x1)) + "," + std::to_string (int (b.y1)) +
+                "," + std::to_string (int (std::ceil (b.x2))) + "," +
+                std::to_string (int (std::ceil (b.y2)));
+    g_printerr ("[FACE_AUDIT] %s %s %" G_GUINT64_FORMAT "%s\n",
+                kind, camera.c_str (), frame, line.c_str ());
+}
 
 #define FACE_HB_INTERVAL_US (5 * G_TIME_SPAN_SECOND)
 
@@ -397,15 +423,45 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
 
     const gint64 t0 = g_get_monotonic_time ();
     /* clFinish / graphExecute / DmaSync+memcpy / SCRFD decode all run here */
-    std::vector<face_infer::FaceResult> faces =
-        priv->processor->ProcessFrame (nv12_cl, plane);
+    // The legacy non-atlas mode is explicitly full-frame. Atlas mode never
+    // treats missing people as a reason to run an additional detector.
+    const bool atlas = aibox::face::privacy::Enabled ();
+    if (atlas && task.people.empty ()) return {};
+    struct LocalState {
+        face_async::AtlasScheduler scheduler;
+        gint64 refresh = 0;
+        bool lost = false;
+    };
+    static thread_local std::unordered_map<std::string, LocalState> cameras;
+    static const auto number = [](const char* name) {
+        const char* value = g_getenv (name);
+        return value ? std::atoi (value) : 0;
+    };
+    static const int fallback = number ("AIBOX_FACE_FULL_MS");
+    LocalState* history = nullptr;
+    bool full = !atlas;
+    if (atlas && (audit_enabled () || fallback)) {
+        if (cameras.size () >= face_async::kMaxCameras && !cameras.count (task.camera_id))
+            cameras.clear ();
+        history = &cameras[task.camera_id];
+        if (history->scheduler.begin (task)) {
+            history->refresh = 0;
+            history->lost = false;
+        }
+        const auto elapsed = task.sample_mono_us - history->refresh;
+        full = (fallback > 0 && elapsed >= 1000LL * fallback) ||
+               (fallback == -1 && history->lost && elapsed >= 300000);
+    }
+    auto faces = full ? priv->processor->ProcessFrame (nv12_cl, plane)
+                      : priv->processor->ProcessAtlas (nv12_cl, plane, task.people);
+    if (full && history) history->refresh = task.sample_mono_us;
     {
         std::lock_guard<std::mutex> lk (priv->rings_mtx);
         priv->infer_ring.add (g_get_monotonic_time () - t0);
         priv->n_iframes++;
     }
 
-    // The full-frame detections below always feed privacy masking. Identification
+    // Detector results below always feed privacy masking. Identification
     // uses a separate view of the same slot and never substitutes its ROI result.
     const bool tracked = g_strcmp0 (g_getenv ("AIBOX_TRACKS_ENABLED"), "1") == 0;
     std::vector<face_infer::FaceResult> roi_faces;
@@ -567,6 +623,27 @@ face_infer_fn (const face_async::TaskRecord &task, void *user_data)
         }
         out.push_back (std::move (b));
     }
+    if (history) {
+        static const bool high = g_strcmp0 (g_getenv ("AIBOX_FACE_ATLAS_HIGH"), "1") == 0;
+        auto updates = history->scheduler.complete (out, high);
+        history->lost = false;
+        std::string line;
+        for (const auto& u : updates) {
+            if (u.state == 1 && u.age_us >= 0 && u.age_us <= 600000) history->lost = true;
+            if (audit_enabled ()) {
+                char item[128];
+                snprintf (item,sizeof(item)," %u,%lu,%d,%ld,%ld,%u",u.track_id,
+                          (unsigned long)u.key,u.state,(long)u.gap_us,(long)u.age_us,u.misses);
+                line += item;
+            }
+        }
+        if (audit_enabled ())
+            g_printerr ("[ATDONE] %s %lu %ld %ld %ld %d %d %zu %zu%s\n",
+                       task.camera_id.c_str (), (unsigned long)task.det_frame_id,
+                       (long)task.sample_mono_us, (long)t0, (long)g_get_monotonic_time (),
+                       1, int(full), task.people.size (), out.size (), line.c_str ());
+    }
+    audit_boxes ("det", task.camera_id, task.det_frame_id, out);
     if (!task.immutable_input && task.current () && !out.empty ()) {
         const guint signal = g_signal_lookup ("detected-frame", G_OBJECT_TYPE (self));
         if (g_signal_has_handler_pending (self, signal, 0, FALSE)) {
@@ -603,6 +680,36 @@ gst_face_infer_worker_loop (gpointer user_data)
 /* ------------------------------------------------------------------ */
 /* Result attach: latest per-camera snapshot (best-effort, TTL-gated)  */
 /* ------------------------------------------------------------------ */
+// Copy just the public human/gesture geometry before display limits apply.
+// A missing track ID (e.g. first sighting) never excludes a person.
+static std::vector<face_async::PersonBox>
+atlas_people (GstBuffer *buffer, guint width, guint height,
+              const std::string &cam, guint64 frame)
+{
+    static const auto human = g_quark_from_static_string ("human");
+    static const auto gesture = g_quark_from_static_string ("gesture");
+    std::vector<face_async::PersonBox> people;
+    std::vector<aibox::face::privacy::Rect> gestures;
+    gpointer cursor = nullptr;
+    while (auto *m = gst_buffer_iterate_meta_filtered (
+               buffer, &cursor, GST_VIDEO_REGION_OF_INTEREST_META_API_TYPE)) {
+        auto *roi = reinterpret_cast<GstVideoRegionOfInterestMeta*> (m);
+        if ((roi->roi_type != human && roi->roi_type != gesture) ||
+            !roi->w || !roi->h || roi->x >= width || roi->y >= height) continue;
+        guint track = 0;
+        if (auto* t = gst_video_region_of_interest_meta_get_param (roi, "AiboxPersonTracking"))
+            gst_structure_get_uint (t, "tracking-id", &track);
+        people.push_back ({roi->x, roi->y, std::min (roi->w, width - roi->x),
+                           std::min (roi->h, height - roi->y), track});
+        if (audit_enabled () && roi->roi_type == gesture) {
+            const auto &p = people.back ();
+            gestures.push_back ({float(p.x), float(p.y), float(p.x + p.w), float(p.y + p.h)});
+        }
+    }
+    if (!gestures.empty ()) audit_boxes ("gesture", cam, frame, gestures);
+    return people;
+}
+
 gboolean
 gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
     const std::string &cam, guint64 video_frame_id)
@@ -618,7 +725,7 @@ gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
         const char *m = g_getenv ("AIBOX_FACE_META_MODE");
         return (m && m[0] >= '0' && m[0] <= '2') ? (m[0] - '0') : 2;
     } ();
-    if (meta_mode == 0)
+    if (meta_mode == 0 && !aibox::face::privacy::Enabled ())
         return TRUE;
 
     auto *priv = self->priv->backend.get ();
@@ -627,6 +734,27 @@ gst_face_infer_attach_result_state (GstFaceInfer *self, GstBuffer *buffer,
     auto entry = priv->worker
         ? priv->worker->latest_result (cam, &age_us)
         : std::shared_ptr<const face_async::FaceResultEntry> ();
+
+    if (aibox::face::privacy::Enabled ()) {
+        const guint width = GST_VIDEO_INFO_WIDTH (&self->priv->vinfo);
+        const guint height = GST_VIDEO_INFO_HEIGHT (&self->priv->vinfo);
+        auto rects = face_async::MeasuredMasks (entry.get (), video_frame_id, width, height);
+        if (!aibox::face::privacy::Write (buffer, width, height, rects)) return FALSE;
+        if (auto* meta = gst_buffer_get_custom_meta (buffer, aibox::face::privacy::kName)) {
+            gst_structure_set (gst_custom_meta_get_structure (meta),
+                "flow-cam", G_TYPE_STRING, cam.c_str (),
+                "flow-frame", G_TYPE_UINT64, video_frame_id,
+                "flow-epoch", G_TYPE_UINT64, guint64(priv->result_store ? priv->result_store->stream_epoch () : 0),
+                "flow-src", G_TYPE_UINT64, entry ? guint64(entry->det_frame_id) : G_MAXUINT64,
+                "flow-age", G_TYPE_INT64, age_us, nullptr);
+        }
+        audit_boxes ("mask", cam, video_frame_id, rects);
+        if (audit_enabled ())
+            g_printerr ("[ATLAS_SOURCE] %s %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT
+                        " %" G_GINT64_FORMAT "\n", cam.c_str (), video_frame_id,
+                        entry ? guint64(entry->det_frame_id) : G_MAXUINT64, age_us);
+    }
+    if (meta_mode == 0) return TRUE;
 
     GstFaceResultStateMeta *sm =
         gst_buffer_add_face_result_state_meta (buffer);
@@ -978,12 +1106,32 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
             return GST_FLOW_OK;
         }
 
+        std::vector<face_async::PersonBox> people;
+        if (aibox::face::privacy::Enabled ()) {
+            people = atlas_people (buffer, GST_VIDEO_INFO_WIDTH (&self->priv->vinfo),
+                                   GST_VIDEO_INFO_HEIGHT (&self->priv->vinfo), camera_id, frame_id);
+            if (people.empty ()) {
+                // No slot, DMA import, or mailbox update. Attach the existing
+                // timestamped result so the flow tracker can age out normally.
+                if (!gst_face_infer_attach_result_state (self, buffer, camera_id, frame_id))
+                    return gst_face_infer_fail_closed (self, "empty atlas meta attach failed");
+                if (audit_enabled ())
+                    g_printerr ("[ATLAS_SKIP] %s %" G_GUINT64_FORMAT " no_people\n",
+                                camera_id.c_str (), frame_id);
+                gst_face_infer_heartbeat (self, sample_us);
+                return GST_FLOW_OK;
+            }
+        }
+
         /* ① acquire slot: validates camera + five-flag accepting,
          *    FREE→COPYING, and captures the current EPOCH (generations live
          *    inside the worker's state mutex — commit compares against it).
          *    On refusal (no slot / not accepting / camera over cap) the video
          *    frame passes through with the latest (or UNAVAILABLE) result —
          *    never a wait. */
+        if (audit_enabled ())
+            g_printerr ("[ATIN] %s %lu %ld %zu\n",camera_id.c_str (), (unsigned long)frame_id,
+                         (long)sample_us, people.size ());
         guint32 slot_idx = 0;
         face_async::Epoch epoch;
         const auto active = std::atomic_load (&self->priv->active);
@@ -1033,6 +1181,7 @@ gst_face_infer_transform_ip_impl (GstBaseTransform *base, GstBuffer *buffer)
          *    stream_gen => epoch mismatch => slot cancelled, task abandoned. */
         face_async::TaskRecord task;
         if (borrow) task.immutable_input = std::move (source);
+        task.people = std::move (people);
         task.active = active;
         task.slot_idx = slot_idx;
         task.camera_id = camera_id;

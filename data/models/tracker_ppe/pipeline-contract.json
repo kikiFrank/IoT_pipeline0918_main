@@ -1,0 +1,148 @@
+{
+  "model": "YOLOX-S PPE4 MOT17 1226",
+  "onnx_sha256": "a1eb4c64ceacc5af646712c6cd827474534608429ca48e9d51aee0a07dc658eb",
+  "labels": [
+    "human",
+    "white_hat",
+    "white_cloth",
+    "gesture"
+  ],
+  "onnx": {
+    "input": "images",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [
+      1,
+      3,
+      640,
+      640
+    ],
+    "pixel_range": [
+      0,
+      255
+    ],
+    "normalization": "in graph: (RGB / 255 - mean) / std",
+    "outputs": [
+      {
+        "name": "output",
+        "dtype": "float32",
+        "shape": [
+          1,
+          8400,
+          9
+        ]
+      }
+    ]
+  },
+  "preprocess": {
+    "converter": "qtimlvconverter",
+    "engine": "gles",
+    "source": "NV12",
+    "color": "RGB",
+    "subpixel_layout": "regular",
+    "image_input": "images",
+    "size_wh": [
+      640,
+      640
+    ],
+    "resize": "letterbox",
+    "image_disposition": "centre",
+    "interpolation": "linear",
+    "pad_value": 0,
+    "pixel_divisor": 1,
+    "mean": [
+      0,
+      0,
+      0
+    ],
+    "std": [
+      1,
+      1,
+      1
+    ],
+    "onnx_layout": "NCHW",
+    "qnn_layout": "NHWC"
+  },
+  "graph": "ppe4_float",
+  "native_inputs": [
+    {
+      "name": "images",
+      "dimensions": [
+        1,
+        640,
+        640,
+        3
+      ],
+      "dataType": "QNN_DATATYPE_UFIXED_POINT_16",
+      "scaleOffset": {
+        "scale": 0.0038910505827516317,
+        "offset": 0
+      }
+    }
+  ],
+  "native_outputs": [
+    {
+      "name": "output",
+      "dimensions": [
+        1,
+        8400,
+        9
+      ],
+      "dataType": "QNN_DATATYPE_UFIXED_POINT_16",
+      "scaleOffset": {
+        "scale": 0.015625,
+        "offset": -8192
+      }
+    }
+  ],
+  "postprocess": {
+    "plugin": "qtimlpostprocess_roi",
+    "module": "yolox-ppe-gesture1121",
+    "runtime_outputs": [
+      {
+        "name": "output",
+        "dimensions": [
+          1,
+          8400,
+          9
+        ],
+        "accepted_types": [
+          "FLOAT32",
+          "UINT16"
+        ]
+      }
+    ],
+    "semantics": "decoded cx,cy,w,h in input pixels, objectness and 4 sigmoid scores",
+    "score": "objectness * max(class_scores)",
+    "nms": "project module groups human and gesture, compare with reference class-wise NMS",
+    "metadata": "letterbox region, frame identity, ROI"
+  },
+  "evidence": {
+    "native_io": "context_info.json",
+    "converter": "measured NV12 red,blue,white,black on 165 centre 640x640 with regular RGB, pad 0 and scale 1/257",
+    "zero_copy": "Converter src is a DMA-BUF. CPU readback in the validation fixture only. Full application memory behavior not certified."
+  },
+  "graph_normalization": {
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "divisor": 255
+  },
+  "bin_sha256": "1c264853f4492975abbfe528725346b0419da27d5ac96c4066adc944001b1aea",
+  "qairt_build": "v2.46.0.260424121129",
+  "candidate": "bounded",
+  "checkpoint_sha256": "7c1c18f2a301c0426e7ee246ad822237058b28f282673aa63bb33814f09debb3",
+  "deployment": {
+    "model_id": "tracker_ppe_mot17_w8a16",
+    "preprocess": "tracker_ppe_rgb_centre",
+    "postprocess_module": "yolox-ppe-gesture1121",
+    "bin": "ppe4_mot17_w8a16_qcs9075_nhwc.bin"
+  }
+}

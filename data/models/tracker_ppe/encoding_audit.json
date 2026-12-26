@@ -1,0 +1,37 @@
+{
+  "ingress": {
+    "shape": [
+      1,
+      640,
+      640,
+      3
+    ],
+    "dtype": "uFxp_16",
+    "early_ops": [
+      "Eltwise_Binary",
+      "Eltwise_Binary",
+      "StridedSlice",
+      "StridedSlice",
+      "StridedSlice",
+      "StridedSlice",
+      "StridedSlice",
+      "StridedSlice",
+      "Concat",
+      "Conv2d"
+    ]
+  },
+  "weights": {
+    "uFxp_8": 83
+  },
+  "biases": {
+    "sFxp_32": 83
+  },
+  "conv_acts": {
+    "uFxp_16": 83
+  },
+  "all_outputs": {
+    "uFxp_16": 286
+  },
+  "exceptions": [],
+  "per_axis_conv": 0
+}

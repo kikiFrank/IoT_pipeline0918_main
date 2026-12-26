@@ -2,6 +2,16 @@
 
 这里维护可重复执行的核心回归和 SigLIP2 告警图片 Worker 的板端验证工具。已退役测试的用途与判据见 [实验逻辑归档](EXPERIMENTS_ARCHIVE.md)。
 
+## 板端内存压力
+
+[多路媒体清理与 SigLIP2 内存对照](memory_pressure/README.md) 提供历史采样和离线复算入口，覆盖进程筛选、切页窗口和清理低点。
+
+## 动态人脸模糊回归
+
+正式光流版本在上板前执行 `sh plugins/qtifaceinfer/tests/run_privacy_tests.sh /opt/aibox/pipeline/build_unified/lib --flow`。实流监测与结果见 [GPU 稀疏光流实流回归](face_flow/README.md)。
+
+在已构建插件的 165 板上运行 `sh plugins/qtifaceinfer/tests/run_privacy_tests.sh /opt/aibox/pipeline/build_unified/lib`。覆盖拼图坐标、仅使用真实框及过期清空、异步输入释放、隐私元数据复制和 GPU 原地像素修改。最后一项需要 Adreno、OpenCL、GStreamer 和可写的 `/dev/dma_heap/system`。离线整帧与拼图对照的调用方法见 `plugins/qtifaceinfer/tests/atlas_compare_board.sh`。正式运行配置见 [systemd 清单](../scripts/systemd/README.md)。
+
 ## CTest 回归
 
 七路实流复核可使用 [WILDTRACK 计分脚本](face_reid/regression/evaluate_wildtrack.py)。输入要求、重连窗口及指标定义见[七路图库验证记录](../docs/validation/2026-12-19-reid.md)。

@@ -12,6 +12,7 @@
 | [06 · Face 复接历史](06_face_unified_pipeline_reintegration.md) | 11 月 26 日的接入前核对记录，现行操作请看 08 |
 | [07 · 旧版分段时延测量](07_legacy_pipeline_latency_measurement.md) | 解码、PRE、双阶段 YOLO、Mosaic 与编码的测点、逐样本统计及现版覆盖差异 |
 | [08 · Face 与 ReID 运行手册](08_face_reid_runbook.md) | 配置开关、BGR 模型校验、测试与排障、停止和回退 |
+| [09 · 165 板十路改造交接](09_ten_camera_handoff.md) | 12 月 23 日 MOT17、WSL 换源、QNN 档位与人脸时序排查 |
 
 ## 原始 docs 的处理
 

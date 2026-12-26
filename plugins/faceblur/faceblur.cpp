@@ -12,6 +12,7 @@
 #include <fstream>
 #include <gst/video/video.h>
 
+#include "aibox/face/PrivacyMask.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -70,6 +71,8 @@ void Check(cl_int error) {
   if (error != CL_SUCCESS) throw error;
 }
 
+#include "FlowTracker.hpp"
+
 class FaceBlur {
  public:
 
@@ -79,6 +82,8 @@ class FaceBlur {
     pinned_.clear();
     if (scratch_) clReleaseMemObject(scratch_);
     if (kernel_) clReleaseKernel(kernel_);
+    if (reduce_) clReleaseKernel(reduce_);
+    if (expand_) clReleaseKernel(expand_);
     if (program_) clReleaseProgram(program_);
     if (queue_) clReleaseCommandQueue(queue_);
     if (context_) clReleaseContext(context_);
@@ -114,11 +119,21 @@ class FaceBlur {
     kernel_ = clCreateKernel(program_, "blur_lines", &error);
     Check(error);
 
+    if (aibox::face::privacy::Enabled()) {
+      reduce_ = clCreateKernel(program_, "privacy_reduce", &error);
+      Check(error);
+      expand_ = clCreateKernel(program_, "privacy_expand", &error);
+      Check(error);
+      flow_.Init(context_,queue_,program_);
+    }
     clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(device_), device_, nullptr);
   }
 
   void Configure(const GstVideoInfo& input, const GstVideoInfo& output) {
-    if (input.width != info_.width || input.height != info_.height) pinned_.clear();
+    if (input.width != info_.width || input.height != info_.height) {
+      pinned_.clear();
+      flow_.Reset();
+    }
     info_ = input;
     configured_ = GST_VIDEO_INFO_FORMAT(&input) == GST_VIDEO_FORMAT_NV12 &&
         GST_VIDEO_INFO_FORMAT(&output) == GST_VIDEO_FORMAT_NV12 &&
@@ -134,9 +149,12 @@ class FaceBlur {
     const gint64 start = g_get_monotonic_time();
     try {
       if (!configured_) return Failed;
-      const auto boxes = Boxes(buffer);
-      if (boxes.empty()) return Ok;
+      auto boxes = Boxes(buffer);
+      if (flow_.Audit() && !flow_.Enabled() && valid_privacy_)
+        flow_.Run(buffer,info_.width,info_.height,{},boxes);
+      if (boxes.empty() && !flow_.Enabled()) return Ok;
       const cl_ulong gpu_ns = FilterFrame(buffer, boxes);
+      if (boxes.empty()) return Ok;
       const gint64 finish = g_get_monotonic_time();
       Report(finish, finish - start, gpu_ns, boxes.size());
       return Ok;
@@ -150,7 +168,7 @@ class FaceBlur {
   }
 
  private:
-  cl_ulong FilterFrame(GstBuffer* buffer, const std::vector<aibox::face::IntBox>& boxes) {
+  cl_ulong FilterFrame(GstBuffer* buffer, std::vector<aibox::face::IntBox>& boxes) {
     ImportedMemory imported[2];
     const GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
     const Plane y = GetPlane(buffer, meta, 0, imported);
@@ -158,21 +176,29 @@ class FaceBlur {
     // GstBuffer and its memory remain borrowed until the last GPU write completes.
     Event first, last;
     try {
-      size_t required = 0;
-      for (const auto& box : boxes) {
-        const size_t luma = static_cast<size_t>(box.w) * box.h;
-        const size_t chroma = 2ULL * ((box.w + 2) / 2) * ((box.h + 2) / 2);
-        required = std::max(required, luma + chroma);
+      if (flow_.Enabled() && valid_privacy_) {
+        flow_.Run(buffer,info_.width,info_.height,y,boxes);
+        if (boxes.empty()) return 0;
       }
-      if (required > capacity_) {
-        cl_mem replacement = Allocate(required);
-        if (scratch_) clReleaseMemObject(scratch_);
-        scratch_ = replacement;
-        capacity_ = required;
+      if (reduce_ && !(info_.width % 2 || info_.height % 2)) {
+        FilterBatch(boxes, y, uv, &first.id, &last.id);
+      } else {
+        size_t required = 0;
+        for (const auto& box : boxes) {
+          const size_t luma = static_cast<size_t>(box.w) * box.h;
+          const size_t chroma = 2ULL * ((box.w + 2) / 2) * ((box.h + 2) / 2);
+          required = std::max(required, luma + chroma);
+        }
+        if (required > capacity_) {
+          cl_mem replacement = Allocate(required);
+          if (scratch_) clReleaseMemObject(scratch_);
+          scratch_ = replacement;
+          capacity_ = required;
+        }
+        for (size_t i = 0; i < boxes.size(); ++i)
+          Filter(boxes[i], y, uv, i == 0 ? &first.id : nullptr,
+                 i + 1 == boxes.size() ? &last.id : nullptr);
       }
-      for (size_t i = 0; i < boxes.size(); ++i)
-        Filter(boxes[i], y, uv, i == 0 ? &first.id : nullptr,
-               i + 1 == boxes.size() ? &last.id : nullptr);
       Check(clFinish(queue_));
     } catch (...) {
       clFinish(queue_);
@@ -265,7 +291,31 @@ class FaceBlur {
     return {imported.gpu, static_cast<int>(base + skip), stride, imported.fd};
   }
 
-  std::vector<aibox::face::IntBox> Boxes(GstBuffer* buffer) const {
+  FlowTracker flow_;
+  bool valid_privacy_=false;
+  size_t privacy_frames_{}, privacy_masks_{}, privacy_missing_{};
+  std::vector<aibox::face::IntBox> Boxes(GstBuffer* buffer) {
+    if (aibox::face::privacy::Enabled()) {
+      std::vector<aibox::face::privacy::Rect> rects;
+      std::vector<aibox::face::IntBox> boxes;
+      valid_privacy_=aibox::face::privacy::Read(buffer,info_.width,info_.height,rects);
+      if (!valid_privacy_) {
+        flow_.Reset();
+        ++privacy_missing_;
+        boxes.push_back({0, 0, info_.width, info_.height});
+      } else {
+        boxes.reserve(rects.size());
+        for (const auto& r : rects) {
+          const int x = std::floor(r.x1), y = std::floor(r.y1);
+          boxes.push_back({x, y, int(std::ceil(r.x2)) - x, int(std::ceil(r.y2)) - y});
+        }
+      }
+      privacy_masks_ += boxes.size();
+      if (++privacy_frames_ == 1 || privacy_frames_ % 500 == 0)
+        g_printerr("[PRIVACY_GPU] group=%s frames=%zu masks=%zu missing=%zu\n",
+                   name_, privacy_frames_, privacy_masks_, privacy_missing_);
+      return boxes;
+    }
     const auto state_api = g_type_from_name("GstFaceResultStateMetaAPI");
     const auto face_api = g_type_from_name("GstFaceDetectionMetaAPI");
     if (!state_api || !face_api) return {};
@@ -291,6 +341,56 @@ class FaceBlur {
     cl_mem memory = clCreateBuffer(context_, CL_MEM_READ_WRITE, bytes, nullptr, &error);
     Check(error);
     return memory;
+  }
+
+  // Eight is the CL argument packet size, never a per-frame limit.
+  // Serialize intersecting chroma cells so each pixel has a single writer.
+  void FilterBatch(const std::vector<aibox::face::IntBox>& boxes, Plane y, Plane uv,
+                   cl_event* first, cl_event* last) {
+    struct Packet { cl_int4 rects[8]; };
+    const cl_int4 layout = {{y.offset, y.stride, uv.offset, uv.stride}};
+    constexpr size_t grid_bytes = 8 * 3 * 256 * sizeof(float);
+    if (capacity_ < grid_bytes) {
+      cl_mem replacement = Allocate(grid_bytes);
+      if (scratch_) clReleaseMemObject(scratch_);
+      scratch_ = replacement;
+      capacity_ = grid_bytes;
+    }
+    for (size_t pos = 0; pos < boxes.size();) {
+      Packet packet{};
+      const size_t start = pos;
+      size_t w = 0, h = 0;
+      while (pos < boxes.size() && pos - start < 8) {
+        const auto& b = boxes[pos];
+        const int x = b.x & ~1, row = b.y & ~1;
+        const int r = (b.x + b.w + 1) & ~1, end = (b.y + b.h + 1) & ~1;
+        bool overlap = false;
+        for (size_t j = 0; j < pos - start; ++j) {
+          const auto& a = packet.rects[j].s;
+          if (x < a[0]+a[2] && row < a[1]+a[3] && r > a[0] && end > a[1])
+            overlap = true;
+        }
+        if (overlap) break;
+        packet.rects[pos - start] = {{x, row, r-x, end-row}};
+        w = std::max(w, size_t(r-x)/2);
+        h = std::max(h, size_t(end-row)/2);
+        ++pos;
+      }
+      for (const auto k : {reduce_, expand_}) {
+        Check(clSetKernelArg(k, 0, sizeof(y.gpu), &y.gpu));
+        Check(clSetKernelArg(k, 1, sizeof(uv.gpu), &uv.gpu));
+        Check(clSetKernelArg(k, 2, sizeof(scratch_), &scratch_));
+        Check(clSetKernelArg(k, 3, sizeof(layout), &layout));
+        Check(clSetKernelArg(k, 4, sizeof(packet), &packet));
+      }
+      const size_t local[] = {16, 16, 1};
+      const size_t grid[] = {16, 16, 3*(pos-start)};
+      const size_t image[] = {w, h, pos-start};
+      Check(clEnqueueNDRangeKernel(queue_, reduce_, 3, nullptr, grid, local, 0, nullptr,
+                                   start == 0 ? first : nullptr));
+      Check(clEnqueueNDRangeKernel(queue_, expand_, 3, nullptr, image, nullptr, 0, nullptr,
+                                   pos == boxes.size() ? last : nullptr));
+    }
   }
 
   void Filter(const aibox::face::IntBox& box, Plane y, Plane uv,
@@ -345,7 +445,7 @@ class FaceBlur {
   cl_context context_ = nullptr;
   cl_command_queue queue_ = nullptr;
   cl_program program_ = nullptr;
-  cl_kernel kernel_ = nullptr;
+  cl_kernel kernel_ = nullptr, reduce_ = nullptr, expand_ = nullptr;
   cl_mem scratch_ = nullptr;
   size_t capacity_ = 0;
   std::vector<gint64> timings_;

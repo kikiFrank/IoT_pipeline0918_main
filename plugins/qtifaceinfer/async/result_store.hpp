@@ -80,6 +80,11 @@ class ResultStore {
     return e;
   }
 
+  std::uint64_t stream_epoch() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return epoch_stream_gen_;
+  }
+
   void clear() {
     std::lock_guard<std::mutex> lk(mtx_);
     entries_.clear();

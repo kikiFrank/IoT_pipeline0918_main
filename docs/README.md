@@ -3,6 +3,7 @@
 | 目录 | 回答的问题 | 入口 |
 |---|---|---|
 | `CHANGELOG.md` | 按时间查阅功能新增、修改、故障修复和板端验收结果 | [变更日志](CHANGELOG.md) |
+| `development/` | 工程入口、构建与验收流程 | [开发导航](development/README.md) |
 | `architecture/` | 当前代码由哪些模块组成，进程、数据流、生命周期与契约如何协作 | [架构索引](architecture/README.md) |
 | `engineering-notes/` | 历史踩坑、实验条件、结果与可复用处理方法 | [工程知识库](engineering-notes/README.md) |
 | `decisions/` | 为什么选择某项架构方案，替代方案与代价是什么 | [ADR 规则](decisions/README.md) |

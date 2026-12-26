@@ -55,7 +55,7 @@ constexpr char kPpeHeadModule[] = "yolox-ppe-head1210";
 constexpr char kMot17Module[] = "yolox-s-tracker-mot17";
 constexpr char kMot17Preprocess[] = "bytetrack_mot17_rgb_u16";
 
-bool UsesYoloxByteBgr(const StagePlan& stage) {
+bool UsesYoloxByteInput(const StagePlan& stage) {
   return stage.postprocess_module == "yolox-ppe-gesture1121" ||
          stage.postprocess_module == "yolox-light1121" ||
          stage.postprocess_module == kPpeHeadModule;
@@ -2421,7 +2421,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
             if (!gst_element_link_pads(split, ("src_" + idx).c_str(), mm, "sink") ||
                 !gst_element_link_pads(split, ("result_" + idx).c_str(), text, "sink") ||
                 !gst_element_link_pads(text, "src", mm, "data_0") ||
-                (people && !AttachPpeTracking(mm, {cam}, &err, TrackFrames(), TrackerFps())))
+                (people && TracksEnabled() && !AttachPpeTracking(mm, {cam}, &err, TrackFrames(), TrackerFps())))
               return {Status::Error("MIXED_LINK", cam + err), GstPipelineBuildResult{}};
             terminals.push_back(mm);
           }
@@ -2474,7 +2474,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
           std::vector<std::string> cameras;
           cameras.reserve(tmux.stream_inputs.size());
           for (const auto& input : tmux.stream_inputs) cameras.push_back(input.camera_id);
-          if (!AttachPpeTracking(mmux, cameras, &err, TrackFrames(), TrackerFps())) {
+          if (TracksEnabled() && !AttachPpeTracking(mmux, cameras, &err, TrackFrames(), TrackerFps())) {
             gst_object_unref(result.pipeline);
             return {Status::Error("PPE_TRACKER_ATTACH_FAILED", sfx + ": " + err),
                     GstPipelineBuildResult{}};
@@ -2544,7 +2544,7 @@ Result<GstPipelineBuildResult> GstPipelineBuilder::Build(
               (stage.postprocess_module == "yolox-ppe" ||
                stage.postprocess_module == "yolox-stacklight" ||
                stage.postprocess_module == "yolox-color8" ||
-               stage.postprocess_module == kMot17Module || UsesYoloxByteBgr(stage))) {
+               stage.postprocess_module == kMot17Module || UsesYoloxByteInput(stage))) {
             g_object_set_data(G_OBJECT(overlay), "aibox-ppe-filter-empty-roi",
                               GINT_TO_POINTER(1));
             break;
@@ -3176,30 +3176,38 @@ Status GstPipelineBuilder::ConfigQtimlVConverter(GstElement* conv,
   if (!arr_status.ok)
     return arr_status;
   arr_status = set_gdouble_array_prop("sigma", stage.converter_sigma);
-  if (!arr_status.ok || !UsesYoloxByteBgr(stage)) return arr_status;
+  if (!arr_status.ok) return arr_status;
+  const auto path = SelectYoloxPixelPath(stage.postprocess_module, stage.model_id,
+                                         stage.preprocess_type);
+  if (path == YoloxPixelPath::Invalid)
+    return Status::Error("YOLOX_INPUT_CONFIG", "tracker PPE model, RGB preprocess and four-class decoder must match");
+  if (!UsesYoloxByteInput(stage)) return arr_status;
 
   const auto& input = stage.model_input;
-  const bool legacy_head = stage.postprocess_module == kPpeHeadModule;
-  const char* disposition = legacy_head ? "centre" : "top-left";
+  const bool legacy_head = path == YoloxPixelPath::HeadCentreBgr;
+  const bool rgb = path == YoloxPixelPath::CentreRgb;
+  const char* disposition = legacy_head || rgb ? "centre" : "top-left";
+  const char* layout = rgb ? "regular" : "reverse";
   if (roi_input || input.name != "images" || input.layout != "NHWC" ||
       input.width != kYoloxSide || input.height != kYoloxSide ||
       input.channels != kYoloxChannels || input.dtype != TensorDataType::kUInt16 ||
       stage.converter_output_tensor_type != TensorDataType::kUInt16 ||
-      stage.image_disposition != disposition || stage.subpixel_layout != "reverse" ||
+      stage.image_disposition != disposition || stage.subpixel_layout != layout ||
       stage.converter_engine != "gles" || !stage.converter_mean.empty() ||
       !stage.converter_sigma.empty() || !std::isfinite(input.quant_scale) ||
       input.quant_scale <= 0.0 || input.quant_offset != 0) {
     return Status::Error("YOLOX_INPUT_CONFIG",
-        std::string("requires full-frame BGR U16 GLES, positive input scale with zero offset and disposition ") +
-        disposition);
+        std::string("requires full-frame U16 GLES, positive input scale with zero offset, ") +
+        disposition + ", " + layout + ", no converter mean/sigma");
   }
   if (!legacy_head) {
-    // GLES expands each BGR byte to pixel * 257. FastCV would require a
+    // GLES expands each channel byte to pixel * 257. FastCV would require a
     // CPU channel swap and range expansion on this board.
     if (std::abs(input.quant_scale * 257.0 - 1.0) > 1e-6)
       return Status::Error("YOLOX_INPUT_CONFIG", "direct GLES U16 requires scale=1/257");
-    fprintf(stderr, "[YOLOX_INPUT] module=%s direct=gles-bgr-u16 probe=off\n",
-            stage.postprocess_module.c_str());
+    fprintf(stderr, "[YOLOX_INPUT] module=%s direct=gles-%s-u16 probe=off model=%s disposition=%s layout=%s\n",
+            stage.postprocess_module.c_str(), rgb ? "rgb" : "bgr",
+            stage.model_id.c_str(), disposition, layout);
     return Status::Ok();
   }
   GstPad* src = gst_element_get_static_pad(conv, "src");
@@ -3412,7 +3420,7 @@ Status GstPipelineBuilder::ConfigQtimlPostProcess(GstElement* post,
   char settings[128];
   if (stage.postprocess_module == "yolox-ppe" ||
       stage.postprocess_module == "yolox-color8" ||
-      stage.postprocess_module == kMot17Module || UsesYoloxByteBgr(stage)) {
+      stage.postprocess_module == kMot17Module || UsesYoloxByteInput(stage)) {
     const float nms = stage.model_postprocess.nms_iou_thresh;
     if (!std::isfinite(nms) || nms <= 0.0f || nms > 1.0f)
       return Status::Error("PPE_NMS_RANGE", "nms_iou_thresh must be in (0,1]");
@@ -4390,7 +4398,7 @@ Status GstPipelineBuilder::BuildBatchStage(
 
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
-    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
+    if (IsPpeStage(stage) && TracksEnabled() && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
       return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;
@@ -4648,7 +4656,7 @@ Status GstPipelineBuilder::BuildBatchCascadeStage(
     if (!st.ok) return st;
     st = LinkPostOutputToMetamux(postcaps, q_txt, mmux, csfx);
     if (!st.ok) return st;
-    if (IsPpeStage(stage) && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
+    if (IsPpeStage(stage) && TracksEnabled() && !AttachPpeTracking(mmux, {bs.camera_id}, &err, TrackFrames(), TrackerFps()))
       return Status::Error("PPE_TRACKER_ATTACH_FAILED", csfx + ": " + err);
 
     const std::string gskey = group.batch_group_id + ":" + stage.stage_id;

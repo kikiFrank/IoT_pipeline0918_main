@@ -36,6 +36,27 @@ bash scripts/start_all/stop_rtsp.sh
 
 [main.cpp](../../main.cpp) 使用 `TrackingRun` 管理聚合器。正常停止时 `track_run.Stop()` 撤下活动实例，关闭各相机会话，发送线程处理待发项并尝试 Flush。突然断电、发布失败或进程被强杀时不保证收到 end 和 session_end。摄像头重置会切换会话，旧向量不跨会话复用。[消息语义](data_contracts.md#7-轨迹与最佳人脸)
 
+### 2.2 QNN HTP SDK 性能档位
+
+165 正式服务使用系统版 `qtimlqnn`。应用在 Pipeline 到达 `READY` 后、进入 `PLAYING` 前，通过 QNN SDK 为检测链路所用的 HTP 设备设置性能档位，同一设备只申请一次配置。Pipeline 退出时释放配置。[应用实现](../../src/pipeline/QnnHtpPerformance.cpp)
+
+本地模板是 [50-qnn-sdk.conf](../../scripts/systemd/aibox-pipeline.service.d/50-qnn-sdk.conf)，板端实际读取 `/etc/systemd/system/aibox-pipeline.service.d/50-qnn-sdk.conf`。systemd 把该变量传给启动脚本和 Pipeline 进程。
+
+```ini
+[Service]
+# 切回普通模式时，将下面的值改为 default。
+Environment=AIBOX_QNN_HTP_SDK_MODE=burst
+```
+
+修改板端的 drop-in 后重载 systemd 并重启服务，切换期间标注流会短暂停顿。要同步以后部署的档位，也更新本地模板。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart aibox-pipeline.service
+```
+
+`burst` 生效时，在本轮 `output/unified_rtsp/run-*/cnn.log` 核对 `[QNN SDK HTP] mode=burst device=0 core=0 setPowerConfig rc=0`，再检查 `PIPELINE_READY` 和标注 RTSP 出帧。未配置变量或设为 `default` 时使用默认档。SDK 档位下发失败时记录 `burst unavailable, using default` 并继续使用默认档。[165 板十路验收](../validation/2026-12-23-qnn-sdk-burst.md)
+
 ## 3. 正常主进程收尾（verified）
 
 控制 server 停止、移除主循环 watch/timer→标注 RTSP 服务 Stop→有录像时发送 EOS 并限时等待→batch teardown 准备→在 pads/probes 尚存时 SnapshotFrameCounters→设置 NULL 并最多等待 10 秒→停止图片/发布等服务并释放运行资源。

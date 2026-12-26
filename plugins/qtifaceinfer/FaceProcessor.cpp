@@ -149,10 +149,33 @@ std::vector<FaceResult> FaceProcessor::ProcessFrame(
     return results;
 }
 
-// ---- Phase A: SCRFD 全帧检测 ----
+std::vector<FaceResult> FaceProcessor::ProcessAtlas(
+        cl_mem nv12_cl, const FramePlaneInfo& plane,
+        const std::vector<face_async::PersonBox>& people) {
+    if (!initialized_) throw std::runtime_error("FaceProcessor is not initialized");
+    if (people.empty()) return {};
+    const auto tiles = atlas::Plan(people, plane.width, plane.height);
+    if (tiles.empty()) return {};
+
+    const auto faces = DetectFaces(nv12_cl, plane, &tiles);
+    std::vector<FaceResult> results(faces.size());
+    for (size_t i = 0; i < faces.size(); ++i) results[i].det = faces[i];
+    atlas_people_ += people.size();
+    atlas_tiles_ += tiles.size();
+    atlas_faces_ += faces.size();
+    if (++atlas_frames_ == 1 || atlas_frames_ % 512 == 0) {
+        fprintf(stderr, "[SCRFD_ATLAS] worker=%p frames=%llu people=%llu tiles=%llu faces=%llu\n",
+                static_cast<void*>(this), static_cast<unsigned long long>(atlas_frames_),
+                static_cast<unsigned long long>(atlas_people_), static_cast<unsigned long long>(atlas_tiles_),
+                static_cast<unsigned long long>(atlas_faces_));
+    }
+    return results;
+}
+
+// ---- Phase A: SCRFD ----
 
 std::vector<FaceDetection> FaceProcessor::DetectFaces(
-        cl_mem nv12_cl, const FramePlaneInfo& plane) {
+        cl_mem nv12_cl, const FramePlaneInfo& plane, const std::vector<atlas::Tile>* tiles) {
 
     std::vector<FaceDetection> dets;
 
@@ -160,7 +183,7 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
     const bool native_u16 = scrfd_input_.format == ScrfdInput::Format::U16Nhwc;
     const auto letterbox = MakeScrfdLetterbox(plane.width, plane.height, native_u16);
     const void* scrfd_input = gpu_.RunScrfd(nv12_cl, plane, letterbox,
-        scrfd_input_.inverse_quant_scale, scrfd_input_.offset);
+        scrfd_input_.inverse_quant_scale, scrfd_input_.offset, tiles);
     if (!scrfd_input) {
         throw std::runtime_error("SCRFD OpenCL preprocessing failed");
     }
@@ -228,15 +251,27 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
     }
 
     // ④ 解码 + NMS
-    int max_dets = std::min(config_.max_faces, kFaceMaxDetections);
-    std::vector<FaceDetection> det_buf(max_dets);
     if (stage_cb_) stage_cb_(face_async::FaceStage::SCRFD_DECODE, true);
-    int n_det = ScrfdDecode(output_tensors, letterbox,
-                            static_cast<int>(plane.width),
-                            static_cast<int>(plane.height),
-                            config_.conf_threshold,
-                            config_.nms_threshold,
-                            det_buf.data(), max_dets);
+    if (tiles) {
+        // Identity geometry keeps all coordinates in tensor space. Delay NMS
+        // and the output metadata limit until after seam and padding removal.
+        constexpr auto& anchors = ScrfdTensorMap::anchor_count;
+        constexpr int capacity = anchors[0] + anchors[1] + anchors[2];
+        atlas_decoded_.resize(capacity);
+        const auto identity = MakeScrfdLetterbox(kScrfdInputSize, kScrfdInputSize, true);
+        const int count = ScrfdDecode(output_tensors, identity, kScrfdInputSize, kScrfdInputSize,
+                                      config_.conf_threshold, 1.f, atlas_decoded_.data(), capacity);
+        dets = atlas::RestoreAll(*tiles, atlas_decoded_.data(), count, config_.nms_threshold);
+    } else {
+        const int max_dets = std::min(config_.max_faces, kFaceMaxDetections);
+        dets.resize(max_dets);
+        const int count = ScrfdDecode(output_tensors, letterbox,
+                                      static_cast<int>(plane.width),
+                                      static_cast<int>(plane.height),
+                                      config_.conf_threshold, config_.nms_threshold,
+                                      dets.data(), max_dets);
+        dets.resize(count);
+    }
     if (stage_cb_) stage_cb_(face_async::FaceStage::SCRFD_DECODE, false);
 
     if (copy_stats_) {
@@ -244,7 +279,7 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
         copies_.dma_us += dma_us;
         copies_.qnn_bytes += copy.bytes;
         copies_.qnn_us += copy.us;
-        copies_.faces += n_det;
+        copies_.faces += dets.size();
         copies_.verified += verify;
         if (++copies_.frames == 256) {
             fprintf(stderr, "[SCRFD_COPY] worker=%p direct=%d frames=%u dma_bytes=%llu "
@@ -258,7 +293,6 @@ std::vector<FaceDetection> FaceProcessor::DetectFaces(
             copies_ = {};
         }
     }
-    dets.assign(det_buf.begin(), det_buf.begin() + n_det);
     return dets;
 }
 

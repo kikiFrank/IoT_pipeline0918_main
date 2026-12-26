@@ -56,6 +56,19 @@ gst-inspect-1.0 v4l2h265dec
 # 需结合真实 GstCaps、probe、decoder 错误日志继续定位；以上只读命令不能证明已完成接入
 ```
 
+### 多路共享推理后如何检查色彩描述
+
+TimeMux 仍须检查共享链的分辨率、格式和内存兼容性。每帧通过 `source_raw_caps` 持有来源描述。[StreamDemux](../../plugins/aiboxstreamdemux/gstaiboxstreamdemux.cpp) 的 paired 路径返回来源 CAPS，普通路径复制协商结果后按来源更新色彩字段，避免继承首路的值。
+
+```cpp
+if (colorimetry)
+    gst_structure_set(target, "colorimetry", G_TYPE_STRING, colorimetry, nullptr);
+else
+    gst_structure_remove_field(target, "colorimetry");
+```
+
+回归时交替输入色彩描述不同和缺少该字段的流，逐输出 pad 检查首帧前 CAPS、切换后的更新及编码持续性。先查 [FrameMeta 引用与 ABI](../architecture/data_contracts.md)，再分别验证叠框、时间戳和客户端帧率。
+
 ## 3. 旧仓库 16 路 group 性能：有实测，不能外推
 
 **2026-07-14 实验条件**：16 路 H.264 硬解、两阶段 YOLO、GLES、mosaic record，60s，固定探针；比较 `max_group_size=4/2/1`（分别 4/8/16 组）。
@@ -114,3 +127,11 @@ gst-inspect-1.0 v4l2h265dec
 EOS 处理以 `all_sinks_eos()` 判断所有当前 sink pad；单路 EOS 不应阻断仍有帧的其他路。这是源码行为描述，**没有在本次整理中运行板端 RTSP/TimeMux 回归**。
 
 资料包所述旧仓库 `IoT_pipeline/test/timemux/README.md` 的 `rr/skip/eos/rtsp` 方法可作为新任务测试设计：三路均有帧时检查轮转；一路短暂出帧后变空时检查另两路持续输出；一路提前 EOS 时检查其余路；最后用隔离 RTSP 源复现。旧测试文件和运行结果未在本次工作区取得，**测试名称、历史通过状态仍待原仓库核对**。若后续增设回归，按 [测试目录规范](../../tests/README.md) 在对应功能任务目录保存脚本、日志和报告。
+
+## 7. 165 十路 WSL 回放、换源与测帧
+
+- **先从 165 实拉源流。** 原 QNN 补丁 A/B 中，标注 RTSP 合计为 34.45 / 34.13 FPS，推理 P95 已从 26.35 ms 降到 16.71 ms。换 WSL 源后，从 165 同时拉十路主码流并按墙钟计数 18 秒，各路实收 20.00–20.06 FPS。保持相同输入再做补丁 A/B，标注输出变为 54.70 / 84.20 FPS。复测分开记录源端发布、板端实际收到的源 FPS、逐路推理进展和标注 RTSP FPS，浏览器呈现间隔与掉帧另测。记录模型和插件摘要、预热与采样时长、两轮起始板温。循环视频起点随流推进，单路小幅差异需按原片对齐复核。
+- **用稳定 ID 做映射。** 迁移时保留了模拟器 UI、23 条相机记录及其引用的 23 个视频文件。WSL 实验只开十条主流，其他 13 路停止。验收时，板端 `cam-001` 至 `cam-010` 对应 WSL `cam-052` 至 `cam-061`，第 10 路始终对应 `cam-061`。页面按名称排序时，视频 10 可以显示在视频 1 后面。换源以 ID、路径和实际画面为准。原有 41 模拟器保留独立运行。
+- **分段确认 LAN 和 WSL NAT。** 本次模拟器源码及素材在宿主机 `G:/Visteon/Dec_26/daily_record/12-23/cam_simulator`，本机管理页是 `http://127.0.0.1:9900/`，启动入口是该目录的 `start-local.ps1`。板端接入的是 Windows LAN 地址 `192.168.50.59:8556`，TCP 转发到 WSL 的 MediaMTX。WSL 重启或宿主机换地址后，重新核对监听、转发目标和板端实际拉流。端口通或收到 RTSP `OPTIONS 200` 后，仍需等到视频包持续到达。
+- **换源走摄像头更新接口并校验生效快照。** 本次逐路只更改主码流地址。先读回摄像头配置，再检查生成的 `streams/cam-*.txt`、相机输入版本清单和当前 run 的快照。隔离实例若复制 `disabled-cameras.txt`，也要配套复制加载的和当前的 `camera-input-versions.txt`。曾因隔离目录缺版本清单，十路全部处于禁用状态；等每路已有推理帧再启动标注 RTSP 探针，可避免把尚未出首个可解码帧误判为断流。
+- **处理重载故障时先看运行状态和内核证据。** 本次较早的换源重载出现 Venus 固件错误，随后 165 重启。日志能定位到板端编解码链路，固件故障的触发原因仍待确认。重启后服务启动曾被 `/run/aibox-pipeline-control/ready` 条件挡住，按正式启动流程进入就绪后恢复十路。不要连续拉起多个实例抢占 VPU，先确认旧进程和端口释放，再检查正式 run 的启动条件、最新帧与标注流。[运行生命周期](../architecture/runtime_lifecycle.md#2-统一-rtsp-启停) · [最终十路验收](../validation/2026-12-23-qnn-sdk-burst.md)

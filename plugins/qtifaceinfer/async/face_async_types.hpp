@@ -37,6 +37,11 @@ struct FaceBox {
   std::vector<float> embedding;  ///< may be empty when ArcFace disabled
 };
 
+// Public PPE detections in original NV12 coordinates. Zero ID means untracked.
+struct PersonBox {
+  std::uint32_t x = 0, y = 0, w = 0, h = 0, track_id = 0;
+};
+
 /// Inference task handed to the worker. Carries the sample timestamp —
 /// the ONLY basis for TTL/age computation (never the completion time).
 struct TaskRecord {
@@ -55,6 +60,7 @@ struct TaskRecord {
   // Optional read-only source lease. It must never be copied to the result
   // store, which can live much longer than the inference.
   std::shared_ptr<void> immutable_input;
+  std::vector<PersonBox> people;
   bool current() const { return !active || active->load(); }
 };
 

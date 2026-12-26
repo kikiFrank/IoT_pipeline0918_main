@@ -1,0 +1,10 @@
+{
+  "model_id": "tracker_ppe_mot17_w8a16",
+  "name": "YOLOX-S PPE4 MOT17 1226",
+  "assets": {
+    "bin": {
+      "path": "ppe4_mot17_w8a16_qcs9075_nhwc.bin",
+      "sha256": "1c264853f4492975abbfe528725346b0419da27d5ac96c4066adc944001b1aea"
+    }
+  }
+}

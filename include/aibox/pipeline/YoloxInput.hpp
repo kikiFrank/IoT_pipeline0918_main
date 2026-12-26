@@ -3,10 +3,28 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace aibox::pipeline {
 
 using YoloxCodes = std::array<std::uint16_t, 256>;
+
+// Both PPE generations use the same decoder. Only the MOT17-derived PPE
+// model consumes RGB bytes and performs ImageNet normalization in the graph.
+enum class YoloxPixelPath { TopLeftBgr, HeadCentreBgr, CentreRgb, Invalid };
+
+inline YoloxPixelPath SelectYoloxPixelPath(std::string_view module,
+                                         std::string_view model,
+                                         std::string_view preprocess) {
+  const bool rgb_model = model == "tracker_ppe_mot17_w8a16";
+  const bool rgb_input = preprocess == "tracker_ppe_rgb_centre";
+  if (rgb_model || rgb_input) {
+    return rgb_model && rgb_input && module == "yolox-ppe-gesture1121"
+        ? YoloxPixelPath::CentreRgb : YoloxPixelPath::Invalid;
+  }
+  return module == "yolox-ppe-head1210" ? YoloxPixelPath::HeadCentreBgr
+                                      : YoloxPixelPath::TopLeftBgr;
+}
 
 // FastCV leaves studio-range black and white at 16 and 235. Apply the
 // expansion before quantization, only to image pixels (never letterbox).

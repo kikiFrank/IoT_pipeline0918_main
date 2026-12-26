@@ -21,10 +21,30 @@ bash scripts/siglip/siglip_stop.sh
 ## 2. 输入预处理与量化：真实测试结果
 
 - Image encoder：UINT16、NHWC `[1,224,224,3]`，输入 scale `0.000015259021893143655`、offset `0`；输出 `image_embeds` UINT16 `[1,768]`，scale `0.0000111501485662302`、offset `-15780`。
-- 业务图片经 libjpeg RGB→双线性 224×224→无损 PNG→`pngdec → videoconvert RGB → qtivtransform RGB DMA → qtimlvconverter (GLES/stretch/regular) → qtimlqnn (HTP)`；输出向量反量化再 L2 归一化。
+- 当前 Worker 使用 libjpeg 解码 RGB，双线性缩放直接写 224×224 RGB DMA-BUF，通过 GstVideoMeta 传递步幅。`appsrc → queue → qtimlvconverter → qtimlqnn → qtimlpostprocess_roi → appsink` 输出 L2 归一化向量。见[直连验收](../validation/2026-12-23-yolox-direct-siglip.md)。
 - 旧五图比对：RGB 逐通道最大差 1、native U16 最大差 257、向量最小余弦 **0.999876**；其对应的参考集在板端独立路径，不包含在本资料包。**缺失参考数据不能算验证通过。**
 - 历史 CNN 12 路并行环境：HTP 0/1 各 60 次 SigLIP2 推理，P95 约 **43.9 / 43.3ms**；CNN 约 30 分钟运行、Worker 空闲约 10 分钟未见致命错误。不是生产负载的性能保证。
 - 之前启动自检使用固定照片，2026-10-29 已从生产启动移除；不要为恢复旧测试而重新把 `selfcheck.jpg/preprocess_manifest.json` 变成生产依赖。
+
+### 文本输入与参考向量
+
+历史双塔验证使用 `google/siglip2-base-patch16-224` tokenizer，revision `75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2`。小写化，右侧补齐或截断至 64。用真实语句和变化 token 冒烟，全零只测边界。文件模式按工具版本指定 `--native_input_tensor_names=<实际图名>:input_ids`。
+
+`filesrc + capsfilter` 曾协商成功但因缺失 GstMLTensorMeta 在 qtimlqnn 崩溃。[文本推送实现](../../src/siglip_worker/SiglipPipelineBuilder.cpp) 在启用 `AIBOX_SIGLIP_QTI_METADATA` 时为 appsrc 缓冲区添加元数据，核对 INT32、形状和 256 字节长度。
+
+```cpp
+const guint dims[GST_ML_TENSOR_MAX_DIMS] = {1, 64};
+auto* meta = gst_buffer_add_ml_tensor_meta(buffer, GST_ML_TYPE_INT32, 2, dims);
+if (!meta || gst_buffer_get_size(buffer) != 64 * sizeof(std::int32_t))
+    throw std::runtime_error("invalid text encoder input tensor");
+meta->name = g_quark_from_static_string("input_ids");
+```
+
+用同图或同 token 对照 qnn-net-run，先查 768 维、有限值及非零范数。两边统一归一化，或用 `embedding × raw_l2_norm` 复原后与浮点参考比较。语义验收另做双向检索。
+
+### GPU 兼容性历史记录
+
+QCS9075 / Adreno 663 / QAIRT 2.46 上，该 W8A16 DLC 的 U16 激活未通过 GPU 算子类型检查，指定 FP16 也未进入执行。两塔改用 float DLC 后，GPU 直接加载和 GPU Context BIN 均执行成功。BIN 在生成时、DLC 在建图时指定精度，核对 `Graph precision mode is FP16` 和实际执行事件。单图、单条 64-token 输入各路径仅跑 10 次，同精度 DLC 与 BIN 稳态差异小于 0.21%，显式 FP16 BIN 相对默认模式体积约减半、执行耗时降低约两成。启动、稳态和任务精度须分开复测。
 
 ## 3. Worker 的可复用正确性契约
 
@@ -67,6 +87,29 @@ bash scripts/siglip/siglip_stop.sh
 6. 任何建议重启 Weston/重载 iris_vpu 都需检查是否影响在线业务。过去有 root Weston 使用普通用户 `/run/user/<uid>` 的权限坑；临时 socket 出现不等于 EGL/DRM 稳定。
 
 **关键区别**：本仓库仍保留 `qtifaceinfer` 的 Face Worker 代码，Builder 在 `plan.face_plan.enabled` 时可条件接线；仅凭仓库源码不能断言现场正在启用该分支。SigLIP2 是独立的 `alarm_ready` 消息驱动进程，不应把 Face Worker 的 latest-only mailbox、SlotPool 或 GStreamer FLUSH/EOS 语义搬到 JetStream 告警消费路径。
+
+<a id="media-memory"></a>
+### 多路运行时区分切页开销和媒体清理峰值
+
+观察到侧栏切换后视频停滞、SSH 无响应或进程以 `-9` 退出时，先按板端时间对齐以下证据。[57 板现场及 165 板对照](../../tests/memory_pressure/20261130_eviction/REPORT.md) 提供可复算样本。
+
+1. 分批记录 Boot ID、运行编号、PID、PPID 和进程启动时间。对齐服务日志的 `media eviction: starting`、`media eviction complete` 与切页时刻。每秒采 `/proc/meminfo` 的 `MemAvailable`、`CmaFree` 和目标进程 `/proc/<pid>/status` 的 `RssAnon`、`RssFile`、`VmHWM`。高水位是累计值。以同一 PID 的匿名页变化定位增长，以 `smaps_rollup/Pss` 估计各进程实际分摊。不要把 RSS 与 PSS 相加。
+2. 分开统计 Data Manager、MediaMTX、CNN、统一入口的 Scene、独立常驻服务及短时子进程。切页按已建连且有发送量的 WHEP 标注路径去重，比较断开前、重建中、恢复后的采样。单独对齐清理前后，避免把两件事混在一个窗口。标注流取不到时先核对发布端和原流回退。
+3. 断连后先核对 Boot ID，再比较 `/proc/vmstat` 的 `oom_kill` 增量并核对内核的 `global_oom` 和 `Killed process`。重启后另起基线。区分触发分配的线程、被杀进程和占用增长的进程。日志中断前计数为零不能排除断连后发生 OOM。
+
+**核查查询范围。** 旧版 `select_eviction_candidates` 按类别调用 `.order_by_asc(Column::TimestampMs).into_model::<MediaRow>().all(pool)`，同时持有结果、候选 `Vec` 和去重 `HashSet`。以下为该版本的等价只读计划检查。输入是有对应表结构与索引的数据库副本，按实际类别分别检查。输出只反映执行计划，不给出内存量。
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT event_id, file_path, thumbnail_path, size_bytes, timestamp_ms, uploaded
+FROM media_meta WHERE category = 'event' ORDER BY timestamp_ms;
+```
+
+若已命中类别索引仍出现 `USE TEMP B-TREE FOR ORDER BY`，检查服务连接的 `temp_store` 以及实际加载行数。单独打开的 SQLite 客户端不能反映应用连接的临时存储设置。
+
+**按实际版本测峰值。** 微服务源码 `00c46f8` 已按非空文件路径分组建临时表，再创建 `(category, uploaded, timestamp_ms, event_id)` 索引。候选查询用 `ORDER BY timestamp_ms,event_id LIMIT ?`，通知按 `chunks(EVICTION_PAGE_SIZE)` 分块。即使单页行数有限，`EvictionSnapshot::load` 的建表、建索引仍要单独测量。先确认板端构建版本，再检查快照创建、分批清理及 `finish` 后的内存回落，不能直接套用旧版归因。
+
+复验时保留接近现场的历史行数和有效文件比例，覆盖至少两个实际清理周期并单独做切页对照。核对上传状态、TTL、配额、硬水位、引用保护及删除量，同时确认 12 路持续出帧、系统余量和内核事件。预设保护停机条件，不能把某次现场低点当作通用阈值。
 
 ## 6. Face Worker 现存代码与历史测试的边界条件
 
@@ -144,7 +187,7 @@ bash scripts/siglip/siglip_stop.sh
 - Worker 只消费 `event.datamgr.alarm_ready`，durable 为 `siglip-worker-alarm-ready-v1`；每条消息单独处理。通过 `alarm.list` RPC 获取业务时间/相机，通过 `media.get_meta` RPC 获取原图路径。
 - 每个 `alarm_id` 都必须有独立的向量结果记录。相同 JPEG 可以共享内存中的向量计算缓存，但不能合并不同 alarm 的持久化结果。
 
-预处理链为 libjpeg RGB 解码、双线性缩放至 224×224、无损 PNG，再经 `pngdec → videoconvert RGB → qtivtransform RGB DMA → qtimlvconverter → qtimlqnn (HTP)`。其中 `qtivtransform` 是该板端稳定接入 converter 的必要步骤。输出向量反量化后进行 L2 归一化。
+旧版经过无损 PNG、`pngdec`、`videoconvert` 和 `qtivtransform`。当前链路见第 2 节，复测时按实际版本比对。
 
 ### 7.4 Outbox、幂等、ACK 与磁盘空间
 
@@ -158,7 +201,7 @@ bash scripts/siglip/siglip_stop.sh
 | 失败记录 | `output/siglip_worker/failures/` |
 | PID 身份 | `output/siglip_worker/worker.pid` |
 
-成功结果记录包括 alarm/event/source_event/camera 标识、真实业务时间、ready 发布时间、处理时间、模型与预处理身份、原 JPEG SHA、实际推理 PNG SHA 和向量。
+成功结果记录告警、事件、相机、业务与处理时间、模型、预处理身份及向量。`image_sha256` 对应原 JPEG，`inference_input_sha256` 对应逐行有效 RGB（每行 672 字节，共 150528 字节，排除 768 字节步幅中的填充）。旧版此项取 PNG 哈希，跨版本用原图及向量对照。
 
 提交顺序为：临时文件写入并 fsync → 同目录原子提交且拒绝覆盖 → fsync 目录 → 全部成功后 AckSync。重投时优先检查已提交结果；即使原 JPEG 已清理，也可确认已经成功处理的消息。失败记录成功归档后才 Term；写盘失败时停止消费并故障退出。推理超时、PTS 不匹配、额外输出或 bus ERROR 不应当作成功，应在修复条件后重启并由 durable 重投。
 

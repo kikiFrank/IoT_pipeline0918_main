@@ -1,0 +1,9 @@
+ActiveState=active
+FragmentPath=/etc/systemd/system/aibox-pipeline.service
+DropInPaths=/etc/systemd/system/aibox-pipeline.service.d/30-actor-slots.conf /etc/systemd/system/aibox-pipeline.service.d/42-aiboxppetracker.conf /etc/systemd/system/aibox-pipeline.service.d/50-qnn-sdk.conf /etc/systemd/system/aibox-pipeline.service.d/60-ppe-light-privacy.conf /etc/systemd/system/aibox-pipeline.service.d/70-phase4.conf /etc/systemd/system/aibox-pipeline.service.d/80-face-atlas.conf
+NeedDaemonReload=no
+
+ActiveState=active
+FragmentPath=/etc/systemd/system/aibox-weston.service
+DropInPaths=
+NeedDaemonReload=no

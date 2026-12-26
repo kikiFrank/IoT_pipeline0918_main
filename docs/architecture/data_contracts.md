@@ -38,7 +38,9 @@ init 将字符串/caps 置 null、pts=GST_CLOCK_TIME_NONE、batch ID 置无效 s
 
 每个模型完整记录应有不可变文件身份、SDK/后端、输入/输出名称/shape/layout/dtype/scale/offset、预处理几何/颜色/mean/sigma、后处理类别/阈值/NMS及实际样本。历史量化数字保留在 [工程经验](../engineering-notes/01_models_preprocess_qnn.md)，不提升为当前板端 verified。
 
-Worker [ImagePreprocess](../../src/siglip_worker/ImagePreprocess.cpp) 用 libjpeg 解码 RGB，双线性缩放至 224×224，生成无损 PNG；[SiglipPipelineBuilder](../../src/siglip_worker/SiglipPipelineBuilder.cpp) 的 appsrc→queue→pngdec→videoconvert/RGB→qtivtransform/DMA→qtimlvconverter→qtimlqnn→qtimlpostprocess_roi→text/appsink。后处理 image 模块按实际 tensor meta 反量化并 L2 归一化，EmbeddingJson 校验 768 个有限值及归一化边界；不是简单把 QNN U16 raw 数组直接写成向量。
+Worker [ImagePreprocess](../../src/siglip_worker/ImagePreprocess.cpp) 用 libjpeg 解码 RGB，双线性缩放的最后一遍直接写入 224×224 RGB DMA-BUF。每行 672 字节有效像素，实际步幅 768 字节，用 GstVideoMeta 传递。告警的 `image_sha256` 仍取原始 JPEG，`inference_input_sha256` 取按行拼接的 150528 字节有效 RGB，排除行尾对齐区。旧版本该字段取中间 PNG 的哈希，跨版本对比请核对源图和向量。
+
+[SiglipPipelineBuilder](../../src/siglip_worker/SiglipPipelineBuilder.cpp) 的图像链路为 appsrc → queue → qtimlvconverter → qtimlqnn → qtimlpostprocess_roi → text/appsink。后处理 image 模块按实际 tensor meta 反量化并 L2 归一化，EmbeddingJson 校验 768 个有限值及归一化边界。场景任务共用此链路，仍单独保存 NV12 快照。
 
 ## 4. NATS 主题、载荷与 Rust 对端
 
@@ -86,7 +88,7 @@ SceneMain 使用两种 L2 归一化向量的点积为 cosine，以 `100 / (1 + e
 
 ## 7. 轨迹与最佳人脸
 
-2026-12-13 联调版本。生产者见 [轨迹序列化函数 Encode](../../src/pipeline/TrackManager.cpp)，转发见 [pipeline.rs](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/pipeline.rs)。沿用设备已有 MQTT 连接。一条消息对应一个 UTF-8 JSON 对象。两路 `retain=false`，独立开关默认关闭。没有额外 `track_features` 通道。
+下文记录 2026-12-13 联调版本的两路上行。当次沿用设备已有 MQTT 连接，每条消息对应一个 UTF-8 JSON 对象。两路 `retain=false`，独立开关默认关闭。单盒本地采样模式下，人体向量与最佳人脸样本保存在盒内。联调时核对实际运行模式和客户端版本。[轨迹序列化](../../src/pipeline/TrackManager.cpp) · [当前工作区轨迹桥接](../../../IoT_edge/aibox/crates/aibox-mqtt-client/src/tracklets.rs) · [12 月 13 日验收](../validation/2026-12-13-face-reid.md)
 
 ```mermaid
 flowchart LR

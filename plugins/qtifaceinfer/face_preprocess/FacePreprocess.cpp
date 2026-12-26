@@ -212,12 +212,49 @@ bool FacePreprocess::SetArg(cl_kernel k, cl_uint idx, size_t size, const void* v
 // ============================================================
 const void* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
                                       const ScrfdLetterbox& letterbox,
-                                      float inverse_quant_scale, int32_t quant_offset) {
+                                      float inverse_quant_scale, int32_t quant_offset,
+                                      const std::vector<atlas::Tile>* tiles) {
     if (!initialized_) {
         fprintf(stderr, "[FacePreprocess] RunScrfd: not initialized\n");
         return nullptr;
     }
 
+    // The existing kernel indexes the shared tensor by get_global_id().
+    // Shift the NDRange for each tile and keep letterbox offsets absolute.
+    // Empty parts of every tile are written as quantized black on every run.
+    bool ok = true;
+    if (tiles && !tiles->empty()) {
+        for (const auto& tile : *tiles) {
+            const auto view = tile.source.View(plane);
+            const size_t origin[] = {size_t(tile.x), size_t(tile.y)};
+            const size_t global[] = {size_t(tile.width), size_t(tile.height)};
+            if (!view || !EnqueueScrfd(nv12_buf, *view, tile.content,
+                                        inverse_quant_scale, quant_offset, origin, global)) {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        const size_t global[] = {kScrfdSize, kScrfdSize};
+        ok = EnqueueScrfd(nv12_buf, plane, letterbox, inverse_quant_scale, quant_offset,
+                          nullptr, global);
+    }
+    // Drain any already queued tiles even on error, while the source lease
+    // is still alive. The worker submits exactly one completed tensor to HTP.
+    if (stage_cb_) stage_cb_(face_async::FaceStage::CL_FINISH, true);
+    const cl_int rc = ocl_->Finish(queue_);
+    if (stage_cb_) stage_cb_(face_async::FaceStage::CL_FINISH, false);
+    if (!ok || rc != CL_SUCCESS) {
+        fprintf(stderr, "[FacePreprocess] RunScrfd dispatch=%d finish=%d\n", ok, rc);
+        return nullptr;
+    }
+    return scrfd_out_.data();
+}
+
+bool FacePreprocess::EnqueueScrfd(cl_mem nv12_buf, const FramePlaneInfo& plane,
+                                  const ScrfdLetterbox& letterbox,
+                                  float inverse_quant_scale, int32_t quant_offset,
+                                  const size_t* origin, const size_t* global) {
     cl_mem out_cl = scrfd_out_.cl_mem_handle();
     cl_uint arg = 0;
     const cl_uint dst_size = kScrfdSize;
@@ -245,33 +282,19 @@ const void* FacePreprocess::RunScrfd(cl_mem nv12_buf, const FramePlaneInfo& plan
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float), &letterbox.inverse_y);
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(float), &inverse_quant_scale);
     ok = ok && SetArg(scrfd_kernel_, arg++, sizeof(offset), &offset);
-    if (!ok) return nullptr;
+    if (!ok) return false;
 
-    // ③ Dispatch: 640×640, workgroup 16×16
-    size_t global[2] = { (size_t)kScrfdSize, (size_t)kScrfdSize };
     size_t local[2]  = { 16, 16 };
     if (stage_cb_) stage_cb_(face_async::FaceStage::CL_ENQUEUE, true);
     cl_int rc = ocl_->EnqueueNDRangeKernel(queue_, scrfd_kernel_, 2,
-                                            nullptr, global, local,
+                                            origin, global, local,
                                             0, nullptr, nullptr);
     if (stage_cb_) stage_cb_(face_async::FaceStage::CL_ENQUEUE, false);
     if (rc != CL_SUCCESS) {
         fprintf(stderr, "[FacePreprocess] RunScrfd EnqueueNDRangeKernel failed: %d\n", rc);
-        return nullptr;
+        return false;
     }
-
-    // ④ 等待完成 + 零拷贝读取
-    if (stage_cb_) stage_cb_(face_async::FaceStage::CL_FINISH, true);
-    rc = ocl_->Finish(queue_);
-    if (stage_cb_) stage_cb_(face_async::FaceStage::CL_FINISH, false);
-    if (rc != CL_SUCCESS) {
-        fprintf(stderr, "[FacePreprocess] RunScrfd clFinish failed: %d\n", rc);
-        return nullptr;
-    }
-
-    // CPU consume of scrfd_out_ is wrapped by DmaSyncGuard in FaceProcessor.
-
-    return scrfd_out_.data();
+    return true;
 }
 
 // ============================================================
